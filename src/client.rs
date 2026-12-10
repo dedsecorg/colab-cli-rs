@@ -168,14 +168,21 @@ pub struct ColabClient {
     pub http: Client,
     pub access_token: String,
     pub use_public_api: bool,
+    quota_project: Option<String>,
 }
 
 impl ColabClient {
-    pub fn new(http: Client, access_token: String, use_public_api: bool) -> Self {
+    pub fn new(
+        http: Client,
+        access_token: String,
+        use_public_api: bool,
+        quota_project: Option<String>,
+    ) -> Self {
         Self {
             http,
             access_token,
             use_public_api,
+            quota_project,
         }
     }
 
@@ -212,6 +219,14 @@ impl ColabClient {
             .header(header::ACCEPT, "application/json")
             .header("X-Colab-Client-Agent", COLAB_CLIENT_AGENT)
             .timeout(StdDuration::from_secs(timeout_secs));
+
+        let is_public_api =
+            url.scheme() == "https" && url.host_str() == Some("colaboratory.googleapis.com");
+        if is_public_api {
+            if let Some(project) = &self.quota_project {
+                req = req.header("x-goog-user-project", project);
+            }
+        }
 
         if let Some(hdrs) = extra_headers {
             for (k, v) in hdrs {
@@ -251,6 +266,9 @@ impl ColabClient {
                         }
                     }
                 }
+            }
+            if is_public_api && status == StatusCode::FORBIDDEN {
+                hint.push_str(" Check Public API access and API enablement on your quota project, and verify serviceusage.services.use. Set COLAB_QUOTA_PROJECT if applicable, or try --no-public-api.");
             }
             return Err(HttpStatusError {
                 status: Some(status),
@@ -599,7 +617,11 @@ impl ColabClient {
                 let _ = open::that(uri);
                 eprint!("Press Enter after you have granted access... ");
                 let mut line = String::new();
-                let _ = std::io::stdin().read_line(&mut line);
+                if std::io::stdin().read_line(&mut line)? == 0 {
+                    bail!(
+                        "Drive authorization requires browser consent and confirmation on stdin."
+                    );
+                }
             } else {
                 bail!(
                    "[colab] Drive credentials could not be propagated. Ensure your browser approves using the same Google account as `colab whoami`."
@@ -629,12 +651,29 @@ impl ColabClient {
 
         if !final_resp.status().is_success() {
             bail!(
-                "[colab] Drive credential propagation failed (HTTP {}).",
+                "Drive credential propagation failed (HTTP {}). Use the Google account shown by `colab whoami` in a matching browser profile, then retry.",
                 final_resp.status()
             );
         }
+        ensure_drive_propagation_success(&final_resp.text().await?)?;
         eprintln!("[colab] Credentials propagated. Resuming mount...");
         Ok(())
+    }
+}
+
+fn ensure_drive_propagation_success(body: &str) -> Result<()> {
+    let result: Value = serde_json::from_str(ColabClient::strip_xssi(body))
+        .context("Invalid Drive credential propagation response")?;
+    anyhow::ensure!(result["success"].as_bool() == Some(true),
+        "Drive credential propagation was not confirmed. Complete browser consent using the Google account shown by `colab whoami` and retry.");
+    Ok(())
+}
+
+#[test]
+fn drive_propagation_requires_explicit_success() {
+    assert!(ensure_drive_propagation_success(")]}'\n{\"success\":true}").is_ok());
+    for body in [r#"{"success":false}"#, "{}", "not JSON"] {
+        assert!(ensure_drive_propagation_success(body).is_err());
     }
 }
 
@@ -708,7 +747,11 @@ impl ContentsClient {
         let url = self.build_url(remote_path, Some("1"))?;
         let resp = self.http.get(url).send().await?;
         if resp.status() == StatusCode::NOT_FOUND {
-            bail!("File or directory not found: {remote_path}");
+            return Err(HttpStatusError {
+                status: Some(StatusCode::NOT_FOUND),
+                message: format!("File or directory not found: {remote_path}"),
+            }
+            .into());
         }
         let data: Value = resp.error_for_status()?.json().await?;
         if data["type"].as_str() == Some("directory") {

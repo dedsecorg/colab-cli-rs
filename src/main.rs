@@ -303,7 +303,12 @@ impl AppContext {
         let use_pub = self
             .use_public_api_flag
             .unwrap_or_else(|| self.settings_store.load().use_public_api);
-        Ok(ColabClient::new(self.http.clone(), token, use_pub))
+        Ok(ColabClient::new(
+            self.http.clone(),
+            token,
+            use_pub,
+            auth::quota_project(self.auth_provider),
+        ))
     }
 
     fn prune_session(&self, name: &str) {
@@ -597,6 +602,13 @@ fn parse_env_vars(raw_envs: &[String]) -> Vec<(String, String)> {
         out.push((k.to_string(), v.to_string()));
     }
     out
+}
+
+fn exit_on_kernel_error(outputs: &[Value]) {
+    let code = exit_code_from_outputs(outputs);
+    if code != 0 {
+        std::process::exit(code);
+    }
 }
 
 fn strip_bom(s: &str) -> &str {
@@ -1165,18 +1177,27 @@ async fn run_async(cli: Cli) -> Result<()> {
                 .unwrap_or_default();
 
             let tmp = tempfile::Builder::new().suffix(&ext).tempfile()?;
-            let (_, tmp_path) = tmp.keep()?;
+            let tmp_path = tmp.into_temp_path();
 
-            let _ = contents.download(&remote_path, &tmp_path).await;
-            let hash_before = Sha256::digest(fs::read(&tmp_path).unwrap_or_default());
+            if let Err(err) = contents.download(&remote_path, &tmp_path).await {
+                if err
+                    .downcast_ref::<HttpStatusError>()
+                    .and_then(|err| err.status)
+                    != Some(StatusCode::NOT_FOUND)
+                {
+                    return Err(err);
+                }
+            }
+            let hash_before = Sha256::digest(fs::read(&tmp_path)?);
 
             let editor = std::env::var("VISUAL")
                 .or_else(|_| std::env::var("EDITOR"))
                 .unwrap_or_else(|_| "notepad.exe".to_string());
 
-            Command::new(&editor).arg(&tmp_path).status()?;
+            let status = Command::new(&editor).arg(&tmp_path).status()?;
+            anyhow::ensure!(status.success(), "Editor exited with {status}");
 
-            let hash_after = Sha256::digest(fs::read(&tmp_path).unwrap_or_default());
+            let hash_after = Sha256::digest(fs::read(&tmp_path)?);
             if hash_after != hash_before {
                 contents.upload(&tmp_path, &remote_path).await?;
                 ctx.history.log_event(
@@ -1188,7 +1209,6 @@ async fn run_async(cli: Cli) -> Result<()> {
             } else {
                 println!("[colab] No changes made to '{remote_path}'");
             }
-            let _ = fs::remove_file(&tmp_path);
         }
 
         Commands::Exec {
@@ -1417,6 +1437,7 @@ async fn run_async(cli: Cli) -> Result<()> {
                     "execution",
                     json!({ "code": piped, "outputs": outputs, "source": "piped" }),
                 );
+                exit_on_kernel_error(&outputs);
                 return Ok(());
             }
 
@@ -1694,18 +1715,21 @@ async fn run_async(cli: Cli) -> Result<()> {
                 s.session_id.clone(),
             );
             let mut hook = |out: &Value| render_output_item(out, None, false);
-            let outputs = rt
+            let result = rt
                 .execute_code(&code, false, None, Some(&mut hook), None)
-                .await?;
+                .await;
+            s.running = None;
+            s.kernel_id = rt.kernel_id;
+            s.session_id = Some(rt.session_id);
+            ctx.store.add(&s)?;
+            let outputs = result?;
             ctx.history.log_event(
                 &name,
                 "automation_result",
                 json!({ "op": "install", "outputs": outputs }),
             );
 
-            s.running = None;
-            s.kernel_id = rt.kernel_id;
-            ctx.store.add(&s)?;
+            exit_on_kernel_error(&outputs);
         }
 
         Commands::Drivemount { session, path } => {
@@ -1731,7 +1755,7 @@ async fn run_async(cli: Cli) -> Result<()> {
                 s.session_id.clone(),
             );
             let mut hook = |out: &Value| render_output_item(out, None, false);
-            let outputs = rt
+            let result = rt
                 .execute_code(
                     &code,
                     true,
@@ -1739,16 +1763,19 @@ async fn run_async(cli: Cli) -> Result<()> {
                     Some(&mut hook),
                     Some((&client, &s.endpoint)),
                 )
-                .await?;
+                .await;
 
+            s.running = None;
+            s.kernel_id = rt.kernel_id;
+            s.session_id = Some(rt.session_id);
+            ctx.store.add(&s)?;
+            let outputs = result?;
             ctx.history.log_event(
                 &name,
                 "automation_result",
                 json!({ "op": "drivemount", "outputs": outputs }),
             );
-            s.running = None;
-            s.kernel_id = rt.kernel_id;
-            ctx.store.add(&s)?;
+            exit_on_kernel_error(&outputs);
         }
 
         Commands::Auth { session } => {
@@ -1774,6 +1801,7 @@ async fn run_async(cli: Cli) -> Result<()> {
             );
             s.kernel_id = rt.kernel_id;
             ctx.store.add(&s)?;
+            exit_on_kernel_error(&outputs);
         }
 
         Commands::Log {

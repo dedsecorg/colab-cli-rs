@@ -291,8 +291,9 @@ impl ColabRuntime {
                 if msg["content"]["request"]["authType"].as_str() == Some("dfs_ephemeral") {
                     let colab_msg_id = msg["metadata"]["colab_msg_id"].clone();
                     if let Some((colab_client, endpoint)) = drive_hook_ctx {
-                        if let Err(e) = colab_client.propagate_drive_credentials(endpoint).await {
-                            eprintln!("{e}");
+                        if let Err(err) = colab_client.propagate_drive_credentials(endpoint).await {
+                            let _ = ws.close(None).await;
+                            return Err(err);
                         }
                     }
                     let (_, reply) = self.make_jupyter_msg(
@@ -363,7 +364,10 @@ impl ColabRuntime {
                     print!("{prompt}");
                     io::stdout().flush()?;
                     let mut line = String::new();
-                    io::stdin().read_line(&mut line)?;
+                    if io::stdin().read_line(&mut line)? == 0 {
+                        let _ = ws.close(None).await;
+                        bail!("Kernel requested input, but stdin is closed.");
+                    }
                     let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
                     let (_, reply) = self.make_jupyter_msg(
                         "stdin",

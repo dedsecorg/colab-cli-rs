@@ -437,6 +437,33 @@ fn discover_windows_adc_file() -> Option<PathBuf> {
     None
 }
 
+pub fn quota_project(provider: AuthProvider) -> Option<String> {
+    ["COLAB_QUOTA_PROJECT", "GOOGLE_CLOUD_QUOTA_PROJECT"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .find_map(nonempty_project)
+        .or_else(|| {
+            if provider != AuthProvider::Adc {
+                return None;
+            }
+            #[derive(Deserialize)]
+            struct AdcQuota {
+                quota_project_id: Option<String>,
+            }
+            let raw = fs::read_to_string(discover_windows_adc_file()?).ok()?;
+            nonempty_project(
+                serde_json::from_str::<AdcQuota>(&raw)
+                    .ok()?
+                    .quota_project_id?,
+            )
+        })
+}
+
+fn nonempty_project(value: String) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
 async fn get_adc_access_token(http: &Client) -> Result<String> {
     let Some(adc_path) = discover_windows_adc_file() else {
         eprintln!(
