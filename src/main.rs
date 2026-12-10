@@ -4,19 +4,17 @@ mod runtime;
 mod ssh;
 mod state;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use auth::{clear_oauth_token, get_access_token, AuthProvider};
 use chrono::{Duration, Local, Utc};
 use clap::{Parser, Subcommand};
 use client::{
-   format_consumption_status, hardware_label, shape_display_label, Accelerator, ColabClient,
-   ContentsClient, HttpStatusError, Shape, Variant,
+    format_consumption_status, hardware_label, shape_display_label, Accelerator, ColabClient,
+    ContentsClient, HttpStatusError, Shape, Variant,
 };
 use regex::Regex;
 use reqwest::{Client, StatusCode};
-use runtime::{
-   exit_code_from_outputs, is_terminal_error, render_output_item, ColabRuntime,
-};
+use runtime::{exit_code_from_outputs, is_terminal_error, render_output_item, ColabRuntime};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use state::{HistoryLogger, SessionState, SettingsStore, StateStore};
@@ -32,1220 +30,1235 @@ const BUNDLED_SKILL: &str = include_str!("../SKILL.md");
 
 #[derive(Parser)]
 #[command(
-   name = "colab",
-   version,
-   about = "Colab CLI (Native Windows Rust Edition)",
-   arg_required_else_help = true
+    name = "colab",
+    version,
+    about = "Colab CLI (Native Windows Rust Edition)",
+    arg_required_else_help = true
 )]
 struct Cli {
-   /// Path to client OAuth config JSON file
-   #[arg(short = 'c', long = "client-oauth-config", global = true)]
-   client_oauth_config: Option<String>,
+    /// Path to client OAuth config JSON file
+    #[arg(short = 'c', long = "client-oauth-config", global = true)]
+    client_oauth_config: Option<String>,
 
-   /// Path to session state file (~/.config/colab-cli/sessions.json)
-   #[arg(long, global = true)]
-   config: Option<PathBuf>,
+    /// Path to session state file (~/.config/colab-cli/sessions.json)
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
 
-   /// Log all diagnostic output to stderr
-   #[arg(long, global = true)]
-   logtostderr: bool,
+    /// Log all diagnostic output to stderr
+    #[arg(long, global = true)]
+    logtostderr: bool,
 
-   /// Authentication strategy: 'oauth2' or 'adc'
-   #[arg(long, value_enum, default_value_t = AuthProvider::Oauth2, global = true, ignore_case = true)]
-   auth: AuthProvider,
+    /// Authentication strategy: 'oauth2' or 'adc'
+    #[arg(long, value_enum, default_value_t = AuthProvider::Oauth2, global = true, ignore_case = true)]
+    auth: AuthProvider,
 
-   /// Use the Colab Public API (colaboratory.googleapis.com)
-   #[arg(long, env = "COLAB_CLI_PUBLIC_API", global = true)]
-   public_api: bool,
+    /// Use the Colab Public API (colaboratory.googleapis.com)
+    #[arg(long, env = "COLAB_CLI_PUBLIC_API", global = true)]
+    public_api: bool,
 
-   /// Force the legacy Colab Tunnel API (colab.research.google.com)
-   #[arg(long, global = true, overrides_with = "public_api")]
-   no_public_api: bool,
+    /// Force the legacy Colab Tunnel API (colab.research.google.com)
+    #[arg(long, global = true, overrides_with = "public_api")]
+    no_public_api: bool,
 
-   #[command(subcommand)]
-   command: Commands,
+    #[command(subcommand)]
+    command: Commands,
 }
 
 #[derive(Subcommand)]
 enum Commands {
-   /// Create a new Colab session
-   #[command(visible_alias = "start")]
-   New {
-       #[arg(short = 's', long)]
-       session: Option<String>,
-       #[arg(long)]
-       gpu: Option<String>,
-       #[arg(long)]
-       tpu: Option<String>,
-       #[arg(long)]
-       high_mem: bool,
-   },
-   /// List all active sessions
-   Sessions,
-   /// Show session status
-   Status {
-       #[arg(short = 's', long)]
-       session: Option<String>,
-   },
-   /// Stop a session, or all sessions with --all
-   Stop {
-       #[arg(short = 's', long)]
-       session: Option<String>,
-       #[arg(long)]
-       all: bool,
-   },
-   /// Restart a session's kernel
-   #[command(name = "restart-kernel")]
-   RestartKernel {
-       #[arg(short = 's', long)]
-       session: Option<String>,
-   },
-   /// Execute code or a notebook (.py / .ipynb / stdin) in a session
-   Exec {
-       #[arg(short = 's', long)]
-       session: Option<String>,
-       #[arg(short = 'f', long)]
-       file: Option<PathBuf>,
-       #[arg(long)]
-       output_image: Option<PathBuf>,
-       #[arg(long, default_value_t = 30.0)]
-       timeout: f64,
-       #[arg(long)]
-       env: Vec<String>,
-   },
-   /// Start an interactive Python REPL on the remote runtime
-   Repl {
-       #[arg(short = 's', long)]
-       session: Option<String>,
-       #[arg(long)]
-       output_image: Option<PathBuf>,
-   },
-   /// Run a Python script on a fresh Colab VM, then release the VM
-   #[command(trailing_var_arg = true)]
-   Run {
-       #[arg(short = 's', long)]
-       session: Option<String>,
-       #[arg(long)]
-       gpu: Option<String>,
-       #[arg(long)]
-       tpu: Option<String>,
-       #[arg(long)]
-       high_mem: bool,
-       #[arg(long)]
-       keep: bool,
-       #[arg(long, default_value_t = 30.0)]
-       timeout: f64,
-       #[arg(long)]
-       env: Vec<String>,
-       script: PathBuf,
-       #[arg(allow_hyphen_values = true)]
-       script_args: Vec<String>,
-   },
-   /// Connect to a Colab runtime via SSH (or run as OpenSSH ProxyCommand)
-   #[command(trailing_var_arg = true)]
-   Ssh {
-       #[arg(short = 's', long)]
-       session: Option<String>,
-       #[arg(long)]
-       proxy_mode: bool,
-       #[arg(short = 'i', long)]
-       identity: Option<String>,
-       #[arg(long)]
-       gpu: Option<String>,
-       #[arg(long)]
-       tpu: Option<String>,
-       #[arg(long)]
-       high_mem: bool,
-       #[arg(long)]
-       rm: bool,
-       #[arg(long)]
-       force: bool,
-       #[arg(long = "colab-internal-mode", hide = true, default_value = "proxy")]
-       ssh_mode: String,
-       #[arg(allow_hyphen_values = true)]
-       cmd: Vec<String>,
-   },
-   /// List files in a session
-   Ls {
-       #[arg(short = 's', long)]
-       session: Option<String>,
-       #[arg(default_value = "content")]
-       path: String,
-   },
-   /// Remove a remote file
-   Rm {
-       #[arg(short = 's', long)]
-       session: Option<String>,
-       path: String,
-   },
-   /// Upload a local file to a session
-   Upload {
-       #[arg(short = 's', long)]
-       session: Option<String>,
-       local_path: PathBuf,
-       remote_path: String,
-   },
-   /// Download a file from a session
-   Download {
-       #[arg(short = 's', long)]
-       session: Option<String>,
-       remote_path: String,
-       local_path: PathBuf,
-   },
-   /// Edit a remote file in your local Windows editor (%EDITOR% or notepad.exe)
-   Edit {
-       #[arg(short = 's', long)]
-       session: Option<String>,
-       remote_path: String,
-   },
-   /// Install Python packages on the VM (prefers uv, falls back to pip)
-   Install {
-       #[arg(short = 's', long)]
-       session: Option<String>,
-       #[arg(short = 'r', long)]
-       requirement: Option<PathBuf>,
-       packages: Vec<String>,
-   },
-   /// Mount Google Drive on the VM (/content/drive)
-   Drivemount {
-       #[arg(short = 's', long)]
-       session: Option<String>,
-       #[arg(default_value = "/content/drive")]
-       path: String,
-   },
-   /// Authenticate with Google inside the remote VM
-   #[command(hide = true)]
-   Auth {
-       #[arg(short = 's', long)]
-       session: Option<String>,
-   },
-   /// Show account compute-unit usage rate and balance
-   Usage,
-   /// Print a browser URL that connects to an existing session
-   Url {
-       #[arg(short = 's', long)]
-       session: Option<String>,
-       #[arg(long, default_value = "https://colab.research.google.com")]
-       host: String,
-       #[arg(long)]
-       open: bool,
-   },
-   /// Manage and view session history logs
-   Log {
-       #[arg(short = 's', long)]
-       session: Option<String>,
-       #[arg(short = 'n', long)]
-       lines: Option<usize>,
-       #[arg(short = 't', long = "type")]
-       event_type: Option<String>,
-       #[arg(short = 'o', long)]
-       output: Option<PathBuf>,
-   },
-   /// Open the Colab signup page to manage compute units
-   Pay,
-   /// Sign out by clearing local OAuth2 credentials
-   Logout,
-   /// Show the version of Colab CLI
-   Version,
-   /// Print the bundled README documentation
-   #[command(visible_alias = "README")]
-   Readme,
-   /// Print the bundled Colab operator skill
-   #[command(visible_alias = "SKILL")]
-   Skill,
-   /// [debug] Print active credentials' identity, scopes, and expiry
-   #[command(hide = true)]
-   Whoami,
-   /// [debug] Probe whether active credentials can access Public and Tunnel APIs
-   #[command(name = "test-public-api", hide = true)]
-   TestPublicApi,
+    /// Create a new Colab session
+    #[command(visible_alias = "start")]
+    New {
+        #[arg(short = 's', long)]
+        session: Option<String>,
+        #[arg(long)]
+        gpu: Option<String>,
+        #[arg(long)]
+        tpu: Option<String>,
+        #[arg(long)]
+        high_mem: bool,
+    },
+    /// List all active sessions
+    Sessions,
+    /// Show session status
+    Status {
+        #[arg(short = 's', long)]
+        session: Option<String>,
+    },
+    /// Stop a session, or all sessions with --all
+    Stop {
+        #[arg(short = 's', long)]
+        session: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Restart a session's kernel
+    #[command(name = "restart-kernel")]
+    RestartKernel {
+        #[arg(short = 's', long)]
+        session: Option<String>,
+    },
+    /// Execute code or a notebook (.py / .ipynb / stdin) in a session
+    Exec {
+        #[arg(short = 's', long)]
+        session: Option<String>,
+        #[arg(short = 'f', long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        output_image: Option<PathBuf>,
+        #[arg(long, default_value_t = 30.0)]
+        timeout: f64,
+        #[arg(long)]
+        env: Vec<String>,
+    },
+    /// Start an interactive Python REPL on the remote runtime
+    Repl {
+        #[arg(short = 's', long)]
+        session: Option<String>,
+        #[arg(long)]
+        output_image: Option<PathBuf>,
+    },
+    /// Run a Python script on a fresh Colab VM, then release the VM
+    #[command(trailing_var_arg = true)]
+    Run {
+        #[arg(short = 's', long)]
+        session: Option<String>,
+        #[arg(long)]
+        gpu: Option<String>,
+        #[arg(long)]
+        tpu: Option<String>,
+        #[arg(long)]
+        high_mem: bool,
+        #[arg(long)]
+        keep: bool,
+        #[arg(long, default_value_t = 30.0)]
+        timeout: f64,
+        #[arg(long)]
+        env: Vec<String>,
+        script: PathBuf,
+        #[arg(allow_hyphen_values = true)]
+        script_args: Vec<String>,
+    },
+    /// Connect to a Colab runtime via SSH (or run as OpenSSH ProxyCommand)
+    #[command(trailing_var_arg = true)]
+    Ssh {
+        #[arg(short = 's', long)]
+        session: Option<String>,
+        #[arg(long)]
+        proxy_mode: bool,
+        #[arg(short = 'i', long)]
+        identity: Option<String>,
+        #[arg(long)]
+        gpu: Option<String>,
+        #[arg(long)]
+        tpu: Option<String>,
+        #[arg(long)]
+        high_mem: bool,
+        #[arg(long)]
+        rm: bool,
+        #[arg(long)]
+        force: bool,
+        #[arg(long = "colab-internal-mode", hide = true, default_value = "proxy")]
+        ssh_mode: String,
+        #[arg(allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
+    /// List files in a session
+    Ls {
+        #[arg(short = 's', long)]
+        session: Option<String>,
+        #[arg(default_value = "content")]
+        path: String,
+    },
+    /// Remove a remote file
+    Rm {
+        #[arg(short = 's', long)]
+        session: Option<String>,
+        path: String,
+    },
+    /// Upload a local file to a session
+    Upload {
+        #[arg(short = 's', long)]
+        session: Option<String>,
+        local_path: PathBuf,
+        remote_path: String,
+    },
+    /// Download a file from a session
+    Download {
+        #[arg(short = 's', long)]
+        session: Option<String>,
+        remote_path: String,
+        local_path: PathBuf,
+    },
+    /// Edit a remote file in your local Windows editor (%EDITOR% or notepad.exe)
+    Edit {
+        #[arg(short = 's', long)]
+        session: Option<String>,
+        remote_path: String,
+    },
+    /// Install Python packages on the VM (prefers uv, falls back to pip)
+    Install {
+        #[arg(short = 's', long)]
+        session: Option<String>,
+        #[arg(short = 'r', long)]
+        requirement: Option<PathBuf>,
+        packages: Vec<String>,
+    },
+    /// Mount Google Drive on the VM (/content/drive)
+    Drivemount {
+        #[arg(short = 's', long)]
+        session: Option<String>,
+        #[arg(default_value = "/content/drive")]
+        path: String,
+    },
+    /// Authenticate with Google inside the remote VM
+    #[command(hide = true)]
+    Auth {
+        #[arg(short = 's', long)]
+        session: Option<String>,
+    },
+    /// Show account compute-unit usage rate and balance
+    Usage,
+    /// Print a browser URL that connects to an existing session
+    Url {
+        #[arg(short = 's', long)]
+        session: Option<String>,
+        #[arg(long, default_value = "https://colab.research.google.com")]
+        host: String,
+        #[arg(long)]
+        open: bool,
+    },
+    /// Manage and view session history logs
+    Log {
+        #[arg(short = 's', long)]
+        session: Option<String>,
+        #[arg(short = 'n', long)]
+        lines: Option<usize>,
+        #[arg(short = 't', long = "type")]
+        event_type: Option<String>,
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+    },
+    /// Open the Colab signup page to manage compute units
+    Pay,
+    /// Sign out by clearing local OAuth2 credentials
+    Logout,
+    /// Show the version of Colab CLI
+    Version,
+    /// Print the bundled README documentation
+    #[command(visible_alias = "README")]
+    Readme,
+    /// Print the bundled Colab operator skill
+    #[command(visible_alias = "SKILL")]
+    Skill,
+    /// [debug] Print active credentials' identity, scopes, and expiry
+    #[command(hide = true)]
+    Whoami,
+    /// [debug] Probe whether active credentials can access Public and Tunnel APIs
+    #[command(name = "test-public-api", hide = true)]
+    TestPublicApi,
 }
 
 struct AppContext {
-   http: Client,
-   store: StateStore,
-   settings_store: SettingsStore,
-   history: HistoryLogger,
-   oauth_cfg_path: Option<String>,
-   config_override: Option<PathBuf>,
-   auth_provider: AuthProvider,
-   use_public_api_flag: Option<bool>,
+    http: Client,
+    store: StateStore,
+    settings_store: SettingsStore,
+    history: HistoryLogger,
+    oauth_cfg_path: Option<String>,
+    config_override: Option<PathBuf>,
+    auth_provider: AuthProvider,
+    use_public_api_flag: Option<bool>,
 }
 
 impl AppContext {
-   fn new(cli: &Cli) -> Result<Self> {
-       let use_public_api_flag = if cli.public_api {
-           Some(true)
-       } else if cli.no_public_api {
-           Some(false)
-       } else {
-           None
-       };
+    fn new(cli: &Cli) -> Result<Self> {
+        let use_public_api_flag = if cli.public_api {
+            Some(true)
+        } else if cli.no_public_api {
+            Some(false)
+        } else {
+            None
+        };
 
-       Ok(Self {
-           http: Client::builder()
-               .user_agent("colab-cli")
-               .build()?,
-           store: StateStore::new(cli.config.as_deref())?,
-           settings_store: SettingsStore::new()?,
-           history: HistoryLogger::new()?,
-           oauth_cfg_path: cli.client_oauth_config.clone(),
-           config_override: cli.config.clone(),
-           auth_provider: cli.auth,
-           use_public_api_flag,
-       })
-   }
+        Ok(Self {
+            http: Client::builder().user_agent("colab-cli").build()?,
+            store: StateStore::new(cli.config.as_deref())?,
+            settings_store: SettingsStore::new()?,
+            history: HistoryLogger::new()?,
+            oauth_cfg_path: cli.client_oauth_config.clone(),
+            config_override: cli.config.clone(),
+            auth_provider: cli.auth,
+            use_public_api_flag,
+        })
+    }
 
-   async fn client(&self) -> Result<ColabClient> {
-       let token = get_access_token(
-           &self.http,
-           self.oauth_cfg_path.as_deref(),
-           self.auth_provider,
-           false,
-       )
-       .await?;
-       let use_pub = self
-           .use_public_api_flag
-           .unwrap_or_else(|| self.settings_store.load().use_public_api);
-       Ok(ColabClient::new(self.http.clone(), token, use_pub))
-   }
+    async fn client(&self) -> Result<ColabClient> {
+        let token = get_access_token(
+            &self.http,
+            self.oauth_cfg_path.as_deref(),
+            self.auth_provider,
+            false,
+        )
+        .await?;
+        let use_pub = self
+            .use_public_api_flag
+            .unwrap_or_else(|| self.settings_store.load().use_public_api);
+        Ok(ColabClient::new(self.http.clone(), token, use_pub))
+    }
 
-   fn prune_session(&self, name: &str) {
-       let _ = self.store.remove(name);
-       self.history
-           .log_event(name, "session_terminated", json!({ "reason": "pruned" }));
-   }
+    fn prune_session(&self, name: &str) {
+        let _ = self.store.remove(name);
+        self.history
+            .log_event(name, "session_terminated", json!({ "reason": "pruned" }));
+    }
 
-   async fn sync_sessions(&self) -> Result<(HashMap<String, SessionState>, Vec<client::ListedAssignment>)> {
-       let mut local = self.store.list();
-       let client = self.client().await?;
-       let assignments = client.list_assignments(Some(&self.settings_store)).await?;
+    async fn sync_sessions(
+        &self,
+    ) -> Result<(HashMap<String, SessionState>, Vec<client::ListedAssignment>)> {
+        let mut local = self.store.list();
+        let client = self.client().await?;
+        let assignments = client.list_assignments(Some(&self.settings_store)).await?;
 
-       if local.is_empty() {
-           return Ok((local, assignments));
-       }
+        if local.is_empty() {
+            return Ok((local, assignments));
+        }
 
-       let by_ep: HashMap<&str, &client::ListedAssignment> = assignments
-           .iter()
-           .map(|a| (a.endpoint.as_str(), a))
-           .collect();
+        let by_ep: HashMap<&str, &client::ListedAssignment> = assignments
+            .iter()
+            .map(|a| (a.endpoint.as_str(), a))
+            .collect();
 
-       let mut pruned = 0;
-       let names: Vec<String> = local.keys().cloned().collect();
-       for name in names {
-           if let Some(s) = local.get_mut(&name) {
-               if let Some(remote) = by_ep.get(s.endpoint.as_str()) {
-                   s.token = remote.runtime_proxy_info.token.clone();
-                   s.url = remote.runtime_proxy_info.url.clone();
-                   s.token_expires_at = Some(remote.runtime_proxy_info.expires_at());
-                   let _ = self.store.add(s);
-               } else {
-                   self.prune_session(&name);
-                   local.remove(&name);
-                   pruned += 1;
-               }
-           }
-       }
+        let mut pruned = 0;
+        let names: Vec<String> = local.keys().cloned().collect();
+        for name in names {
+            if let Some(s) = local.get_mut(&name) {
+                if let Some(remote) = by_ep.get(s.endpoint.as_str()) {
+                    s.token = remote.runtime_proxy_info.token.clone();
+                    s.url = remote.runtime_proxy_info.url.clone();
+                    s.token_expires_at = Some(remote.runtime_proxy_info.expires_at());
+                    let _ = self.store.add(s);
+                } else {
+                    self.prune_session(&name);
+                    local.remove(&name);
+                    pruned += 1;
+                }
+            }
+        }
 
-       if pruned > 0 {
-           eprintln!("[colab] Pruned {pruned} stale local session(s).");
-       }
-       Ok((local, assignments))
-   }
+        if pruned > 0 {
+            eprintln!("[colab] Pruned {pruned} stale local session(s).");
+        }
+        Ok((local, assignments))
+    }
 
-   async fn resolve_session_name(&self, explicit: Option<&str>) -> Result<String> {
-       if let Some(s) = explicit {
-           return Ok(s.to_string());
-       }
-       let local = self.store.list();
-       if local.is_empty() {
-           eprintln!("[colab] Error: No active sessions found. Create one with 'colab new'.");
-           std::process::exit(1);
-       }
-       let (synced, _) = self.sync_sessions().await?;
-       let mut names: Vec<String> = synced.keys().cloned().collect();
-       names.sort();
-       match names.len() {
-           0 => {
-               eprintln!("[colab] Error: No active sessions found. Create one with 'colab new'.");
-               std::process::exit(1);
-           }
-           1 => {
-               eprintln!("[colab] Using unique session '{}'.", names[0]);
-               Ok(names.remove(0))
-           }
-           _ => {
-               eprintln!(
-                   "[colab] Error: Multiple active sessions found. Specify one with -s: {}",
-                   names.join(", ")
-               );
-               std::process::exit(1);
-           }
-       }
-   }
+    async fn resolve_session_name(&self, explicit: Option<&str>) -> Result<String> {
+        if let Some(s) = explicit {
+            return Ok(s.to_string());
+        }
+        let local = self.store.list();
+        if local.is_empty() {
+            eprintln!("[colab] Error: No active sessions found. Create one with 'colab new'.");
+            std::process::exit(1);
+        }
+        let (synced, _) = self.sync_sessions().await?;
+        let mut names: Vec<String> = synced.keys().cloned().collect();
+        names.sort();
+        match names.len() {
+            0 => {
+                eprintln!("[colab] Error: No active sessions found. Create one with 'colab new'.");
+                std::process::exit(1);
+            }
+            1 => {
+                eprintln!("[colab] Using unique session '{}'.", names[0]);
+                Ok(names.remove(0))
+            }
+            _ => {
+                eprintln!(
+                    "[colab] Error: Multiple active sessions found. Specify one with -s: {}",
+                    names.join(", ")
+                );
+                std::process::exit(1);
+            }
+        }
+    }
 
-   async fn get_fresh_session(
-       &self,
-       name: &str,
-       ignore_missing: bool,
-   ) -> Result<Option<SessionState>> {
-       let mut s_opt = self.store.get(name);
-       if let Some(ref mut s) = s_opt {
-           let needs_refresh = match s.token_expires_at {
-               Some(exp) => exp - Utc::now() <= Duration::minutes(5),
-               None => true,
-           };
-           if needs_refresh {
-               let client = self.client().await?;
-               let assignments = client.list_assignments(Some(&self.settings_store)).await?;
-               if let Some(found) = assignments.iter().find(|a| a.endpoint == s.endpoint) {
-                   s.token = found.runtime_proxy_info.token.clone();
-                   s.url = found.runtime_proxy_info.url.clone();
-                   s.token_expires_at = Some(found.runtime_proxy_info.expires_at());
-                   self.store.add(s)?;
-               } else {
-                   self.prune_session(name);
-                   s_opt = None;
-               }
-           }
-       }
-       if s_opt.is_none() && !ignore_missing {
-           eprintln!("[colab] Session '{name}' not found.");
-           std::process::exit(1);
-       }
-       Ok(s_opt)
-   }
+    async fn get_fresh_session(
+        &self,
+        name: &str,
+        ignore_missing: bool,
+    ) -> Result<Option<SessionState>> {
+        let mut s_opt = self.store.get(name);
+        if let Some(ref mut s) = s_opt {
+            let needs_refresh = match s.token_expires_at {
+                Some(exp) => exp - Utc::now() <= Duration::minutes(5),
+                None => true,
+            };
+            if needs_refresh {
+                let client = self.client().await?;
+                let assignments = client.list_assignments(Some(&self.settings_store)).await?;
+                if let Some(found) = assignments.iter().find(|a| a.endpoint == s.endpoint) {
+                    s.token = found.runtime_proxy_info.token.clone();
+                    s.url = found.runtime_proxy_info.url.clone();
+                    s.token_expires_at = Some(found.runtime_proxy_info.expires_at());
+                    self.store.add(s)?;
+                } else {
+                    self.prune_session(name);
+                    s_opt = None;
+                }
+            }
+        }
+        if s_opt.is_none() && !ignore_missing {
+            eprintln!("[colab] Session '{name}' not found.");
+            std::process::exit(1);
+        }
+        Ok(s_opt)
+    }
 
-   async fn create_session(
-       &self,
-       name: String,
-       gpu: Option<&str>,
-       tpu: Option<&str>,
-       high_mem: bool,
-       via: Option<&str>,
-   ) -> Result<SessionState> {
-       let (variant, accelerator, shape) = resolve_runtime_options(gpu, tpu, high_mem);
-       if high_mem && !accelerator.supports_high_mem() {
-           eprintln!(
-               "[colab] --high-mem ignored: this accelerator only offers one machine shape."
-           );
-       }
+    async fn create_session(
+        &self,
+        name: String,
+        gpu: Option<&str>,
+        tpu: Option<&str>,
+        high_mem: bool,
+        via: Option<&str>,
+    ) -> Result<SessionState> {
+        let (variant, accelerator, shape) = resolve_runtime_options(gpu, tpu, high_mem);
+        if high_mem && !accelerator.supports_high_mem() {
+            eprintln!(
+                "[colab] --high-mem ignored: this accelerator only offers one machine shape."
+            );
+        }
 
-       eprintln!("[colab] Creating session '{name}'...");
-       let client = self.client().await?;
-       let (endpoint, rpi) = match client.assign(variant, accelerator, shape).await {
-           Ok(res) => res,
-           Err(e) => handle_assign_error(e, accelerator, shape),
-       };
+        eprintln!("[colab] Creating session '{name}'...");
+        let client = self.client().await?;
+        let (endpoint, rpi) = match client.assign(variant, accelerator, shape).await {
+            Ok(res) => res,
+            Err(e) => handle_assign_error(e, accelerator, shape),
+        };
 
-       let s = SessionState {
-           name: name.clone(),
-           token: rpi.token.clone(),
-           url: rpi.url.clone(),
-           endpoint: endpoint.clone(),
-           token_expires_at: Some(rpi.expires_at()),
-           variant: variant.as_str().to_string(),
-           accelerator: accelerator.as_str().to_string(),
-           machine_shape: shape.name().to_string(),
-           kernel_id: None,
-           session_id: None,
-           last_execution: None,
-           running: None,
-       };
+        let s = SessionState {
+            name: name.clone(),
+            token: rpi.token.clone(),
+            url: rpi.url.clone(),
+            endpoint: endpoint.clone(),
+            token_expires_at: Some(rpi.expires_at()),
+            variant: variant.as_str().to_string(),
+            accelerator: accelerator.as_str().to_string(),
+            machine_shape: shape.name().to_string(),
+            kernel_id: None,
+            session_id: None,
+            last_execution: None,
+            running: None,
+        };
 
-       self.store.add(&s)?;
-       let mut ev = json!({
-           "endpoint": endpoint,
-           "variant": s.variant,
-           "accelerator": s.accelerator,
-           "machine_shape": s.machine_shape,
-       });
-       if let Some(v) = via {
-           ev["via"] = Value::String(v.to_string());
-       }
-       self.history.log_event(&name, "session_created", ev);
-       Ok(s)
-   }
+        self.store.add(&s)?;
+        let mut ev = json!({
+            "endpoint": endpoint,
+            "variant": s.variant,
+            "accelerator": s.accelerator,
+            "machine_shape": s.machine_shape,
+        });
+        if let Some(v) = via {
+            ev["via"] = Value::String(v.to_string());
+        }
+        self.history.log_event(&name, "session_created", ev);
+        Ok(s)
+    }
 
-   async fn stop_one(&self, name: &str, s: &SessionState, reason: &str) -> Result<()> {
-       eprintln!("[colab] Stopping session '{name}'...");
-       if s.kernel_id.is_some() {
-           let rt = ColabRuntime::new(
-               self.http.clone(),
-               &s.url,
-               &s.token,
-               s.kernel_id.clone(),
-               s.session_id.clone(),
-           );
-           let _ = rt.shutdown_kernel().await;
-       }
-       let client = self.client().await?;
-       client.unassign(&s.endpoint).await?;
-       self.store.remove(name)?;
-       self.history
-           .log_event(name, "session_terminated", json!({ "reason": reason }));
-       Ok(())
-   }
+    async fn stop_one(&self, name: &str, s: &SessionState, reason: &str) -> Result<()> {
+        eprintln!("[colab] Stopping session '{name}'...");
+        if s.kernel_id.is_some() {
+            let rt = ColabRuntime::new(
+                self.http.clone(),
+                &s.url,
+                &s.token,
+                s.kernel_id.clone(),
+                s.session_id.clone(),
+            );
+            let _ = rt.shutdown_kernel().await;
+        }
+        let client = self.client().await?;
+        client.unassign(&s.endpoint).await?;
+        self.store.remove(name)?;
+        self.history
+            .log_event(name, "session_terminated", json!({ "reason": reason }));
+        Ok(())
+    }
 }
 
 fn resolve_runtime_options(
-   gpu: Option<&str>,
-   tpu: Option<&str>,
-   high_mem: bool,
+    gpu: Option<&str>,
+    tpu: Option<&str>,
+    high_mem: bool,
 ) -> (Variant, Accelerator, Shape) {
-   let (variant, acc) = if let Some(t) = tpu {
-       let a = match t.to_ascii_lowercase().as_str() {
-           "v5e1" => Accelerator::V5E1,
-           "v6e1" => Accelerator::V6E1,
-           _ => {
-               eprintln!("[colab] Unsupported --tpu {t:?}. Supported: V5E1, V6E1.");
-               std::process::exit(2);
-           }
-       };
-       (Variant::Tpu, a)
-   } else if let Some(g) = gpu {
-       let a = match g.to_ascii_lowercase().as_str() {
-           "t4" => Accelerator::T4,
-           "l4" => Accelerator::L4,
-           "g4" => Accelerator::G4,
-           "h100" => Accelerator::H100,
-           "a100" => Accelerator::A100,
-           _ => {
-               eprintln!(
-                   "[colab] Unsupported --gpu {g:?}. Supported: T4, L4, G4, H100, A100."
-               );
-               std::process::exit(2);
-           }
-       };
-       (Variant::Gpu, a)
-   } else {
-       (Variant::Default, Accelerator::NONE)
-   };
+    let (variant, acc) = if let Some(t) = tpu {
+        let a = match t.to_ascii_lowercase().as_str() {
+            "v5e1" => Accelerator::V5E1,
+            "v6e1" => Accelerator::V6E1,
+            _ => {
+                eprintln!("[colab] Unsupported --tpu {t:?}. Supported: V5E1, V6E1.");
+                std::process::exit(2);
+            }
+        };
+        (Variant::Tpu, a)
+    } else if let Some(g) = gpu {
+        let a = match g.to_ascii_lowercase().as_str() {
+            "t4" => Accelerator::T4,
+            "l4" => Accelerator::L4,
+            "g4" => Accelerator::G4,
+            "h100" => Accelerator::H100,
+            "a100" => Accelerator::A100,
+            _ => {
+                eprintln!("[colab] Unsupported --gpu {g:?}. Supported: T4, L4, G4, H100, A100.");
+                std::process::exit(2);
+            }
+        };
+        (Variant::Gpu, a)
+    } else {
+        (Variant::Default, Accelerator::NONE)
+    };
 
-   let shape = if high_mem && acc.supports_high_mem() {
-       Shape::HighRam
-   } else {
-       Shape::Standard
-   };
-   (variant, acc, shape)
+    let shape = if high_mem && acc.supports_high_mem() {
+        Shape::HighRam
+    } else {
+        Shape::Standard
+    };
+    (variant, acc, shape)
 }
 
 fn handle_assign_error(err: HttpStatusError, acc: Accelerator, shape: Shape) -> ! {
-   match err.status {
-       Some(StatusCode::PRECONDITION_FAILED) => {
-           eprintln!(
-               "[colab] Allocation refused (precondition failed / HTTP 412). Too many active \
+    match err.status {
+        Some(StatusCode::PRECONDITION_FAILED) => {
+            eprintln!(
+                "[colab] Allocation refused (precondition failed / HTTP 412). Too many active \
                sessions or temporary quota limit. Run `colab stop` to free a session."
-           );
-       }
-       Some(StatusCode::BAD_REQUEST) if acc != Accelerator::NONE => {
-           eprintln!(
-               "[colab] Backend rejected accelerator '{}'. Your account tier may not have \
+            );
+        }
+        Some(StatusCode::BAD_REQUEST) if acc != Accelerator::NONE => {
+            eprintln!(
+                "[colab] Backend rejected accelerator '{}'. Your account tier may not have \
                entitlement for it. Try `--gpu T4` or omit `--gpu` for CPU.",
-               acc.as_str()
-           );
-       }
-       Some(s) if matches!(s.as_u16(), 502..=504) => {
-           let hint = if shape == Shape::HighRam {
-               " or omit --high-mem"
-           } else {
-               ""
-           };
-           eprintln!(
+                acc.as_str()
+            );
+        }
+        Some(s) if matches!(s.as_u16(), 502..=504) => {
+            let hint = if shape == Shape::HighRam {
+                " or omit --high-mem"
+            } else {
+                ""
+            };
+            eprintln!(
                "[colab] Backend returned HTTP {} while allocating {}. Capacity may be \
                temporarily unavailable; retry, try another accelerator{}, or check `colab sessions`.",
                s.as_u16(),
                hardware_label(acc.as_str()),
                hint
            );
-       }
-       _ => {
-           eprintln!("[colab] Allocation failed: {}", err.message);
-       }
-   }
-   std::process::exit(1);
+        }
+        _ => {
+            eprintln!("[colab] Allocation failed: {}", err.message);
+        }
+    }
+    std::process::exit(1);
 }
 
 fn format_session_line(
-   name: &str,
-   endpoint: &str,
-   accelerator: &str,
-   variant: &str,
-   shape: &str,
-   status: Option<&str>,
+    name: &str,
+    endpoint: &str,
+    accelerator: &str,
+    variant: &str,
+    shape: &str,
+    status: Option<&str>,
 ) -> String {
-   let mut parts = vec![
-       format!("[{name}] {endpoint}"),
-       format!("Hardware: {}", hardware_label(accelerator)),
-       format!("Shape: {}", shape_display_label(shape)),
-       format!("Variant: {variant}"),
-   ];
-   if let Some(st) = status {
-       parts.push(format!("Status: {st}"));
-   }
-   parts.join(" | ")
+    let mut parts = vec![
+        format!("[{name}] {endpoint}"),
+        format!("Hardware: {}", hardware_label(accelerator)),
+        format!("Shape: {}", shape_display_label(shape)),
+        format!("Variant: {variant}"),
+    ];
+    if let Some(st) = status {
+        parts.push(format!("Status: {st}"));
+    }
+    parts.join(" | ")
 }
 
 fn parse_env_vars(raw_envs: &[String]) -> Vec<(String, String)> {
-   let key_re = Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").unwrap();
-   let mut out = Vec::new();
-   for item in raw_envs {
-       let Some((k, v)) = item.split_once('=') else {
-           eprintln!("[colab] Invalid --env value {item:?}. Expected KEY=VALUE.");
-           std::process::exit(2);
-       };
-       if !key_re.is_match(k) {
-           eprintln!("[colab] Invalid --env key {k:?}.");
-           std::process::exit(2);
-       }
-       out.push((k.to_string(), v.to_string()));
-   }
-   out
+    let key_re = Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").unwrap();
+    let mut out = Vec::new();
+    for item in raw_envs {
+        let Some((k, v)) = item.split_once('=') else {
+            eprintln!("[colab] Invalid --env value {item:?}. Expected KEY=VALUE.");
+            std::process::exit(2);
+        };
+        if !key_re.is_match(k) {
+            eprintln!("[colab] Invalid --env key {k:?}.");
+            std::process::exit(2);
+        }
+        out.push((k.to_string(), v.to_string()));
+    }
+    out
+}
+
+fn strip_bom(s: &str) -> &str {
+    s.trim_start_matches('\u{feff}')
+}
+
+#[cfg(test)]
+#[test]
+fn strips_only_leading_bom_markers() {
+    assert_eq!(
+        strip_bom("\u{feff}\u{feff}#!/usr/bin/env python\n"),
+        "#!/usr/bin/env python\n"
+    );
+    assert_eq!(strip_bom("print('\u{feff}')"), "print('\u{feff}')");
+    assert_eq!(strip_bom(""), "");
 }
 
 fn build_env_prelude(envs: &[(String, String)]) -> String {
-   if envs.is_empty() {
-       return String::new();
-   }
-   let mut s = String::from("import os\n");
-   for (k, v) in envs {
-       s.push_str(&format!(
-           "os.environ[{}] = {}\n",
-           serde_json::to_string(k).unwrap(),
-           serde_json::to_string(v).unwrap()
-       ));
-   }
-   s
+    if envs.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from("import os\n");
+    for (k, v) in envs {
+        s.push_str(&format!(
+            "os.environ[{}] = {}\n",
+            serde_json::to_string(k).unwrap(),
+            serde_json::to_string(v).unwrap()
+        ));
+    }
+    s
 }
 
 fn export_history(events: &[Value], session_name: &str, output_path: &Path) -> Result<()> {
-   let ext = output_path
-       .extension()
-       .and_then(|e| e.to_str())
-       .unwrap_or("")
-       .to_ascii_lowercase();
+    let ext = output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
 
-   match ext.as_str() {
-       "jsonl" => {
-           let mut lines = String::new();
-           for ev in events {
-               lines.push_str(&serde_json::to_string(ev)?);
-               lines.push('\n');
-           }
-           fs::write(output_path, lines)?;
-       }
-       "md" => {
-           let mut md = format!("# Colab Session: {session_name}\n\n");
-           for ev in events {
-               let ts = ev["timestamp"]
-                   .as_str()
-                   .unwrap_or("")
-                   .split('.')
-                   .next()
-                   .unwrap_or("")
-                   .replace('T', " ");
-               match ev["event_type"].as_str().unwrap_or("") {
-                   "execution" => {
-                       let code = ev["code"].as_str().unwrap_or("");
-                       md.push_str(&format!("### Execution ({ts})\n```python\n{code}\n```\n\n"));
-                       if let Some(outs) = ev["outputs"].as_array() {
-                           for o in outs {
-                               if let Some(t) = o["text"].as_str() {
-                                   md.push_str(&format!("**Output**:\n```\n{t}```\n\n"));
-                               }
-                           }
-                       }
-                   }
-                   "session_created" => {
-                       md.push_str(&format!(
-                           "## Session Created: {ts}\n- Endpoint: `{}`\n\n",
-                           ev["endpoint"].as_str().unwrap_or("")
-                       ));
-                   }
-                   "file_operation" => {
-                       let p = ev["path"]
-                           .as_str()
-                           .or_else(|| ev["remote"].as_str())
-                           .unwrap_or("");
-                       md.push_str(&format!(
-                           "*File Operation*: `{}` on `{p}`\n\n",
-                           ev["op"].as_str().unwrap_or("")
-                       ));
-                   }
-                   _ => {}
-               }
-           }
-           fs::write(output_path, md)?;
-       }
-       "txt" => {
-           let mut txt = format!("Colab Session: {session_name}\n====================\n\n");
-           for ev in events {
-               let ts = ev["timestamp"]
-                   .as_str()
-                   .unwrap_or("")
-                   .split('.')
-                   .next()
-                   .unwrap_or("")
-                   .replace('T', " ");
-               let et = ev["event_type"].as_str().unwrap_or("unknown");
-               if et == "execution" {
-                   txt.push_str(&format!(
-                       "[{ts}] EXECUTION: {}\n",
-                       ev["code"].as_str().unwrap_or("").trim()
-                   ));
-               } else {
-                   txt.push_str(&format!("[{ts}] {}: {ev}\n", et.to_ascii_uppercase()));
-               }
-           }
-           fs::write(output_path, txt)?;
-       }
-       "ipynb" => {
-           let mut cells = vec![json!({
-               "id": Uuid::new_v4().to_string(),
-               "cell_type": "markdown",
-               "metadata": {},
-               "source": [format!("# Colab Session: {session_name}\nGenerated from colab-cli history log.")]
-           })];
-           for ev in events {
-               if ev["event_type"].as_str() == Some("execution") {
-                   cells.push(json!({
-                       "id": Uuid::new_v4().to_string(),
-                       "cell_type": "code",
-                       "metadata": {},
-                       "execution_count": null,
-                       "source": [ev["code"].as_str().unwrap_or("")],
-                       "outputs": ev["outputs"].as_array().cloned().unwrap_or_default()
-                   }));
-               }
-           }
-           let nb = json!({
-               "nbformat": 4,
-               "nbformat_minor": 5,
-               "metadata": {
-                   "kernelspec": {
-                       "display_name": "Python 3 (Google Colab)",
-                       "language": "python",
-                       "name": "python3"
-                   }
-               },
-               "cells": cells
-           });
-           fs::write(output_path, serde_json::to_string_pretty(&nb)?)?;
-       }
-       _ => {
-           println!("[colab] Unsupported export format: .{ext}");
-           return Ok(());
-       }
-   }
-   println!("[colab] Exported history to '{}'.", output_path.display());
-   Ok(())
+    match ext.as_str() {
+        "jsonl" => {
+            let mut lines = String::new();
+            for ev in events {
+                lines.push_str(&serde_json::to_string(ev)?);
+                lines.push('\n');
+            }
+            fs::write(output_path, lines)?;
+        }
+        "md" => {
+            let mut md = format!("# Colab Session: {session_name}\n\n");
+            for ev in events {
+                let ts = ev["timestamp"]
+                    .as_str()
+                    .unwrap_or("")
+                    .split('.')
+                    .next()
+                    .unwrap_or("")
+                    .replace('T', " ");
+                match ev["event_type"].as_str().unwrap_or("") {
+                    "execution" => {
+                        let code = ev["code"].as_str().unwrap_or("");
+                        md.push_str(&format!("### Execution ({ts})\n```python\n{code}\n```\n\n"));
+                        if let Some(outs) = ev["outputs"].as_array() {
+                            for o in outs {
+                                if let Some(t) = o["text"].as_str() {
+                                    md.push_str(&format!("**Output**:\n```\n{t}```\n\n"));
+                                }
+                            }
+                        }
+                    }
+                    "session_created" => {
+                        md.push_str(&format!(
+                            "## Session Created: {ts}\n- Endpoint: `{}`\n\n",
+                            ev["endpoint"].as_str().unwrap_or("")
+                        ));
+                    }
+                    "file_operation" => {
+                        let p = ev["path"]
+                            .as_str()
+                            .or_else(|| ev["remote"].as_str())
+                            .unwrap_or("");
+                        md.push_str(&format!(
+                            "*File Operation*: `{}` on `{p}`\n\n",
+                            ev["op"].as_str().unwrap_or("")
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            fs::write(output_path, md)?;
+        }
+        "txt" => {
+            let mut txt = format!("Colab Session: {session_name}\n====================\n\n");
+            for ev in events {
+                let ts = ev["timestamp"]
+                    .as_str()
+                    .unwrap_or("")
+                    .split('.')
+                    .next()
+                    .unwrap_or("")
+                    .replace('T', " ");
+                let et = ev["event_type"].as_str().unwrap_or("unknown");
+                if et == "execution" {
+                    txt.push_str(&format!(
+                        "[{ts}] EXECUTION: {}\n",
+                        ev["code"].as_str().unwrap_or("").trim()
+                    ));
+                } else {
+                    txt.push_str(&format!("[{ts}] {}: {ev}\n", et.to_ascii_uppercase()));
+                }
+            }
+            fs::write(output_path, txt)?;
+        }
+        "ipynb" => {
+            let mut cells = vec![json!({
+                "id": Uuid::new_v4().to_string(),
+                "cell_type": "markdown",
+                "metadata": {},
+                "source": [format!("# Colab Session: {session_name}\nGenerated from colab-cli history log.")]
+            })];
+            for ev in events {
+                if ev["event_type"].as_str() == Some("execution") {
+                    cells.push(json!({
+                        "id": Uuid::new_v4().to_string(),
+                        "cell_type": "code",
+                        "metadata": {},
+                        "execution_count": null,
+                        "source": [ev["code"].as_str().unwrap_or("")],
+                        "outputs": ev["outputs"].as_array().cloned().unwrap_or_default()
+                    }));
+                }
+            }
+            let nb = json!({
+                "nbformat": 4,
+                "nbformat_minor": 5,
+                "metadata": {
+                    "kernelspec": {
+                        "display_name": "Python 3 (Google Colab)",
+                        "language": "python",
+                        "name": "python3"
+                    }
+                },
+                "cells": cells
+            });
+            fs::write(output_path, serde_json::to_string_pretty(&nb)?)?;
+        }
+        _ => {
+            println!("[colab] Unsupported export format: .{ext}");
+            return Ok(());
+        }
+    }
+    println!("[colab] Exported history to '{}'.", output_path.display());
+    Ok(())
 }
 
 fn main() -> Result<()> {
-   let cli = Cli::parse();
+    let cli = Cli::parse();
 
-   match &cli.command {
-       Commands::Version => {
-           println!("Version: {}", env!("CARGO_PKG_VERSION"));
-           return Ok(());
-       }
-       Commands::Readme => {
-           print!("{BUNDLED_README}");
-           return Ok(());
-       }
-       Commands::Skill => {
-           print!("{BUNDLED_SKILL}");
-           return Ok(());
-       }
-       Commands::Pay => {
-           let url = "https://colab.research.google.com/signup";
-           println!("[colab] Opening {url}...");
-           let _ = open::that(url);
-           return Ok(());
-       }
-       _ => {}
-   }
+    match &cli.command {
+        Commands::Version => {
+            println!("Version: {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Commands::Readme => {
+            print!("{BUNDLED_README}");
+            return Ok(());
+        }
+        Commands::Skill => {
+            print!("{BUNDLED_SKILL}");
+            return Ok(());
+        }
+        Commands::Pay => {
+            let url = "https://colab.research.google.com/signup";
+            println!("[colab] Opening {url}...");
+            let _ = open::that(url);
+            return Ok(());
+        }
+        _ => {}
+    }
 
-   if cli.logtostderr {
-       tracing_subscriber::fmt()
-           .with_env_filter("debug")
-           .with_writer(io::stderr)
-           .init();
-   }
+    if cli.logtostderr {
+        tracing_subscriber::fmt()
+            .with_env_filter("debug")
+            .with_writer(io::stderr)
+            .init();
+    }
 
-   tokio::runtime::Builder::new_multi_thread()
-       .enable_all()
-       .build()?
-       .block_on(run_async(cli))
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run_async(cli))
 }
 
 async fn run_async(cli: Cli) -> Result<()> {
-   let ctx = AppContext::new(&cli)?;
+    let ctx = AppContext::new(&cli)?;
 
-   match cli.command {
-       Commands::Version | Commands::Pay | Commands::Readme | Commands::Skill => {
-           unreachable!("handled in main")
-       }
+    match cli.command {
+        Commands::Version | Commands::Pay | Commands::Readme | Commands::Skill => {
+            unreachable!("handled in main")
+        }
 
-       Commands::Logout => {
-           if ctx.auth_provider == AuthProvider::Adc {
-               println!(
+        Commands::Logout => {
+            if ctx.auth_provider == AuthProvider::Adc {
+                println!(
                    "[colab] Using --auth=adc. Run 'gcloud auth application-default revoke' to sign out."
                );
-               return Ok(());
-           }
-           let removed = clear_oauth_token()?;
-           println!(
-               "{}",
-               if removed {
-                   "[colab] Logged out."
-               } else {
-                   "[colab] Already logged out."
-               }
-           );
-           let mut settings = ctx.settings_store.load();
-           settings.public_api_supported = None;
-           settings.tunnel_api_supported = None;
-           let _ = ctx.settings_store.save(&settings);
+                return Ok(());
+            }
+            let removed = clear_oauth_token()?;
+            println!(
+                "{}",
+                if removed {
+                    "[colab] Logged out."
+                } else {
+                    "[colab] Already logged out."
+                }
+            );
+            let mut settings = ctx.settings_store.load();
+            settings.public_api_supported = None;
+            settings.tunnel_api_supported = None;
+            let _ = ctx.settings_store.save(&settings);
 
-           let active = ctx.store.list();
-           for mut s in active.values().cloned() {
-               s.token.clear();
-               s.token_expires_at = None;
-               let _ = ctx.store.add(&s);
-           }
-           if !active.is_empty() {
-               eprintln!(
+            let active = ctx.store.list();
+            for mut s in active.values().cloned() {
+                s.token.clear();
+                s.token_expires_at = None;
+                let _ = ctx.store.add(&s);
+            }
+            if !active.is_empty() {
+                eprintln!(
                    "[colab] Warning: {} local session(s) may still be running on the previous account.",
                    active.len()
                );
-           }
-       }
+            }
+        }
 
-       Commands::Whoami => {
-           let token = get_access_token(
-               &ctx.http,
-               ctx.oauth_cfg_path.as_deref(),
-               ctx.auth_provider,
-               true,
-           )
-           .await?;
-           let info: Value = ctx
-               .http
-               .get("https://oauth2.googleapis.com/tokeninfo")
-               .query(&[("access_token", token.as_str())])
-               .send()
-               .await?
-               .error_for_status()
-               .context("tokeninfo lookup failed")?
-               .json()
-               .await?;
+        Commands::Whoami => {
+            let token = get_access_token(
+                &ctx.http,
+                ctx.oauth_cfg_path.as_deref(),
+                ctx.auth_provider,
+                true,
+            )
+            .await?;
+            let info: Value = ctx
+                .http
+                .get("https://oauth2.googleapis.com/tokeninfo")
+                .query(&[("access_token", token.as_str())])
+                .send()
+                .await?
+                .error_for_status()
+                .context("tokeninfo lookup failed")?
+                .json()
+                .await?;
 
-           let email = info["email"]
-               .as_str()
-               .unwrap_or("<unavailable: token has no userinfo.email scope>");
-           let aud = info["audience"]
-               .as_str()
-               .or_else(|| info["aud"].as_str())
-               .unwrap_or("<none>");
-           let exp_str = info["expires_in"]
-               .as_str()
-               .and_then(|s| s.parse::<i64>().ok())
-               .or_else(|| info["expires_in"].as_i64())
-               .map(|secs| format!("{}m", secs / 60))
-               .unwrap_or_else(|| "<unknown>".to_string());
+            let email = info["email"]
+                .as_str()
+                .unwrap_or("<unavailable: token has no userinfo.email scope>");
+            let aud = info["audience"]
+                .as_str()
+                .or_else(|| info["aud"].as_str())
+                .unwrap_or("<none>");
+            let exp_str = info["expires_in"]
+                .as_str()
+                .and_then(|s| s.parse::<i64>().ok())
+                .or_else(|| info["expires_in"].as_i64())
+                .map(|secs| format!("{}m", secs / 60))
+                .unwrap_or_else(|| "<unknown>".to_string());
 
-           println!("Auth provider: {}", ctx.auth_provider.as_str());
-           println!("Email:         {email}");
-           println!("Audience:      {aud}");
-           println!("Expires in:    {exp_str}");
-           let mut scopes: Vec<&str> = info["scope"]
-               .as_str()
-               .unwrap_or("")
-               .split_whitespace()
-               .collect();
-           if scopes.is_empty() {
-               println!("Scopes:        <none>");
-           } else {
-               scopes.sort_unstable();
-               println!("Scopes:");
-               for sc in scopes {
-                   println!("  - {sc}");
-               }
-           }
-       }
+            println!("Auth provider: {}", ctx.auth_provider.as_str());
+            println!("Email:         {email}");
+            println!("Audience:      {aud}");
+            println!("Expires in:    {exp_str}");
+            let mut scopes: Vec<&str> = info["scope"]
+                .as_str()
+                .unwrap_or("")
+                .split_whitespace()
+                .collect();
+            if scopes.is_empty() {
+                println!("Scopes:        <none>");
+            } else {
+                scopes.sort_unstable();
+                println!("Scopes:");
+                for sc in scopes {
+                    println!("  - {sc}");
+                }
+            }
+        }
 
-       Commands::TestPublicApi => {
-           let client = ctx.client().await?;
-           let (pub_ok, tun_ok) = client.check_api_access(&ctx.settings_store).await;
-           println!(
-               "Public API (colaboratory.googleapis.com): {}",
-               if pub_ok { "OK" } else { "FAILED" }
-           );
-           println!(
-               "Tunnel API (colab.research.google.com):   {}",
-               if tun_ok { "OK" } else { "FAILED" }
-           );
-       }
+        Commands::TestPublicApi => {
+            let client = ctx.client().await?;
+            let (pub_ok, tun_ok) = client.check_api_access(&ctx.settings_store).await;
+            println!(
+                "Public API (colaboratory.googleapis.com): {}",
+                if pub_ok { "OK" } else { "FAILED" }
+            );
+            println!(
+                "Tunnel API (colab.research.google.com):   {}",
+                if tun_ok { "OK" } else { "FAILED" }
+            );
+        }
 
-       Commands::Usage => {
-           let client = ctx.client().await?;
-           let ccu = client.get_ccu_info().await?;
-           println!("{}", format_consumption_status(&ccu));
-       }
+        Commands::Usage => {
+            let client = ctx.client().await?;
+            let ccu = client.get_ccu_info().await?;
+            println!("{}", format_consumption_status(&ccu));
+        }
 
-       Commands::New {
-           session,
-           gpu,
-           tpu,
-           high_mem,
-       } => {
-           let name = session.unwrap_or_else(|| Uuid::new_v4().simple().to_string()[..6].to_string());
-           ctx.create_session(name, gpu.as_deref(), tpu.as_deref(), high_mem, None)
-               .await?;
-           println!("[colab] Session READY.");
-       }
+        Commands::New {
+            session,
+            gpu,
+            tpu,
+            high_mem,
+        } => {
+            let name =
+                session.unwrap_or_else(|| Uuid::new_v4().simple().to_string()[..6].to_string());
+            ctx.create_session(name, gpu.as_deref(), tpu.as_deref(), high_mem, None)
+                .await?;
+            println!("[colab] Session READY.");
+        }
 
-       Commands::Sessions => {
-           let (local, assignments) = ctx.sync_sessions().await?;
-           if assignments.is_empty() {
-               println!("[colab] No active sessions found on server.");
-               return Ok(());
-           }
-           let name_by_ep: HashMap<&str, &str> = local
-               .values()
-               .map(|s| (s.endpoint.as_str(), s.name.as_str()))
-               .collect();
-           for a in assignments {
-               let name = name_by_ep.get(a.endpoint.as_str()).copied().unwrap_or("?");
-               println!(
-                   "{}",
-                   format_session_line(
-                       name,
-                       &a.endpoint,
-                       &a.accelerator,
-                       &a.variant_name,
-                       &a.machine_shape_name,
-                       None
-                   )
-               );
-           }
-       }
+        Commands::Sessions => {
+            let (local, assignments) = ctx.sync_sessions().await?;
+            if assignments.is_empty() {
+                println!("[colab] No active sessions found on server.");
+                return Ok(());
+            }
+            let name_by_ep: HashMap<&str, &str> = local
+                .values()
+                .map(|s| (s.endpoint.as_str(), s.name.as_str()))
+                .collect();
+            for a in assignments {
+                let name = name_by_ep.get(a.endpoint.as_str()).copied().unwrap_or("?");
+                println!(
+                    "{}",
+                    format_session_line(
+                        name,
+                        &a.endpoint,
+                        &a.accelerator,
+                        &a.variant_name,
+                        &a.machine_shape_name,
+                        None
+                    )
+                );
+            }
+        }
 
-       Commands::Status { session } => {
-           let (local, _) = ctx.sync_sessions().await?;
-           let print_one = |s: &SessionState| {
-               let st = match &s.running {
-                   Some(r) => format!("BUSY ({r})"),
-                   None => "IDLE".to_string(),
-               };
-               println!(
-                   "{}",
-                   format_session_line(
-                       &s.name,
-                       &s.endpoint,
-                       &s.accelerator,
-                       &s.variant,
-                       &s.machine_shape,
-                       Some(&st)
-                   )
-               );
-               if let Some((f, cell, ts)) = &s.last_execution {
-                   let cell_part = cell
-                       .as_deref()
-                       .map(|c| format!(" | Cell: {c}"))
-                       .unwrap_or_default();
-                   println!("  Last Execution: {f}{cell_part} at {ts}");
-               }
-           };
+        Commands::Status { session } => {
+            let (local, _) = ctx.sync_sessions().await?;
+            let print_one = |s: &SessionState| {
+                let st = match &s.running {
+                    Some(r) => format!("BUSY ({r})"),
+                    None => "IDLE".to_string(),
+                };
+                println!(
+                    "{}",
+                    format_session_line(
+                        &s.name,
+                        &s.endpoint,
+                        &s.accelerator,
+                        &s.variant,
+                        &s.machine_shape,
+                        Some(&st)
+                    )
+                );
+                if let Some((f, cell, ts)) = &s.last_execution {
+                    let cell_part = cell
+                        .as_deref()
+                        .map(|c| format!(" | Cell: {c}"))
+                        .unwrap_or_default();
+                    println!("  Last Execution: {f}{cell_part} at {ts}");
+                }
+            };
 
-           if let Some(target) = session {
-               if let Some(s) = ctx.store.get(&target) {
-                   print_one(&s);
-               } else {
-                   eprintln!("[colab] Session '{target}' not found.");
-                   std::process::exit(1);
-               }
-           } else if local.is_empty() {
-               println!("[colab] No active sessions.");
-           } else {
-               for s in local.values() {
-                   print_one(s);
-               }
-           }
-       }
+            if let Some(target) = session {
+                if let Some(s) = ctx.store.get(&target) {
+                    print_one(&s);
+                } else {
+                    eprintln!("[colab] Session '{target}' not found.");
+                    std::process::exit(1);
+                }
+            } else if local.is_empty() {
+                println!("[colab] No active sessions.");
+            } else {
+                for s in local.values() {
+                    print_one(s);
+                }
+            }
+        }
 
-       Commands::Stop { session, all } => {
-           if all && session.is_some() {
-               eprintln!("[colab] Cannot use --all with -s/--session.");
-               std::process::exit(2);
-           }
-           if all {
-               let (sessions, _) = ctx.sync_sessions().await?;
-               if sessions.is_empty() {
-                   println!("[colab] No active sessions.");
-                   return Ok(());
-               }
-               for (name, s) in &sessions {
-                   ctx.stop_one(name, s, "user_requested").await?;
-               }
-               println!("[colab] Stopped {} session(s).", sessions.len());
-               return Ok(());
-           }
+        Commands::Stop { session, all } => {
+            if all && session.is_some() {
+                eprintln!("[colab] Cannot use --all with -s/--session.");
+                std::process::exit(2);
+            }
+            if all {
+                let (sessions, _) = ctx.sync_sessions().await?;
+                if sessions.is_empty() {
+                    println!("[colab] No active sessions.");
+                    return Ok(());
+                }
+                for (name, s) in &sessions {
+                    ctx.stop_one(name, s, "user_requested").await?;
+                }
+                println!("[colab] Stopped {} session(s).", sessions.len());
+                return Ok(());
+            }
 
-           let name = ctx.resolve_session_name(session.as_deref()).await?;
-           if let Some(s) = ctx.get_fresh_session(&name, true).await? {
-               ctx.stop_one(&name, &s, "user_requested").await?;
-               println!("[colab] Session terminated.");
-               return Ok(());
-           }
+            let name = ctx.resolve_session_name(session.as_deref()).await?;
+            if let Some(s) = ctx.get_fresh_session(&name, true).await? {
+                ctx.stop_one(&name, &s, "user_requested").await?;
+                println!("[colab] Session terminated.");
+                return Ok(());
+            }
 
-           // Fallback: stop orphaned server-side assignment by raw endpoint ID
-           let client = ctx.client().await?;
-           let assignments = client.list_assignments(Some(&ctx.settings_store)).await?;
-           if let Some(found) = assignments.iter().find(|a| a.endpoint == name) {
-               eprintln!("[colab] Stopping session '{}'...", found.endpoint);
-               client.unassign(&found.endpoint).await?;
-               for (loc_name, loc_s) in ctx.store.list() {
-                   if loc_s.endpoint == found.endpoint {
-                       let _ = ctx.store.remove(&loc_name);
-                   }
-               }
-               println!("[colab] Session terminated.");
-           } else {
-               eprintln!("[colab] Session '{name}' not found.");
-               std::process::exit(1);
-           }
-       }
+            // Fallback: stop orphaned server-side assignment by raw endpoint ID
+            let client = ctx.client().await?;
+            let assignments = client.list_assignments(Some(&ctx.settings_store)).await?;
+            if let Some(found) = assignments.iter().find(|a| a.endpoint == name) {
+                eprintln!("[colab] Stopping session '{}'...", found.endpoint);
+                client.unassign(&found.endpoint).await?;
+                for (loc_name, loc_s) in ctx.store.list() {
+                    if loc_s.endpoint == found.endpoint {
+                        let _ = ctx.store.remove(&loc_name);
+                    }
+                }
+                println!("[colab] Session terminated.");
+            } else {
+                eprintln!("[colab] Session '{name}' not found.");
+                std::process::exit(1);
+            }
+        }
 
-       Commands::RestartKernel { session } => {
-           let name = ctx.resolve_session_name(session.as_deref()).await?;
-           let mut s = ctx.get_fresh_session(&name, false).await?.unwrap();
-           let mut rt = ColabRuntime::new(
-               ctx.http.clone(),
-               &s.url,
-               &s.token,
-               s.kernel_id.clone(),
-               s.session_id.clone(),
-           );
-           rt.restart_kernel().await?;
-           s.kernel_id = rt.kernel_id;
-           s.session_id = Some(rt.session_id);
-           ctx.store.add(&s)?;
-       }
+        Commands::RestartKernel { session } => {
+            let name = ctx.resolve_session_name(session.as_deref()).await?;
+            let mut s = ctx.get_fresh_session(&name, false).await?.unwrap();
+            let mut rt = ColabRuntime::new(
+                ctx.http.clone(),
+                &s.url,
+                &s.token,
+                s.kernel_id.clone(),
+                s.session_id.clone(),
+            );
+            rt.restart_kernel().await?;
+            s.kernel_id = rt.kernel_id;
+            s.session_id = Some(rt.session_id);
+            ctx.store.add(&s)?;
+        }
 
-       Commands::Url {
-           session,
-           host,
-           open,
-       } => {
-           let name = ctx.resolve_session_name(session.as_deref()).await?;
-           let Some(s) = ctx.store.get(&name) else {
-               eprintln!("[colab] Session '{name}' not found.");
-               std::process::exit(1);
-           };
-           let host_clean = host.trim_end_matches('/');
-           let backend_path = format!("/tun/m/{}", s.endpoint);
-           let dbu_val = urlencoding::encode(&backend_path);
-           let connect_url = format!(
+        Commands::Url {
+            session,
+            host,
+            open,
+        } => {
+            let name = ctx.resolve_session_name(session.as_deref()).await?;
+            let Some(s) = ctx.store.get(&name) else {
+                eprintln!("[colab] Session '{name}' not found.");
+                std::process::exit(1);
+            };
+            let host_clean = host.trim_end_matches('/');
+            let backend_path = format!("/tun/m/{}", s.endpoint);
+            let dbu_val = urlencoding::encode(&backend_path);
+            let connect_url = format!(
                "{host_clean}/notebooks/empty.ipynb?dbu={dbu_val}#datalabBackendUrl={host_clean}{backend_path}"
            );
-           println!("{connect_url}");
-           if open {
-               let _ = open::that(&connect_url);
-           }
-       }
+            println!("{connect_url}");
+            if open {
+                let _ = open::that(&connect_url);
+            }
+        }
 
-       Commands::Ls { session, path } => {
-           let name = ctx.resolve_session_name(session.as_deref()).await?;
-           let s = ctx.get_fresh_session(&name, false).await?.unwrap();
-           let contents = ContentsClient::new(ctx.http.clone(), &s);
-           let data = contents.list_dir(&path).await?;
-           ctx.history
-               .log_event(&name, "file_operation", json!({ "op": "ls", "path": path }));
+        Commands::Ls { session, path } => {
+            let name = ctx.resolve_session_name(session.as_deref()).await?;
+            let s = ctx.get_fresh_session(&name, false).await?.unwrap();
+            let contents = ContentsClient::new(ctx.http.clone(), &s);
+            let data = contents.list_dir(&path).await?;
+            ctx.history
+                .log_event(&name, "file_operation", json!({ "op": "ls", "path": path }));
 
-           if data["type"].as_str() == Some("directory") {
-               if let Some(items) = data["content"].as_array() {
-                   let mut entries: Vec<(bool, &str)> = items
-                       .iter()
-                       .filter_map(|it| {
-                           let is_dir = it["type"].as_str() == Some("directory");
-                           it["name"].as_str().map(|n| (!is_dir, n))
-                       })
-                       .collect();
-                   entries.sort();
-                   for (not_dir, item_name) in entries {
-                       let suffix = if !not_dir { "/" } else { "" };
-                       println!("{item_name}{suffix}");
-                   }
-               }
-           } else if let Some(n) = data["name"].as_str() {
-               println!("{n}");
-           }
-       }
+            if data["type"].as_str() == Some("directory") {
+                if let Some(items) = data["content"].as_array() {
+                    let mut entries: Vec<(bool, &str)> = items
+                        .iter()
+                        .filter_map(|it| {
+                            let is_dir = it["type"].as_str() == Some("directory");
+                            it["name"].as_str().map(|n| (!is_dir, n))
+                        })
+                        .collect();
+                    entries.sort();
+                    for (not_dir, item_name) in entries {
+                        let suffix = if !not_dir { "/" } else { "" };
+                        println!("{item_name}{suffix}");
+                    }
+                }
+            } else if let Some(n) = data["name"].as_str() {
+                println!("{n}");
+            }
+        }
 
-       Commands::Rm { session, path } => {
-           let name = ctx.resolve_session_name(session.as_deref()).await?;
-           let s = ctx.get_fresh_session(&name, false).await?.unwrap();
-           let contents = ContentsClient::new(ctx.http.clone(), &s);
-           contents.rm(&path).await?;
-           ctx.history
-               .log_event(&name, "file_operation", json!({ "op": "rm", "path": path }));
-           println!("[colab] Deleted {path}");
-       }
+        Commands::Rm { session, path } => {
+            let name = ctx.resolve_session_name(session.as_deref()).await?;
+            let s = ctx.get_fresh_session(&name, false).await?.unwrap();
+            let contents = ContentsClient::new(ctx.http.clone(), &s);
+            contents.rm(&path).await?;
+            ctx.history
+                .log_event(&name, "file_operation", json!({ "op": "rm", "path": path }));
+            println!("[colab] Deleted {path}");
+        }
 
-       Commands::Upload {
-           session,
-           local_path,
-           remote_path,
-       } => {
-           let name = ctx.resolve_session_name(session.as_deref()).await?;
-           let s = ctx.get_fresh_session(&name, false).await?.unwrap();
-           if !local_path.is_file() {
-               eprintln!("[colab] Local file '{}' not found.", local_path.display());
-               std::process::exit(1);
-           }
-           let contents = ContentsClient::new(ctx.http.clone(), &s);
-           contents.upload(&local_path, &remote_path).await?;
-           ctx.history.log_event(
-               &name,
-               "file_operation",
-               json!({ "op": "upload", "local": local_path, "remote": remote_path }),
-           );
-           println!(
-               "[colab] Uploaded '{}' to '{remote_path}'",
-               local_path.display()
-           );
-       }
+        Commands::Upload {
+            session,
+            local_path,
+            remote_path,
+        } => {
+            let name = ctx.resolve_session_name(session.as_deref()).await?;
+            let s = ctx.get_fresh_session(&name, false).await?.unwrap();
+            if !local_path.is_file() {
+                eprintln!("[colab] Local file '{}' not found.", local_path.display());
+                std::process::exit(1);
+            }
+            let contents = ContentsClient::new(ctx.http.clone(), &s);
+            contents.upload(&local_path, &remote_path).await?;
+            ctx.history.log_event(
+                &name,
+                "file_operation",
+                json!({ "op": "upload", "local": local_path, "remote": remote_path }),
+            );
+            println!(
+                "[colab] Uploaded '{}' to '{remote_path}'",
+                local_path.display()
+            );
+        }
 
-       Commands::Download {
-           session,
-           remote_path,
-           local_path,
-       } => {
-           let name = ctx.resolve_session_name(session.as_deref()).await?;
-           let s = ctx.get_fresh_session(&name, false).await?.unwrap();
-           let contents = ContentsClient::new(ctx.http.clone(), &s);
-           contents.download(&remote_path, &local_path).await?;
-           ctx.history.log_event(
-               &name,
-               "file_operation",
-               json!({ "op": "download", "remote": remote_path, "local": local_path }),
-           );
-           println!(
-               "[colab] Downloaded '{remote_path}' to '{}'",
-               local_path.display()
-           );
-       }
+        Commands::Download {
+            session,
+            remote_path,
+            local_path,
+        } => {
+            let name = ctx.resolve_session_name(session.as_deref()).await?;
+            let s = ctx.get_fresh_session(&name, false).await?.unwrap();
+            let contents = ContentsClient::new(ctx.http.clone(), &s);
+            contents.download(&remote_path, &local_path).await?;
+            ctx.history.log_event(
+                &name,
+                "file_operation",
+                json!({ "op": "download", "remote": remote_path, "local": local_path }),
+            );
+            println!(
+                "[colab] Downloaded '{remote_path}' to '{}'",
+                local_path.display()
+            );
+        }
 
-       Commands::Edit {
-           session,
-           remote_path,
-       } => {
-           let name = ctx.resolve_session_name(session.as_deref()).await?;
-           let s = ctx.get_fresh_session(&name, false).await?.unwrap();
-           let contents = ContentsClient::new(ctx.http.clone(), &s);
+        Commands::Edit {
+            session,
+            remote_path,
+        } => {
+            let name = ctx.resolve_session_name(session.as_deref()).await?;
+            let s = ctx.get_fresh_session(&name, false).await?.unwrap();
+            let contents = ContentsClient::new(ctx.http.clone(), &s);
 
-           let ext = Path::new(&remote_path)
-               .extension()
-               .and_then(|e| e.to_str())
-               .map(|e| format!(".{e}"))
-               .unwrap_or_default();
+            let ext = Path::new(&remote_path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| format!(".{e}"))
+                .unwrap_or_default();
 
-           let tmp = tempfile::Builder::new().suffix(&ext).tempfile()?;
-           let (_, tmp_path) = tmp.keep()?;
+            let tmp = tempfile::Builder::new().suffix(&ext).tempfile()?;
+            let (_, tmp_path) = tmp.keep()?;
 
-           let _ = contents.download(&remote_path, &tmp_path).await;
-           let hash_before = Sha256::digest(fs::read(&tmp_path).unwrap_or_default());
+            let _ = contents.download(&remote_path, &tmp_path).await;
+            let hash_before = Sha256::digest(fs::read(&tmp_path).unwrap_or_default());
 
-           let editor = std::env::var("VISUAL")
-               .or_else(|_| std::env::var("EDITOR"))
-               .unwrap_or_else(|_| "notepad.exe".to_string());
+            let editor = std::env::var("VISUAL")
+                .or_else(|_| std::env::var("EDITOR"))
+                .unwrap_or_else(|_| "notepad.exe".to_string());
 
-           Command::new(&editor).arg(&tmp_path).status()?;
+            Command::new(&editor).arg(&tmp_path).status()?;
 
-           let hash_after = Sha256::digest(fs::read(&tmp_path).unwrap_or_default());
-           if hash_after != hash_before {
-               contents.upload(&tmp_path, &remote_path).await?;
-               ctx.history.log_event(
-                   &name,
-                   "file_operation",
-                   json!({ "op": "edit", "remote": remote_path }),
-               );
-               println!("[colab] Edited and uploaded '{remote_path}'");
-           } else {
-               println!("[colab] No changes made to '{remote_path}'");
-           }
-           let _ = fs::remove_file(&tmp_path);
-       }
+            let hash_after = Sha256::digest(fs::read(&tmp_path).unwrap_or_default());
+            if hash_after != hash_before {
+                contents.upload(&tmp_path, &remote_path).await?;
+                ctx.history.log_event(
+                    &name,
+                    "file_operation",
+                    json!({ "op": "edit", "remote": remote_path }),
+                );
+                println!("[colab] Edited and uploaded '{remote_path}'");
+            } else {
+                println!("[colab] No changes made to '{remote_path}'");
+            }
+            let _ = fs::remove_file(&tmp_path);
+        }
 
-       Commands::Exec {
-           session,
-           file,
-           output_image,
-           timeout,
-           env,
-       } => {
-           let envs = parse_env_vars(&env);
-           let env_prelude = build_env_prelude(&envs);
-           let name = ctx.resolve_session_name(session.as_deref()).await?;
-           let mut s = ctx.get_fresh_session(&name, false).await?.unwrap();
+        Commands::Exec {
+            session,
+            file,
+            output_image,
+            timeout,
+            env,
+        } => {
+            let envs = parse_env_vars(&env);
+            let env_prelude = build_env_prelude(&envs);
+            let name = ctx.resolve_session_name(session.as_deref()).await?;
+            let mut s = ctx.get_fresh_session(&name, false).await?.unwrap();
 
-           let mut notebook_json: Option<Value> = None;
-           // (cell_index_in_nb, code_str, optional_id)
-           let mut blocks: Vec<(Option<usize>, String, Option<String>)> = Vec::new();
+            let mut notebook_json: Option<Value> = None;
+            // (cell_index_in_nb, code_str, optional_id)
+            let mut blocks: Vec<(Option<usize>, String, Option<String>)> = Vec::new();
 
-           if let Some(ref fpath) = file {
-               let is_nb = fpath.extension().and_then(|e| e.to_str()) == Some("ipynb");
-               if is_nb {
-                   println!("[colab] Parsing notebook '{}'...", fpath.display());
-                   let raw = fs::read_to_string(fpath)?;
-                   let mut nb: Value = serde_json::from_str(&raw)?;
-                   if let Some(cells) = nb["cells"].as_array_mut() {
-                       for (idx, cell) in cells.iter_mut().enumerate() {
-                           if cell.get("id").and_then(|v| v.as_str()).is_none() {
-                               cell["id"] = Value::String(Uuid::new_v4().to_string());
-                           }
-                           if cell["cell_type"].as_str() == Some("code") {
-                               let src = match &cell["source"] {
-                                   Value::String(st) => st.clone(),
-                                   Value::Array(arr) => {
-                                       arr.iter().filter_map(|v| v.as_str()).collect()
-                                   }
-                                   _ => String::new(),
-                               };
-                               let cid = cell["id"].as_str().map(String::from);
-                               blocks.push((Some(idx), src, cid));
-                           }
-                       }
-                   }
-                   notebook_json = Some(nb);
-               } else {
-                   blocks.push((None, fs::read_to_string(fpath)?, None));
-               }
-           } else {
-               if io::stdin().is_terminal() {
-                   eprintln!("[colab] Error: No input provided. Pipe code or provide -f <file>.");
-                   std::process::exit(1);
-               }
-               let mut stdin_buf = String::new();
-               io::stdin().read_to_string(&mut stdin_buf)?;
-               blocks.push((None, stdin_buf, None));
-           }
+            if let Some(ref fpath) = file {
+                let is_nb = fpath.extension().and_then(|e| e.to_str()) == Some("ipynb");
+                if is_nb {
+                    println!("[colab] Parsing notebook '{}'...", fpath.display());
+                    let raw = fs::read_to_string(fpath)?;
+                    let mut nb: Value = serde_json::from_str(strip_bom(&raw))?;
+                    if let Some(cells) = nb["cells"].as_array_mut() {
+                        for (idx, cell) in cells.iter_mut().enumerate() {
+                            if cell.get("id").and_then(|v| v.as_str()).is_none() {
+                                cell["id"] = Value::String(Uuid::new_v4().to_string());
+                            }
+                            if cell["cell_type"].as_str() == Some("code") {
+                                let src = match &cell["source"] {
+                                    Value::String(st) => st.clone(),
+                                    Value::Array(arr) => {
+                                        arr.iter().filter_map(|v| v.as_str()).collect()
+                                    }
+                                    _ => String::new(),
+                                };
+                                let cid = cell["id"].as_str().map(String::from);
+                                blocks.push((Some(idx), src, cid));
+                            }
+                        }
+                    }
+                    notebook_json = Some(nb);
+                } else {
+                    let raw = fs::read_to_string(fpath)?;
+                    blocks.push((None, strip_bom(&raw).to_owned(), None));
+                }
+            } else {
+                if io::stdin().is_terminal() {
+                    eprintln!("[colab] Error: No input provided. Pipe code or provide -f <file>.");
+                    std::process::exit(1);
+                }
+                let mut stdin_buf = String::new();
+                io::stdin().read_to_string(&mut stdin_buf)?;
+                blocks.push((None, strip_bom(&stdin_buf).to_owned(), None));
+            }
 
-           if !blocks.iter().any(|(_, c, _)| !c.trim().is_empty()) {
-               return Ok(());
-           }
+            if !blocks.iter().any(|(_, c, _)| !c.trim().is_empty()) {
+                return Ok(());
+            }
 
-           let mut rt = ColabRuntime::new(
-               ctx.http.clone(),
-               &s.url,
-               &s.token,
-               s.kernel_id.clone(),
-               s.session_id.clone(),
-           );
+            let mut rt = ColabRuntime::new(
+                ctx.http.clone(),
+                &s.url,
+                &s.token,
+                s.kernel_id.clone(),
+                s.session_id.clone(),
+            );
 
-           if let Err(e) = rt
+            if let Err(e) = rt
                .execute_code(
                    "import os, warnings; warnings.filterwarnings('ignore', message='To exit: use'); \
                    os.makedirs('/content', exist_ok=True); os.chdir('/content')",
@@ -1264,390 +1277,397 @@ async fn run_async(cli: Cli) -> Result<()> {
                return Err(e);
            }
 
-           s.kernel_id = rt.kernel_id.clone();
-           s.session_id = Some(rt.session_id.clone());
-           let label = file
-               .as_ref()
-               .map(|p| p.to_string_lossy().to_string())
-               .unwrap_or_else(|| "stdin".to_string());
-           s.running = Some(format!("exec({label})"));
-           ctx.store.add(&s)?;
+            s.kernel_id = rt.kernel_id.clone();
+            s.session_id = Some(rt.session_id.clone());
+            let label = file
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| "stdin".to_string());
+            s.running = Some(format!("exec({label})"));
+            ctx.store.add(&s)?;
 
-           let title_re = Regex::new(r"(?m)^\s*#\s*@title\s+(.*)").unwrap();
-           let mut final_exit = 0;
+            let title_re = Regex::new(r"(?m)^\s*#\s*@title\s+(.*)").unwrap();
+            let mut final_exit = 0;
 
-           for (step_idx, (nb_cell_idx, raw_code, cid)) in blocks.iter().enumerate() {
-               let full_code = format!("{env_prelude}{raw_code}");
-               let mut identifier = None;
-               if notebook_json.is_some() {
-                   identifier = title_re
-                       .captures(&full_code)
-                       .and_then(|c| c.get(1))
-                       .map(|m| m.as_str().trim().to_string())
-                       .or_else(|| cid.clone());
-                   let id_str = identifier
-                       .as_deref()
-                       .filter(|x| !x.is_empty())
-                       .map(|x| format!(" - {x}"))
-                       .unwrap_or_default();
-                   println!(
-                       "[colab] Executing cell {}/{}{}...",
-                       step_idx + 1,
-                       blocks.len(),
-                       id_str
-                   );
-               }
+            for (step_idx, (nb_cell_idx, raw_code, cid)) in blocks.iter().enumerate() {
+                let full_code = format!("{env_prelude}{raw_code}");
+                let mut identifier = None;
+                if notebook_json.is_some() {
+                    identifier = title_re
+                        .captures(&full_code)
+                        .and_then(|c| c.get(1))
+                        .map(|m| m.as_str().trim().to_string())
+                        .or_else(|| cid.clone());
+                    let id_str = identifier
+                        .as_deref()
+                        .filter(|x| !x.is_empty())
+                        .map(|x| format!(" - {x}"))
+                        .unwrap_or_default();
+                    println!(
+                        "[colab] Executing cell {}/{}{}...",
+                        step_idx + 1,
+                        blocks.len(),
+                        id_str
+                    );
+                }
 
-               s.last_execution = Some((
-                   label.clone(),
-                   identifier,
-                   Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-               ));
-               ctx.store.add(&s)?;
+                s.last_execution = Some((
+                    label.clone(),
+                    identifier,
+                    Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                ));
+                ctx.store.add(&s)?;
 
-               let img_ref = output_image.as_deref();
-               let mut hook = |out: &Value| render_output_item(out, img_ref, true);
-               let outputs = rt
-                   .execute_code(&full_code, false, Some(timeout), Some(&mut hook), None)
-                   .await?;
+                let img_ref = output_image.as_deref();
+                let mut hook = |out: &Value| render_output_item(out, img_ref, true);
+                let outputs = rt
+                    .execute_code(&full_code, false, Some(timeout), Some(&mut hook), None)
+                    .await?;
 
-               if let (Some(nb), Some(cidx)) = (notebook_json.as_mut(), nb_cell_idx) {
-                   nb["cells"][*cidx]["outputs"] = Value::Array(outputs.clone());
-               }
+                if let (Some(nb), Some(cidx)) = (notebook_json.as_mut(), nb_cell_idx) {
+                    nb["cells"][*cidx]["outputs"] = Value::Array(outputs.clone());
+                }
 
-               ctx.history.log_event(
-                   &name,
-                   "execution",
-                   json!({
-                       "code": full_code,
-                       "outputs": outputs,
-                       "cell_index": if blocks.len() > 1 { Some(step_idx) } else { None },
-                       "cell_id": cid,
-                   }),
-               );
+                ctx.history.log_event(
+                    &name,
+                    "execution",
+                    json!({
+                        "code": full_code,
+                        "outputs": outputs,
+                        "cell_index": if blocks.len() > 1 { Some(step_idx) } else { None },
+                        "cell_id": cid,
+                    }),
+                );
 
-               let ec = exit_code_from_outputs(&outputs);
-               if ec != 0 {
-                   final_exit = ec;
-                   break;
-               }
-           }
+                let ec = exit_code_from_outputs(&outputs);
+                if ec != 0 {
+                    final_exit = ec;
+                    break;
+                }
+            }
 
-           s.running = None;
-           ctx.store.add(&s)?;
+            s.running = None;
+            ctx.store.add(&s)?;
 
-           if let (Some(nb), Some(fpath)) = (notebook_json, file.as_ref()) {
-               let stem = fpath.file_stem().unwrap_or_default().to_string_lossy();
-               let out_nb = fpath.with_file_name(format!("{stem}_output.ipynb"));
-               println!(
-                   "[colab] Saving notebook with outputs to '{}'...",
-                   out_nb.display()
-               );
-               fs::write(out_nb, serde_json::to_string_pretty(&nb)?)?;
-           }
+            if let (Some(nb), Some(fpath)) = (notebook_json, file.as_ref()) {
+                let stem = fpath.file_stem().unwrap_or_default().to_string_lossy();
+                let out_nb = fpath.with_file_name(format!("{stem}_output.ipynb"));
+                println!(
+                    "[colab] Saving notebook with outputs to '{}'...",
+                    out_nb.display()
+                );
+                fs::write(out_nb, serde_json::to_string_pretty(&nb)?)?;
+            }
 
-           if final_exit != 0 {
-               std::process::exit(final_exit);
-           }
-       }
+            if final_exit != 0 {
+                std::process::exit(final_exit);
+            }
+        }
 
-       Commands::Repl {
-           session,
-           output_image,
-       } => {
-           let name = ctx.resolve_session_name(session.as_deref()).await?;
-           let mut s = ctx.get_fresh_session(&name, false).await?.unwrap();
-           let mut rt = ColabRuntime::new(
-               ctx.http.clone(),
-               &s.url,
-               &s.token,
-               s.kernel_id.clone(),
-               s.session_id.clone(),
-           );
+        Commands::Repl {
+            session,
+            output_image,
+        } => {
+            let name = ctx.resolve_session_name(session.as_deref()).await?;
+            let mut s = ctx.get_fresh_session(&name, false).await?.unwrap();
+            let mut rt = ColabRuntime::new(
+                ctx.http.clone(),
+                &s.url,
+                &s.token,
+                s.kernel_id.clone(),
+                s.session_id.clone(),
+            );
 
-           if let Err(e) = rt
-               .execute_code(
-                   "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')",
-                   false,
-                   Some(30.0),
-                   None,
-                   None,
-               )
-               .await
-           {
-               if is_terminal_error(&e) {
-                   eprintln!("[colab] Session '{name}' appears to be lost (404/401). Cleaning up.");
-                   ctx.prune_session(&name);
-                   std::process::exit(1);
-               }
-               return Err(e);
-           }
+            if let Err(e) = rt
+                .execute_code(
+                    "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')",
+                    false,
+                    Some(30.0),
+                    None,
+                    None,
+                )
+                .await
+            {
+                if is_terminal_error(&e) {
+                    eprintln!(
+                        "[colab] Session '{name}' appears to be lost (404/401). Cleaning up."
+                    );
+                    ctx.prune_session(&name);
+                    std::process::exit(1);
+                }
+                return Err(e);
+            }
 
-           s.kernel_id = rt.kernel_id.clone();
-           s.session_id = Some(rt.session_id.clone());
+            s.kernel_id = rt.kernel_id.clone();
+            s.session_id = Some(rt.session_id.clone());
 
-           if !io::stdin().is_terminal() {
-               let mut piped = String::new();
-               io::stdin().read_to_string(&mut piped)?;
-               if piped.trim().is_empty() {
-                   return Ok(());
-               }
-               let img_ref = output_image.as_deref();
-               let mut hook = |out: &Value| render_output_item(out, img_ref, false);
-               let outputs = rt
-                   .execute_code(&piped, false, None, Some(&mut hook), None)
-                   .await?;
-               ctx.history.log_event(
-                   &name,
-                   "execution",
-                   json!({ "code": piped, "outputs": outputs, "source": "piped" }),
-               );
-               return Ok(());
-           }
+            if !io::stdin().is_terminal() {
+                let mut piped = String::new();
+                io::stdin().read_to_string(&mut piped)?;
+                if piped.trim().is_empty() {
+                    return Ok(());
+                }
+                let img_ref = output_image.as_deref();
+                let mut hook = |out: &Value| render_output_item(out, img_ref, false);
+                let outputs = rt
+                    .execute_code(&piped, false, None, Some(&mut hook), None)
+                    .await?;
+                ctx.history.log_event(
+                    &name,
+                    "execution",
+                    json!({ "code": piped, "outputs": outputs, "source": "piped" }),
+                );
+                return Ok(());
+            }
 
-           s.running = Some("repl".to_string());
-           ctx.store.add(&s)?;
-           ctx.history.log_event(&name, "repl_started", json!({}));
+            s.running = Some("repl".to_string());
+            ctx.store.add(&s)?;
+            ctx.history.log_event(&name, "repl_started", json!({}));
 
-           println!("Python 3 (Google Colab Runtime)\nType /quit to exit.");
-           let mut rl = rustyline::DefaultEditor::new()?;
+            println!("Python 3 (Google Colab Runtime)\nType /quit to exit.");
+            let mut rl = rustyline::DefaultEditor::new()?;
 
-           loop {
-               match rl.readline(">>> ") {
-                   Ok(line) => {
-                       let code = line.trim();
-                       if code.is_empty() {
-                           continue;
-                       }
-                       if matches!(code.to_ascii_lowercase().as_str(), "/quit" | "quit()" | "exit()")
-                       {
-                           break;
-                       }
-                       let _ = rl.add_history_entry(code);
-                       s.last_execution = Some((
-                           "REPL".to_string(),
-                           None,
-                           Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-                       ));
-                       let _ = ctx.store.add(&s);
+            loop {
+                match rl.readline(">>> ") {
+                    Ok(line) => {
+                        let code = line.trim();
+                        if code.is_empty() {
+                            continue;
+                        }
+                        if matches!(
+                            code.to_ascii_lowercase().as_str(),
+                            "/quit" | "quit()" | "exit()"
+                        ) {
+                            break;
+                        }
+                        let _ = rl.add_history_entry(code);
+                        s.last_execution = Some((
+                            "REPL".to_string(),
+                            None,
+                            Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                        ));
+                        let _ = ctx.store.add(&s);
 
-                       let img_ref = output_image.as_deref();
-                       let mut hook = |out: &Value| render_output_item(out, img_ref, false);
-                       match rt.execute_code(code, false, None, Some(&mut hook), None).await {
-                           Ok(outputs) => {
-                               println!();
-                               ctx.history.log_event(
-                                   &name,
-                                   "execution",
-                                   json!({ "code": code, "outputs": outputs }),
-                               );
-                           }
-                           Err(e) => eprintln!("[!] Execution failed: {e}"),
-                       }
-                   }
-                   Err(rustyline::error::ReadlineError::Interrupted) => {
-                       println!();
-                       continue;
-                   }
-                   Err(rustyline::error::ReadlineError::Eof) => break,
-                   Err(e) => {
-                       eprintln!("[!] REPL Error: {e}");
-                       break;
-                   }
-               }
-           }
+                        let img_ref = output_image.as_deref();
+                        let mut hook = |out: &Value| render_output_item(out, img_ref, false);
+                        match rt
+                            .execute_code(code, false, None, Some(&mut hook), None)
+                            .await
+                        {
+                            Ok(outputs) => {
+                                println!();
+                                ctx.history.log_event(
+                                    &name,
+                                    "execution",
+                                    json!({ "code": code, "outputs": outputs }),
+                                );
+                            }
+                            Err(e) => eprintln!("[!] Execution failed: {e}"),
+                        }
+                    }
+                    Err(rustyline::error::ReadlineError::Interrupted) => {
+                        println!();
+                        continue;
+                    }
+                    Err(rustyline::error::ReadlineError::Eof) => break,
+                    Err(e) => {
+                        eprintln!("[!] REPL Error: {e}");
+                        break;
+                    }
+                }
+            }
 
-           s.running = None;
-           ctx.store.add(&s)?;
-           println!("[*] Goodbye!");
-       }
+            s.running = None;
+            ctx.store.add(&s)?;
+            println!("[*] Goodbye!");
+        }
 
-       Commands::Run {
-           session,
-           gpu,
-           tpu,
-           high_mem,
-           keep,
-           timeout,
-           mut env,
-           script,
-           script_args,
-       } => {
-           if !script.is_file() {
-               eprintln!("[colab] Script not found: {}", script.display());
-               std::process::exit(2);
-           }
+        Commands::Run {
+            session,
+            gpu,
+            tpu,
+            high_mem,
+            keep,
+            timeout,
+            mut env,
+            script,
+            script_args,
+        } => {
+            if !script.is_file() {
+                eprintln!("[colab] Script not found: {}", script.display());
+                std::process::exit(2);
+            }
 
-           // Pull inline `--env KEY=VALUE` passed after script path just like run.py
-           let mut forwarded = Vec::new();
-           let mut i = 0;
-           while i < script_args.len() {
-               if script_args[i] == "--env" {
-                   if i + 1 < script_args.len() {
-                       env.push(script_args[i + 1].clone());
-                       i += 2;
-                   } else {
-                       env.push(String::new());
-                       i += 1;
-                   }
-               } else if let Some(rest) = script_args[i].strip_prefix("--env=") {
-                   env.push(rest.to_string());
-                   i += 1;
-               } else {
-                   forwarded.push(script_args[i].clone());
-                   i += 1;
-               }
-           }
+            // Pull inline `--env KEY=VALUE` passed after script path just like run.py
+            let mut forwarded = Vec::new();
+            let mut i = 0;
+            while i < script_args.len() {
+                if script_args[i] == "--env" {
+                    if i + 1 < script_args.len() {
+                        env.push(script_args[i + 1].clone());
+                        i += 2;
+                    } else {
+                        env.push(String::new());
+                        i += 1;
+                    }
+                } else if let Some(rest) = script_args[i].strip_prefix("--env=") {
+                    env.push(rest.to_string());
+                    i += 1;
+                } else {
+                    forwarded.push(script_args[i].clone());
+                    i += 1;
+                }
+            }
 
-           let envs = parse_env_vars(&env);
-           let name = session.unwrap_or_else(|| {
-               format!("run-{}", &Uuid::new_v4().simple().to_string()[..6])
-           });
+            let envs = parse_env_vars(&env);
+            let name = session
+                .unwrap_or_else(|| format!("run-{}", &Uuid::new_v4().simple().to_string()[..6]));
 
-           let mut s = ctx
-               .create_session(
-                   name.clone(),
-                   gpu.as_deref(),
-                   tpu.as_deref(),
-                   high_mem,
-                   Some("run"),
-               )
-               .await?;
-           eprintln!(
-               "[colab] Session READY ({name}). Executing {}...",
-               script.display()
-           );
+            let mut s = ctx
+                .create_session(
+                    name.clone(),
+                    gpu.as_deref(),
+                    tpu.as_deref(),
+                    high_mem,
+                    Some("run"),
+                )
+                .await?;
+            eprintln!(
+                "[colab] Session READY ({name}). Executing {}...",
+                script.display()
+            );
 
-           let raw_body = fs::read_to_string(&script)?;
-           let stripped_body = if raw_body.starts_with("#!") {
-               raw_body.split_once('\n').map(|(_, r)| r).unwrap_or("")
-           } else {
-               raw_body.as_str()
-           };
+            let raw_file = fs::read_to_string(&script)?;
+            let raw_body = strip_bom(&raw_file);
+            let stripped_body = if raw_body.starts_with("#!") {
+                raw_body.split_once('\n').map(|(_, r)| r).unwrap_or("")
+            } else {
+                raw_body
+            };
 
-           let basename = script
-               .file_name()
-               .unwrap_or_default()
-               .to_string_lossy()
-               .to_string();
-           let mut argv_vec = vec![basename.clone()];
-           argv_vec.extend(forwarded);
-           let argv_json = serde_json::to_string(&argv_vec)?;
+            let basename = script
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            let mut argv_vec = vec![basename.clone()];
+            argv_vec.extend(forwarded);
+            let argv_json = serde_json::to_string(&argv_vec)?;
 
-           let payload = format!(
-               "import sys, warnings\n\
+            let payload = format!(
+                "import sys, warnings\n\
                sys.argv = {argv_json}\n\
                __name__ = '__main__'\n\
                warnings.filterwarnings('ignore', message=\"To exit: use\")\n\
                {}{stripped_body}",
-               build_env_prelude(&envs)
-           );
+                build_env_prelude(&envs)
+            );
 
-           let mut rt = ColabRuntime::new(ctx.http.clone(), &s.url, &s.token, None, None);
-           let mut exit_code = 0;
-           let mut cleanup_reason = "run_completed";
+            let mut rt = ColabRuntime::new(ctx.http.clone(), &s.url, &s.token, None, None);
+            let mut exit_code = 0;
+            let mut cleanup_reason = "run_completed";
 
-           let exec_res: Result<()> = async {
-               rt.execute_code(
-                   "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')",
-                   false,
-                   Some(30.0),
-                   None,
-                   None,
-               )
-               .await?;
+            let exec_res: Result<()> = async {
+                rt.execute_code(
+                    "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')",
+                    false,
+                    Some(30.0),
+                    None,
+                    None,
+                )
+                .await?;
 
-               s.kernel_id = rt.kernel_id.clone();
-               s.session_id = Some(rt.session_id.clone());
-               s.running = Some(format!("run({basename})"));
-               s.last_execution = Some((
-                   script.to_string_lossy().to_string(),
-                   None,
-                   Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-               ));
-               ctx.store.add(&s)?;
+                s.kernel_id = rt.kernel_id.clone();
+                s.session_id = Some(rt.session_id.clone());
+                s.running = Some(format!("run({basename})"));
+                s.last_execution = Some((
+                    script.to_string_lossy().to_string(),
+                    None,
+                    Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                ));
+                ctx.store.add(&s)?;
 
-               let mut hook = |out: &Value| render_output_item(out, None, true);
-               let outputs = rt
-                   .execute_code(&payload, false, Some(timeout), Some(&mut hook), None)
-                   .await?;
+                let mut hook = |out: &Value| render_output_item(out, None, true);
+                let outputs = rt
+                    .execute_code(&payload, false, Some(timeout), Some(&mut hook), None)
+                    .await?;
 
-               exit_code = exit_code_from_outputs(&outputs);
-               if exit_code != 0 {
-                   cleanup_reason = "run_failed";
-               }
-               ctx.history.log_event(
-                   &name,
-                   "execution",
-                   json!({ "code": payload, "outputs": outputs, "via": "run" }),
-               );
-               Ok(())
-           }
-           .await;
+                exit_code = exit_code_from_outputs(&outputs);
+                if exit_code != 0 {
+                    cleanup_reason = "run_failed";
+                }
+                ctx.history.log_event(
+                    &name,
+                    "execution",
+                    json!({ "code": payload, "outputs": outputs, "via": "run" }),
+                );
+                Ok(())
+            }
+            .await;
 
-           if exec_res.is_err() {
-               exit_code = 1;
-               cleanup_reason = "run_failed";
-           }
+            if exec_res.is_err() {
+                exit_code = 1;
+                cleanup_reason = "run_failed";
+            }
 
-           s.running = None;
-           let _ = ctx.store.add(&s);
+            s.running = None;
+            let _ = ctx.store.add(&s);
 
-           if !keep {
-               if let Err(e) = ctx.stop_one(&name, &s, cleanup_reason).await {
-                   eprintln!(
+            if !keep {
+                if let Err(e) = ctx.stop_one(&name, &s, cleanup_reason).await {
+                    eprintln!(
                        "[colab] Failed to stop session '{name}' ({e}). Run `colab stop -s {name}` to retry."
                    );
-               } else {
-                   eprintln!("[colab] Session terminated.");
-               }
-           }
+                } else {
+                    eprintln!("[colab] Session terminated.");
+                }
+            }
 
-           if let Err(e) = exec_res {
-               return Err(e);
-           }
-           if exit_code != 0 {
-               std::process::exit(exit_code);
-           }
-       }
+            if let Err(e) = exec_res {
+                return Err(e);
+            }
+            if exit_code != 0 {
+                std::process::exit(exit_code);
+            }
+        }
 
-       Commands::Install {
-           session,
-           requirement,
-           packages,
-       } => {
-           let name = ctx.resolve_session_name(session.as_deref()).await?;
-           if packages.is_empty() && requirement.is_none() {
-               eprintln!("[colab] No packages or requirements specified.");
-               std::process::exit(1);
-           }
-           let mut s = ctx.get_fresh_session(&name, false).await?.unwrap();
-           let mut cmd_items = Vec::new();
+        Commands::Install {
+            session,
+            requirement,
+            packages,
+        } => {
+            let name = ctx.resolve_session_name(session.as_deref()).await?;
+            if packages.is_empty() && requirement.is_none() {
+                eprintln!("[colab] No packages or requirements specified.");
+                std::process::exit(1);
+            }
+            let mut s = ctx.get_fresh_session(&name, false).await?.unwrap();
+            let mut cmd_items = Vec::new();
 
-           if let Some(req_file) = requirement {
-               if !req_file.is_file() {
-                   eprintln!(
-                       "[colab] Requirements file '{}' not found locally.",
-                       req_file.display()
-                   );
-                   std::process::exit(1);
-               }
-               let fname = req_file
-                   .file_name()
-                   .unwrap_or_default()
-                   .to_string_lossy()
-                   .to_string();
-               let remote_path = format!("content/{fname}");
-               let contents = ContentsClient::new(ctx.http.clone(), &s);
-               contents.upload(&req_file, &remote_path).await?;
-               cmd_items.push("-r".to_string());
-               cmd_items.push(format!("/{remote_path}"));
-           }
-           cmd_items.extend(packages);
+            if let Some(req_file) = requirement {
+                if !req_file.is_file() {
+                    eprintln!(
+                        "[colab] Requirements file '{}' not found locally.",
+                        req_file.display()
+                    );
+                    std::process::exit(1);
+                }
+                let fname = req_file
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                let remote_path = format!("content/{fname}");
+                let contents = ContentsClient::new(ctx.http.clone(), &s);
+                contents.upload(&req_file, &remote_path).await?;
+                cmd_items.push("-r".to_string());
+                cmd_items.push(format!("/{remote_path}"));
+            }
+            cmd_items.extend(packages);
 
-           let py_list = serde_json::to_string(&cmd_items)?;
-           let code = format!(
-               "import subprocess, sys\n\
+            let py_list = serde_json::to_string(&cmd_items)?;
+            let code = format!(
+                "import subprocess, sys\n\
                packages = {py_list}\n\
                try:\n\
                \x20   subprocess.check_call(['uv', 'pip', 'install', '--system'] + packages)\n\
@@ -1655,324 +1675,321 @@ async fn run_async(cli: Cli) -> Result<()> {
                except Exception:\n\
                \x20   subprocess.check_call([sys.executable, '-m', 'pip', 'install'] + packages)\n\
                \x20   print('Installation Complete (via pip)!')\n"
-           );
+            );
 
-           println!("[colab] Installing packages on {name} (preferring uv)...");
-           s.running = Some("automation(install)".to_string());
-           ctx.store.add(&s)?;
-           ctx.history
-               .log_event(&name, "automation", json!({ "op": "install", "code": code }));
+            println!("[colab] Installing packages on {name} (preferring uv)...");
+            s.running = Some("automation(install)".to_string());
+            ctx.store.add(&s)?;
+            ctx.history.log_event(
+                &name,
+                "automation",
+                json!({ "op": "install", "code": code }),
+            );
 
-           let mut rt = ColabRuntime::new(
-               ctx.http.clone(),
-               &s.url,
-               &s.token,
-               s.kernel_id.clone(),
-               s.session_id.clone(),
-           );
-           let mut hook = |out: &Value| render_output_item(out, None, false);
-           let outputs = rt
-               .execute_code(&code, false, None, Some(&mut hook), None)
-               .await?;
-           ctx.history.log_event(
-               &name,
-               "automation_result",
-               json!({ "op": "install", "outputs": outputs }),
-           );
+            let mut rt = ColabRuntime::new(
+                ctx.http.clone(),
+                &s.url,
+                &s.token,
+                s.kernel_id.clone(),
+                s.session_id.clone(),
+            );
+            let mut hook = |out: &Value| render_output_item(out, None, false);
+            let outputs = rt
+                .execute_code(&code, false, None, Some(&mut hook), None)
+                .await?;
+            ctx.history.log_event(
+                &name,
+                "automation_result",
+                json!({ "op": "install", "outputs": outputs }),
+            );
 
-           s.running = None;
-           s.kernel_id = rt.kernel_id;
-           ctx.store.add(&s)?;
-       }
+            s.running = None;
+            s.kernel_id = rt.kernel_id;
+            ctx.store.add(&s)?;
+        }
 
-       Commands::Drivemount { session, path } => {
-           let name = ctx.resolve_session_name(session.as_deref()).await?;
-           let mut s = ctx.get_fresh_session(&name, false).await?.unwrap();
-           let client = ctx.client().await?;
-           let code = format!("from google.colab import drive\ndrive.mount({path:?})");
+        Commands::Drivemount { session, path } => {
+            let name = ctx.resolve_session_name(session.as_deref()).await?;
+            let mut s = ctx.get_fresh_session(&name, false).await?.unwrap();
+            let client = ctx.client().await?;
+            let code = format!("from google.colab import drive\ndrive.mount({path:?})");
 
-           println!("[colab] Mounting Google Drive to '{path}' on {name}...");
-           s.running = Some("automation(drivemount)".to_string());
-           ctx.store.add(&s)?;
-           ctx.history.log_event(
-               &name,
-               "automation",
-               json!({ "op": "drivemount", "path": path, "code": code }),
-           );
+            println!("[colab] Mounting Google Drive to '{path}' on {name}...");
+            s.running = Some("automation(drivemount)".to_string());
+            ctx.store.add(&s)?;
+            ctx.history.log_event(
+                &name,
+                "automation",
+                json!({ "op": "drivemount", "path": path, "code": code }),
+            );
 
-           let mut rt = ColabRuntime::new(
-               ctx.http.clone(),
-               &s.url,
-               &s.token,
-               s.kernel_id.clone(),
-               s.session_id.clone(),
-           );
-           let mut hook = |out: &Value| render_output_item(out, None, false);
-           let outputs = rt
-               .execute_code(
-                   &code,
-                   true,
-                   Some(600.0),
-                   Some(&mut hook),
-                   Some((&client, &s.endpoint)),
-               )
-               .await?;
+            let mut rt = ColabRuntime::new(
+                ctx.http.clone(),
+                &s.url,
+                &s.token,
+                s.kernel_id.clone(),
+                s.session_id.clone(),
+            );
+            let mut hook = |out: &Value| render_output_item(out, None, false);
+            let outputs = rt
+                .execute_code(
+                    &code,
+                    true,
+                    Some(600.0),
+                    Some(&mut hook),
+                    Some((&client, &s.endpoint)),
+                )
+                .await?;
 
-           ctx.history.log_event(
-               &name,
-               "automation_result",
-               json!({ "op": "drivemount", "outputs": outputs }),
-           );
-           s.running = None;
-           s.kernel_id = rt.kernel_id;
-           ctx.store.add(&s)?;
-       }
+            ctx.history.log_event(
+                &name,
+                "automation_result",
+                json!({ "op": "drivemount", "outputs": outputs }),
+            );
+            s.running = None;
+            s.kernel_id = rt.kernel_id;
+            ctx.store.add(&s)?;
+        }
 
-       Commands::Auth { session } => {
-           let name = ctx.resolve_session_name(session.as_deref()).await?;
-           let mut s = ctx.get_fresh_session(&name, false).await?.unwrap();
-           let code = "import os\nos.environ['USE_AUTH_EPHEM'] = '0'\nfrom google.colab import auth\nauth.authenticate_user()";
-           println!("[colab] Starting Google Auth flow on {name}...");
-           let mut rt = ColabRuntime::new(
-               ctx.http.clone(),
-               &s.url,
-               &s.token,
-               s.kernel_id.clone(),
-               s.session_id.clone(),
-           );
-           let mut hook = |out: &Value| render_output_item(out, None, false);
-           let outputs = rt
-               .execute_code(code, true, Some(600.0), Some(&mut hook), None)
-               .await?;
-           ctx.history.log_event(
-               &name,
-               "automation_result",
-               json!({ "op": "auth", "outputs": outputs }),
-           );
-           s.kernel_id = rt.kernel_id;
-           ctx.store.add(&s)?;
-       }
+        Commands::Auth { session } => {
+            let name = ctx.resolve_session_name(session.as_deref()).await?;
+            let mut s = ctx.get_fresh_session(&name, false).await?.unwrap();
+            let code = "import os\nos.environ['USE_AUTH_EPHEM'] = '0'\nfrom google.colab import auth\nauth.authenticate_user()";
+            println!("[colab] Starting Google Auth flow on {name}...");
+            let mut rt = ColabRuntime::new(
+                ctx.http.clone(),
+                &s.url,
+                &s.token,
+                s.kernel_id.clone(),
+                s.session_id.clone(),
+            );
+            let mut hook = |out: &Value| render_output_item(out, None, false);
+            let outputs = rt
+                .execute_code(code, true, Some(600.0), Some(&mut hook), None)
+                .await?;
+            ctx.history.log_event(
+                &name,
+                "automation_result",
+                json!({ "op": "auth", "outputs": outputs }),
+            );
+            s.kernel_id = rt.kernel_id;
+            ctx.store.add(&s)?;
+        }
 
-       Commands::Log {
-           session,
-           lines,
-           event_type,
-           output,
-       } => {
-           let Some(sess_name) = session else {
-               let list = ctx.history.list_sessions();
-               if list.is_empty() {
-                   println!("[colab] No session history found.");
-               } else {
-                   println!("[colab] Sessions with history logs:");
-                   for n in list {
-                       println!("  {n}");
-                   }
-               }
-               return Ok(());
-           };
+        Commands::Log {
+            session,
+            lines,
+            event_type,
+            output,
+        } => {
+            let Some(sess_name) = session else {
+                let list = ctx.history.list_sessions();
+                if list.is_empty() {
+                    println!("[colab] No session history found.");
+                } else {
+                    println!("[colab] Sessions with history logs:");
+                    for n in list {
+                        println!("  {n}");
+                    }
+                }
+                return Ok(());
+            };
 
-           let mut events = ctx.history.get_history(&sess_name);
-           if events.is_empty() {
-               println!("[colab] No history found for session '{sess_name}'.");
-               return Ok(());
-           }
-           if let Some(et) = event_type {
-               events.retain(|e| e["event_type"].as_str() == Some(et.as_str()));
-           }
-           if let Some(n) = lines {
-               if events.len() > n {
-                   events = events.split_off(events.len() - n);
-               }
-           }
+            let mut events = ctx.history.get_history(&sess_name);
+            if events.is_empty() {
+                println!("[colab] No history found for session '{sess_name}'.");
+                return Ok(());
+            }
+            if let Some(et) = event_type {
+                events.retain(|e| e["event_type"].as_str() == Some(et.as_str()));
+            }
+            if let Some(n) = lines {
+                if events.len() > n {
+                    events = events.split_off(events.len() - n);
+                }
+            }
 
-           if let Some(out_path) = output {
-               export_history(&events, &sess_name, &out_path)?;
-           } else {
-               for ev in events {
-                   let ts = ev["timestamp"]
-                       .as_str()
-                       .unwrap_or("")
-                       .split('.')
-                       .next()
-                       .unwrap_or("")
-                       .replace('T', " ");
-                   let et = ev["event_type"].as_str().unwrap_or("unknown");
-                   match et {
-                       "execution" => {
-                           let preview: String = ev["code"]
-                               .as_str()
-                               .unwrap_or("")
-                               .trim()
-                               .lines()
-                               .next()
-                               .unwrap_or("")
-                               .chars()
-                               .take(60)
-                               .collect();
-                           println!("[{ts}] EXEC: {preview}...");
-                       }
-                       "file_operation" => {
-                           let p = ev["path"]
-                               .as_str()
-                               .or_else(|| ev["remote"].as_str())
-                               .unwrap_or("");
-                           println!(
-                               "[{ts}] FILE: {} {p}",
-                               ev["op"].as_str().unwrap_or("")
-                           );
-                       }
-                       "automation" => {
-                           println!("[{ts}] AUTO: {}", ev["op"].as_str().unwrap_or(""));
-                       }
-                       _ => println!("[{ts}] EVENT: {et}"),
-                   }
-               }
-           }
-       }
+            if let Some(out_path) = output {
+                export_history(&events, &sess_name, &out_path)?;
+            } else {
+                for ev in events {
+                    let ts = ev["timestamp"]
+                        .as_str()
+                        .unwrap_or("")
+                        .split('.')
+                        .next()
+                        .unwrap_or("")
+                        .replace('T', " ");
+                    let et = ev["event_type"].as_str().unwrap_or("unknown");
+                    match et {
+                        "execution" => {
+                            let preview: String = ev["code"]
+                                .as_str()
+                                .unwrap_or("")
+                                .trim()
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .chars()
+                                .take(60)
+                                .collect();
+                            println!("[{ts}] EXEC: {preview}...");
+                        }
+                        "file_operation" => {
+                            let p = ev["path"]
+                                .as_str()
+                                .or_else(|| ev["remote"].as_str())
+                                .unwrap_or("");
+                            println!("[{ts}] FILE: {} {p}", ev["op"].as_str().unwrap_or(""));
+                        }
+                        "automation" => {
+                            println!("[{ts}] AUTO: {}", ev["op"].as_str().unwrap_or(""));
+                        }
+                        _ => println!("[{ts}] EVENT: {et}"),
+                    }
+                }
+            }
+        }
 
-       Commands::Ssh {
-           session,
-           proxy_mode,
-           identity,
-           gpu,
-           tpu,
-           high_mem,
-           rm,
-           force,
-           ssh_mode,
-           cmd,
-       } => {
-           if proxy_mode && !cmd.is_empty() {
-               eprintln!("[colab] --proxy-mode takes no command.");
-               std::process::exit(2);
-           }
+        Commands::Ssh {
+            session,
+            proxy_mode,
+            identity,
+            gpu,
+            tpu,
+            high_mem,
+            rm,
+            force,
+            ssh_mode,
+            cmd,
+        } => {
+            if proxy_mode && !cmd.is_empty() {
+                eprintln!("[colab] --proxy-mode takes no command.");
+                std::process::exit(2);
+            }
 
-           // 1. Remote one-off command mode: `colab ssh [-s S] -- CMD`
-           if !cmd.is_empty() {
-               let name = ctx.resolve_session_name(session.as_deref()).await?;
-               let s = ctx.get_fresh_session(&name, false).await?.unwrap();
-               if force {
-                   ssh::kill_stale_sshd(ctx.http.clone(), &s).await;
-               }
-               if gpu.is_some() || tpu.is_some() || high_mem {
-                   eprintln!(
+            // 1. Remote one-off command mode: `colab ssh [-s S] -- CMD`
+            if !cmd.is_empty() {
+                let name = ctx.resolve_session_name(session.as_deref()).await?;
+                let s = ctx.get_fresh_session(&name, false).await?.unwrap();
+                if force {
+                    ssh::kill_stale_sshd(ctx.http.clone(), &s).await;
+                }
+                if gpu.is_some() || tpu.is_some() || high_mem {
+                    eprintln!(
                        "[colab] --gpu/--tpu/--high-mem ignored: only applies to a created runtime."
                    );
-               }
-               if rm {
-                   eprintln!("[colab] --rm ignored with -- CMD.");
-               }
-               let proxy_cmd = ssh::build_proxy_command_line(
-                   &s.name,
-                   identity.as_deref(),
-                   "cmd",
-                   ctx.auth_provider,
-                   ctx.config_override.as_deref(),
-               )?;
-               let code = ssh::spawn_remote_cmd_ssh(&proxy_cmd, identity.as_deref(), &cmd);
-               std::process::exit(code);
-           }
+                }
+                if rm {
+                    eprintln!("[colab] --rm ignored with -- CMD.");
+                }
+                let proxy_cmd = ssh::build_proxy_command_line(
+                    &s.name,
+                    identity.as_deref(),
+                    "cmd",
+                    ctx.auth_provider,
+                    ctx.config_override.as_deref(),
+                )?;
+                let code = ssh::spawn_remote_cmd_ssh(&proxy_cmd, identity.as_deref(), &cmd);
+                std::process::exit(code);
+            }
 
-           // 2. OpenSSH ProxyCommand WebSocket-stdio bridge mode (`--proxy-mode`)
-           if proxy_mode {
-               let (s, created) = if ssh_mode == "cmd" {
-                   let name = ctx.resolve_session_name(session.as_deref()).await?;
-                   (ctx.get_fresh_session(&name, false).await?.unwrap(), false)
-               } else if let Some(ref req_name) = session {
-                   if ctx.store.get(req_name).is_none() {
-                       let created_s = ctx
-                           .create_session(
-                               req_name.clone(),
-                               gpu.as_deref(),
-                               tpu.as_deref(),
-                               high_mem,
-                               Some("ssh"),
-                           )
-                           .await?;
-                       (created_s, true)
-                   } else {
-                       (ctx.get_fresh_session(req_name, false).await?.unwrap(), false)
-                   }
-               } else {
-                   let name = ctx.resolve_session_name(None).await?;
-                   (ctx.get_fresh_session(&name, false).await?.unwrap(), false)
-               };
+            // 2. OpenSSH ProxyCommand WebSocket-stdio bridge mode (`--proxy-mode`)
+            if proxy_mode {
+                let (s, created) = if ssh_mode == "cmd" {
+                    let name = ctx.resolve_session_name(session.as_deref()).await?;
+                    (ctx.get_fresh_session(&name, false).await?.unwrap(), false)
+                } else if let Some(ref req_name) = session {
+                    if ctx.store.get(req_name).is_none() {
+                        let created_s = ctx
+                            .create_session(
+                                req_name.clone(),
+                                gpu.as_deref(),
+                                tpu.as_deref(),
+                                high_mem,
+                                Some("ssh"),
+                            )
+                            .await?;
+                        (created_s, true)
+                    } else {
+                        (
+                            ctx.get_fresh_session(req_name, false).await?.unwrap(),
+                            false,
+                        )
+                    }
+                } else {
+                    let name = ctx.resolve_session_name(None).await?;
+                    (ctx.get_fresh_session(&name, false).await?.unwrap(), false)
+                };
 
-               if (gpu.is_some() || tpu.is_some() || high_mem) && !created && ssh_mode != "cmd" {
-                   eprintln!(
+                if (gpu.is_some() || tpu.is_some() || high_mem) && !created && ssh_mode != "cmd" {
+                    eprintln!(
                        "[colab] --gpu/--tpu/--high-mem ignored: only applies to a created runtime."
                    );
-               }
-               if force {
-                   ssh::kill_stale_sshd(ctx.http.clone(), &s).await;
-               }
+                }
+                if force {
+                    ssh::kill_stale_sshd(ctx.http.clone(), &s).await;
+                }
 
-               let pubkey = match ssh::resolve_pubkey(identity.as_deref()) {
-                   Ok(pk) => pk,
-                   Err(code) => std::process::exit(code),
-               };
-               let ws_url = ssh::build_ssh_ws_url(&s, &ssh_mode)?;
-               let bridge_code = ssh::run_proxy_bridge(&ws_url, &pubkey).await;
+                let pubkey = match ssh::resolve_pubkey(identity.as_deref()) {
+                    Ok(pk) => pk,
+                    Err(code) => std::process::exit(code),
+                };
+                let ws_url = ssh::build_ssh_ws_url(&s, &ssh_mode)?;
+                let bridge_code = ssh::run_proxy_bridge(&ws_url, &pubkey).await;
 
-               if rm {
-                   let _ = ctx.stop_one(&s.name, &s, "ssh_rm").await;
-               }
-               std::process::exit(bridge_code);
-           }
+                if rm {
+                    let _ = ctx.stop_one(&s.name, &s, "ssh_rm").await;
+                }
+                std::process::exit(bridge_code);
+            }
 
-           // 3. Interactive SSH shell (`colab ssh`)
-           let (s, created) = if session.is_none() && ctx.store.list().is_empty() {
-               let name = Uuid::new_v4().simple().to_string()[..6].to_string();
-               let created_s = ctx
-                   .create_session(
-                       name,
-                       gpu.as_deref(),
-                       tpu.as_deref(),
-                       high_mem,
-                       Some("ssh"),
-                   )
-                   .await?;
-               (created_s, true)
-           } else {
-               let name = ctx.resolve_session_name(session.as_deref()).await?;
-               (ctx.get_fresh_session(&name, false).await?.unwrap(), false)
-           };
+            // 3. Interactive SSH shell (`colab ssh`)
+            let (s, created) = if session.is_none() && ctx.store.list().is_empty() {
+                let name = Uuid::new_v4().simple().to_string()[..6].to_string();
+                let created_s = ctx
+                    .create_session(name, gpu.as_deref(), tpu.as_deref(), high_mem, Some("ssh"))
+                    .await?;
+                (created_s, true)
+            } else {
+                let name = ctx.resolve_session_name(session.as_deref()).await?;
+                (ctx.get_fresh_session(&name, false).await?.unwrap(), false)
+            };
 
-           if (gpu.is_some() || tpu.is_some() || high_mem) && !created {
-               eprintln!(
-                   "[colab] --gpu/--tpu/--high-mem ignored: only applies to a created runtime."
-               );
-           }
-           if rm && !created {
-               eprintln!(
+            if (gpu.is_some() || tpu.is_some() || high_mem) && !created {
+                eprintln!(
+                    "[colab] --gpu/--tpu/--high-mem ignored: only applies to a created runtime."
+                );
+            }
+            if rm && !created {
+                eprintln!(
                    "[colab] --rm ignored: only a runtime auto-created by `colab ssh` is removed on exit."
                );
-           }
-           if force {
-               ssh::kill_stale_sshd(ctx.http.clone(), &s).await;
-           }
+            }
+            if force {
+                ssh::kill_stale_sshd(ctx.http.clone(), &s).await;
+            }
 
-           // Fail fast on missing SSH key before spawning ssh.exe
-           if let Err(code) = ssh::resolve_pubkey(identity.as_deref()) {
-               std::process::exit(code);
-           }
+            // Fail fast on missing SSH key before spawning ssh.exe
+            if let Err(code) = ssh::resolve_pubkey(identity.as_deref()) {
+                std::process::exit(code);
+            }
 
-           let proxy_cmd = ssh::build_proxy_command_line(
-               &s.name,
-               identity.as_deref(),
-               "interactive",
-               ctx.auth_provider,
-               ctx.config_override.as_deref(),
-           )?;
-           let exit_code = ssh::spawn_interactive_ssh(&proxy_cmd, identity.as_deref());
+            let proxy_cmd = ssh::build_proxy_command_line(
+                &s.name,
+                identity.as_deref(),
+                "interactive",
+                ctx.auth_provider,
+                ctx.config_override.as_deref(),
+            )?;
+            let exit_code = ssh::spawn_interactive_ssh(&proxy_cmd, identity.as_deref());
 
-           if created && rm {
-               let _ = ctx.stop_one(&s.name, &s, "ssh_rm").await;
-           }
-           std::process::exit(exit_code);
-       }
-   }
+            if created && rm {
+                let _ = ctx.stop_one(&s.name, &s, "ssh_rm").await;
+            }
+            std::process::exit(exit_code);
+        }
+    }
 
-   Ok(())
+    Ok(())
 }

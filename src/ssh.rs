@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::{
-   connect_async,
-   tungstenite::{client::IntoClientRequest, error::Error as WsError, http::HeaderValue, Message},
+    connect_async,
+    tungstenite::{client::IntoClientRequest, error::Error as WsError, http::HeaderValue, Message},
 };
 use url::Url;
 
@@ -24,134 +24,144 @@ const SSH_HOST: &str = "root@colab-runtime";
 const DEFAULT_REMOTE_DIR: &str = "/content";
 
 fn derive_pubkey_via_keygen(priv_path: &Path) -> std::result::Result<String, i32> {
-   if !priv_path.exists() {
-       eprintln!("[colab] --identity {}: file not found.", priv_path.display());
-       return Err(2);
-   }
-   let out = Command::new("ssh-keygen")
-       .args(["-y", "-f"])
-       .arg(priv_path)
-       .output();
+    if !priv_path.exists() {
+        eprintln!(
+            "[colab] --identity {}: file not found.",
+            priv_path.display()
+        );
+        return Err(2);
+    }
+    let out = Command::new("ssh-keygen")
+        .args(["-y", "-f"])
+        .arg(priv_path)
+        .output();
 
-   match out {
-       Ok(res) if res.status.success() => {
-           let pubkey = String::from_utf8_lossy(&res.stdout).trim().to_string();
-           if pubkey.is_empty() {
-               eprintln!("[colab] ssh-keygen produced no key for {}.", priv_path.display());
-               Err(2)
-           } else {
-               Ok(pubkey)
-           }
-       }
-       Ok(res) => {
-           eprintln!(
-               "[colab] failed to derive public key from {}: {}",
-               priv_path.display(),
-               String::from_utf8_lossy(&res.stderr).trim()
-           );
-           Err(2)
-       }
-       Err(e) => {
-           eprintln!(
-               "[colab] failed to invoke ssh-keygen for {}: {e}",
-               priv_path.display()
-           );
-           Err(2)
-       }
-   }
+    match out {
+        Ok(res) if res.status.success() => {
+            let pubkey = String::from_utf8_lossy(&res.stdout).trim().to_string();
+            if pubkey.is_empty() {
+                eprintln!(
+                    "[colab] ssh-keygen produced no key for {}.",
+                    priv_path.display()
+                );
+                Err(2)
+            } else {
+                Ok(pubkey)
+            }
+        }
+        Ok(res) => {
+            eprintln!(
+                "[colab] failed to derive public key from {}: {}",
+                priv_path.display(),
+                String::from_utf8_lossy(&res.stderr).trim()
+            );
+            Err(2)
+        }
+        Err(e) => {
+            eprintln!(
+                "[colab] failed to invoke ssh-keygen for {}: {e}",
+                priv_path.display()
+            );
+            Err(2)
+        }
+    }
 }
 
 pub fn resolve_pubkey(identity: Option<&str>) -> std::result::Result<String, i32> {
-   if let Some(id_str) = identity {
-       let expanded = expand_tilde(id_str);
-       let (priv_path, pub_path) = if expanded.extension().and_then(|e| e.to_str()) == Some("pub")
-       {
-           let mut p = expanded.clone();
-           p.set_extension("");
-           (p, expanded)
-       } else {
-           let mut pub_p = expanded.clone().into_os_string();
-           pub_p.push(".pub");
-           (expanded, PathBuf::from(pub_p))
-       };
+    if let Some(id_str) = identity {
+        let expanded = expand_tilde(id_str);
+        let (priv_path, pub_path) = if expanded.extension().and_then(|e| e.to_str()) == Some("pub")
+        {
+            let mut p = expanded.clone();
+            p.set_extension("");
+            (p, expanded)
+        } else {
+            let mut pub_p = expanded.clone().into_os_string();
+            pub_p.push(".pub");
+            (expanded, PathBuf::from(pub_p))
+        };
 
-       if pub_path.exists() {
-           if let Ok(raw) = fs::read_to_string(&pub_path) {
-               let trimmed = raw.trim();
-               if !trimmed.is_empty() {
-                   return Ok(trimmed.to_string());
-               }
-           }
-       }
-       let target = if priv_path.exists() {
-           priv_path
-       } else {
-           PathBuf::from(id_str)
-       };
-       return derive_pubkey_via_keygen(&target);
-   }
+        if pub_path.exists() {
+            if let Ok(raw) = fs::read_to_string(&pub_path) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    return Ok(trimmed.to_string());
+                }
+            }
+        }
+        let target = if priv_path.exists() {
+            priv_path
+        } else {
+            PathBuf::from(id_str)
+        };
+        return derive_pubkey_via_keygen(&target);
+    }
 
-   if let Some(home) = dirs::home_dir() {
-       let ssh_dir = home.join(".ssh");
-       for name in KEY_TYPES {
-           let candidate = ssh_dir.join(name);
-           if candidate.exists() {
-               if let Ok(raw) = fs::read_to_string(&candidate) {
-                   let trimmed = raw.trim();
-                   if !trimmed.is_empty() {
-                       return Ok(trimmed.to_string());
-                   }
-               }
-           }
-       }
-   }
+    if let Some(home) = dirs::home_dir() {
+        let ssh_dir = home.join(".ssh");
+        for name in KEY_TYPES {
+            let candidate = ssh_dir.join(name);
+            if candidate.exists() {
+                if let Ok(raw) = fs::read_to_string(&candidate) {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        return Ok(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
 
-   eprintln!(
-       "[colab] no SSH public key found in ~/.ssh/. Run \
+    eprintln!(
+        "[colab] no SSH public key found in ~/.ssh/. Run \
        `ssh-keygen -t ed25519` to generate one, or pass --identity."
-   );
-   Err(2)
+    );
+    Err(2)
 }
 
 pub fn build_ssh_ws_url(session: &SessionState, mode: &str) -> Result<String> {
-   let valid_mode = match mode {
-       "interactive" | "proxy" | "cmd" => mode,
-       _ => "proxy",
-   };
-   let parsed = Url::parse(&session.url)?;
-   let scheme = if parsed.scheme() == "https" { "wss" } else { "ws" };
-   let host = parsed.host_str().unwrap_or_default();
-   let port_part = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
-   Ok(format!(
-       "{scheme}://{host}{port_part}{SSH_PATH}\
+    let valid_mode = match mode {
+        "interactive" | "proxy" | "cmd" => mode,
+        _ => "proxy",
+    };
+    let parsed = Url::parse(&session.url)?;
+    let scheme = if parsed.scheme() == "https" {
+        "wss"
+    } else {
+        "ws"
+    };
+    let host = parsed.host_str().unwrap_or_default();
+    let port_part = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+    Ok(format!(
+        "{scheme}://{host}{port_part}{SSH_PATH}\
        ?colab-runtime-proxy-token={}\
        &colab-client-agent={COLAB_CLIENT_AGENT}\
        &colab-client-agent=ssh-mode-{valid_mode}",
-       session.token
-   ))
+        session.token
+    ))
 }
 
 fn explain_handshake_failure(status: Option<u16>, body: &[u8]) -> String {
-   let snippet: String = String::from_utf8_lossy(body)
-       .trim()
-       .chars()
-       .take(200)
-       .collect();
+    let snippet: String = String::from_utf8_lossy(body)
+        .trim()
+        .chars()
+        .take(200)
+        .collect();
 
-   let parse_limit = || -> Option<i64> {
-       let v: Value = serde_json::from_slice(body).ok()?;
-       if v.get("error")?.as_str()? != "already-active-session" {
-           return None;
-       }
-       let lim = v.get("limit")?.as_i64()?;
-       if (1..=5).contains(&lim) {
-           Some(lim)
-       } else {
-           None
-       }
-   };
+    let parse_limit = || -> Option<i64> {
+        let v: Value = serde_json::from_slice(body).ok()?;
+        if v.get("error")?.as_str()? != "already-active-session" {
+            return None;
+        }
+        let lim = v.get("limit")?.as_i64()?;
+        if (1..=5).contains(&lim) {
+            Some(lim)
+        } else {
+            None
+        }
+    };
 
-   match status {
+    match status {
        Some(400) if snippet.contains("missing pubkey") => {
            "Server rejected request: missing pubkey header.".to_string()
        }
@@ -202,260 +212,260 @@ fn explain_handshake_failure(status: Option<u16>, body: &[u8]) -> String {
 }
 
 pub async fn kill_stale_sshd(http: Client, session: &SessionState) {
-   eprintln!("[colab] --force: killing stale SSH sessions...");
-   let mut rt = ColabRuntime::new(
-       http,
-       &session.url,
-       &session.token,
-       session.kernel_id.clone(),
-       session.session_id.clone(),
-   );
-   if let Err(e) = rt
-       .execute_code(
-           "import os; os.system('pkill -P $(pgrep -o -x sshd)')",
-           false,
-           Some(10.0),
-           None,
-           None,
-       )
-       .await
-   {
-       eprintln!("[colab] --force: failed to kill sshd: {e}");
-   }
+    eprintln!("[colab] --force: killing stale SSH sessions...");
+    let mut rt = ColabRuntime::new(
+        http,
+        &session.url,
+        &session.token,
+        session.kernel_id.clone(),
+        session.session_id.clone(),
+    );
+    if let Err(e) = rt
+        .execute_code(
+            "import os; os.system('pkill -P $(pgrep -o -x sshd)')",
+            false,
+            Some(10.0),
+            None,
+            None,
+        )
+        .await
+    {
+        eprintln!("[colab] --force: failed to kill sshd: {e}");
+    }
 }
 
 /// Runs the bidirectional WebSocket <-> stdin/stdout bridge for `ssh.exe -o ProxyCommand=...`
 pub async fn run_proxy_bridge(ws_url: &str, pubkey: &str) -> i32 {
-   let Ok(mut req) = ws_url.into_client_request() else {
-       eprintln!("[colab] Invalid SSH WebSocket URL.");
-       return 1;
-   };
-   // Crucial: Colab rejects upgrades carrying an Origin header with HTTP 403.
-   req.headers_mut().remove("Origin");
-   if let Ok(pk_val) = HeaderValue::from_str(pubkey) {
-       req.headers_mut().insert(PUBKEY_HEADER, pk_val);
-   }
-   req.headers_mut().insert(
-       "X-Colab-Client-Agent",
-       HeaderValue::from_static(COLAB_CLIENT_AGENT),
-   );
+    let Ok(mut req) = ws_url.into_client_request() else {
+        eprintln!("[colab] Invalid SSH WebSocket URL.");
+        return 1;
+    };
+    // Crucial: Colab rejects upgrades carrying an Origin header with HTTP 403.
+    req.headers_mut().remove("Origin");
+    if let Ok(pk_val) = HeaderValue::from_str(pubkey) {
+        req.headers_mut().insert(PUBKEY_HEADER, pk_val);
+    }
+    req.headers_mut().insert(
+        "X-Colab-Client-Agent",
+        HeaderValue::from_static(COLAB_CLIENT_AGENT),
+    );
 
-   let ws_stream = match connect_async(req).await {
-       Ok((stream, _)) => stream,
-       Err(WsError::Http(resp)) => {
-           let status = Some(resp.status().as_u16());
-           let body = resp.body().as_deref().unwrap_or(&[]);
-           let msg = explain_handshake_failure(status, body);
-           eprintln!("[colab] {msg}");
-           return 1;
-       }
-       Err(e) => {
-           eprintln!(
-               "[colab] WebSocket connection failed: {e}. Check your network and `colab status`."
-           );
-           return 1;
-       }
-   };
+    let ws_stream = match connect_async(req).await {
+        Ok((stream, _)) => stream,
+        Err(WsError::Http(resp)) => {
+            let status = Some(resp.status().as_u16());
+            let body = resp.body().as_deref().unwrap_or(&[]);
+            let msg = explain_handshake_failure(status, body);
+            eprintln!("[colab] {msg}");
+            return 1;
+        }
+        Err(e) => {
+            eprintln!(
+                "[colab] WebSocket connection failed: {e}. Check your network and `colab status`."
+            );
+            return 1;
+        }
+    };
 
-   let (mut ws_sink, mut ws_source) = ws_stream.split();
-   let mut stdin = tokio::io::stdin();
-   let mut stdout = tokio::io::stdout();
+    let (mut ws_sink, mut ws_source) = ws_stream.split();
+    let mut stdin = tokio::io::stdin();
+    let mut stdout = tokio::io::stdout();
 
-   let stdin_to_ws = async {
-       let mut buf = [0u8; 8192];
-       loop {
-           match stdin.read(&mut buf).await {
-               Ok(0) | Err(_) => break,
-               Ok(n) => {
-                   if ws_sink
-                       .send(Message::Binary(buf[..n].to_vec()))
-                       .await
-                       .is_err()
-                   {
-                       break;
-                   }
-               }
-           }
-       }
-       let _ = ws_sink.close().await;
-   };
+    let stdin_to_ws = async {
+        let mut buf = [0u8; 8192];
+        loop {
+            match stdin.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if ws_sink
+                        .send(Message::Binary(buf[..n].to_vec()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = ws_sink.close().await;
+    };
 
-   let ws_to_stdout = async {
-       while let Some(Ok(msg)) = ws_source.next().await {
-           match msg {
-               Message::Binary(data) => {
-                   if stdout.write_all(&data).await.is_err() || stdout.flush().await.is_err() {
-                       break;
-                   }
-               }
-               Message::Text(txt) => {
-                   if stdout.write_all(txt.as_bytes()).await.is_err()
-                       || stdout.flush().await.is_err()
-                   {
-                       break;
-                   }
-               }
-               Message::Close(_) => break,
-               _ => {}
-           }
-       }
-   };
+    let ws_to_stdout = async {
+        while let Some(Ok(msg)) = ws_source.next().await {
+            match msg {
+                Message::Binary(data) => {
+                    if stdout.write_all(&data).await.is_err() || stdout.flush().await.is_err() {
+                        break;
+                    }
+                }
+                Message::Text(txt) => {
+                    if stdout.write_all(txt.as_bytes()).await.is_err()
+                        || stdout.flush().await.is_err()
+                    {
+                        break;
+                    }
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+    };
 
-   tokio::select! {
-       _ = stdin_to_ws => {},
-       _ = ws_to_stdout => {},
-       _ = tokio::signal::ctrl_c() => {},
-   }
+    tokio::select! {
+        _ = stdin_to_ws => {},
+        _ = ws_to_stdout => {},
+        _ = tokio::signal::ctrl_c() => {},
+    }
 
-   0
+    0
 }
 
 /// Detects native Windows OpenSSH (`nul`) vs Git-for-Windows/MSYS `ssh.exe` (`/dev/null`).
 fn ssh_null_device() -> &'static str {
-   if !cfg!(windows) {
-       return "/dev/null";
-   }
-   if let Ok(ssh_bin) = which::which("ssh") {
-       if let Some(bin_dir) = ssh_bin.parent() {
-           if bin_dir.join("msys-2.0.dll").exists() || bin_dir.join("cygwin1.dll").exists() {
-               return "/dev/null";
-           }
-       }
-   }
-   "nul"
+    if !cfg!(windows) {
+        return "/dev/null";
+    }
+    if let Ok(ssh_bin) = which::which("ssh") {
+        if let Some(bin_dir) = ssh_bin.parent() {
+            if bin_dir.join("msys-2.0.dll").exists() || bin_dir.join("cygwin1.dll").exists() {
+                return "/dev/null";
+            }
+        }
+    }
+    "nul"
 }
 
 fn quote_win_cmd_arg(arg: &str) -> String {
-   if arg.is_empty() || arg.contains([' ', '\t', '"']) {
-       format!("\"{}\"", arg.replace('"', "\\\""))
-   } else {
-       arg.to_string()
-   }
+    if arg.is_empty() || arg.contains([' ', '\t', '"']) {
+        format!("\"{}\"", arg.replace('"', "\\\""))
+    } else {
+        arg.to_string()
+    }
 }
 
 pub fn build_proxy_command_line(
-   session_name: &str,
-   identity: Option<&str>,
-   mode: &str,
-   auth_provider: AuthProvider,
-   config_path: Option<&Path>,
+    session_name: &str,
+    identity: Option<&str>,
+    mode: &str,
+    auth_provider: AuthProvider,
+    config_path: Option<&Path>,
 ) -> Result<String> {
-   let exe = std::env::current_exe()?;
-   // Forward slashes work cleanly in both native Windows CreateProcessW and Git Bash MSYS sh
-   let exe_str = exe.to_string_lossy().replace('\\', "/");
+    let exe = std::env::current_exe()?;
+    // Forward slashes work cleanly in both native Windows CreateProcessW and Git Bash MSYS sh
+    let exe_str = exe.to_string_lossy().replace('\\', "/");
 
-   let mut argv = vec![exe_str];
-   if auth_provider != AuthProvider::Oauth2 {
-       argv.push("--auth".to_string());
-       argv.push(auth_provider.as_str().to_string());
-   }
-   if let Some(cfg) = config_path {
-       let abs = fs::canonicalize(cfg).unwrap_or_else(|_| cfg.to_path_buf());
-       argv.push("--config".to_string());
-       argv.push(abs.to_string_lossy().replace('\\', "/"));
-   }
-   argv.extend([
-       "ssh".to_string(),
-       "--proxy-mode".to_string(),
-       "-s".to_string(),
-       session_name.to_string(),
-   ]);
-   if let Some(id) = identity {
-       argv.push("--identity".to_string());
-       argv.push(id.replace('\\', "/"));
-   }
-   argv.push("--colab-internal-mode".to_string());
-   argv.push(mode.to_string());
+    let mut argv = vec![exe_str];
+    if auth_provider != AuthProvider::Oauth2 {
+        argv.push("--auth".to_string());
+        argv.push(auth_provider.as_str().to_string());
+    }
+    if let Some(cfg) = config_path {
+        let abs = fs::canonicalize(cfg).unwrap_or_else(|_| cfg.to_path_buf());
+        argv.push("--config".to_string());
+        argv.push(abs.to_string_lossy().replace('\\', "/"));
+    }
+    argv.extend([
+        "ssh".to_string(),
+        "--proxy-mode".to_string(),
+        "-s".to_string(),
+        session_name.to_string(),
+    ]);
+    if let Some(id) = identity {
+        argv.push("--identity".to_string());
+        argv.push(id.replace('\\', "/"));
+    }
+    argv.push("--colab-internal-mode".to_string());
+    argv.push(mode.to_string());
 
-   Ok(argv
-       .iter()
-       .map(|a| quote_win_cmd_arg(a))
-       .collect::<Vec<_>>()
-       .join(" "))
+    Ok(argv
+        .iter()
+        .map(|a| quote_win_cmd_arg(a))
+        .collect::<Vec<_>>()
+        .join(" "))
 }
 
 fn build_ssh_base_args(proxy_cmd: &str, identity: Option<&str>) -> Vec<String> {
-   let mut args = vec![
-       "-o".to_string(),
-       format!("ProxyCommand={proxy_cmd}"),
-       "-o".to_string(),
-       "StrictHostKeyChecking=no".to_string(),
-       "-o".to_string(),
-       format!("UserKnownHostsFile={}", ssh_null_device()),
-       "-o".to_string(),
-       "ControlMaster=no".to_string(),
-       "-o".to_string(),
-       "ControlPath=none".to_string(),
-       "-o".to_string(),
-       "LogLevel=ERROR".to_string(),
-   ];
+    let mut args = vec![
+        "-o".to_string(),
+        format!("ProxyCommand={proxy_cmd}"),
+        "-o".to_string(),
+        "StrictHostKeyChecking=no".to_string(),
+        "-o".to_string(),
+        format!("UserKnownHostsFile={}", ssh_null_device()),
+        "-o".to_string(),
+        "ControlMaster=no".to_string(),
+        "-o".to_string(),
+        "ControlPath=none".to_string(),
+        "-o".to_string(),
+        "LogLevel=ERROR".to_string(),
+    ];
 
-   if let Some(id) = identity {
-       let expanded = expand_tilde(id);
-       let ssh_id = if expanded.extension().and_then(|e| e.to_str()) == Some("pub") {
-           let mut priv_p = expanded.clone();
-           priv_p.set_extension("");
-           if priv_p.exists() {
-               priv_p
-           } else {
-               expanded
-           }
-       } else {
-           expanded
-       };
-       args.push("-i".to_string());
-       args.push(ssh_id.to_string_lossy().to_string());
-   }
-   args
+    if let Some(id) = identity {
+        let expanded = expand_tilde(id);
+        let ssh_id = if expanded.extension().and_then(|e| e.to_str()) == Some("pub") {
+            let mut priv_p = expanded.clone();
+            priv_p.set_extension("");
+            if priv_p.exists() {
+                priv_p
+            } else {
+                expanded
+            }
+        } else {
+            expanded
+        };
+        args.push("-i".to_string());
+        args.push(ssh_id.to_string_lossy().to_string());
+    }
+    args
 }
 
 pub fn spawn_interactive_ssh(proxy_cmd: &str, identity: Option<&str>) -> i32 {
-   let mut args = build_ssh_base_args(proxy_cmd, identity);
-   args.push("-t".to_string());
-   args.push(SSH_HOST.to_string());
-   args.push(format!(
-       "cd {DEFAULT_REMOTE_DIR} 2>/dev/null; exec ${{SHELL:-/bin/bash}} -l"
-   ));
+    let mut args = build_ssh_base_args(proxy_cmd, identity);
+    args.push("-t".to_string());
+    args.push(SSH_HOST.to_string());
+    args.push(format!(
+        "cd {DEFAULT_REMOTE_DIR} 2>/dev/null; exec ${{SHELL:-/bin/bash}} -l"
+    ));
 
-   match Command::new("ssh").args(&args).status() {
-       Ok(st) => st.code().unwrap_or(1),
-       Err(e) => {
-           eprintln!(
-               "[colab] Failed launching `ssh` ({e}). Ensure Windows OpenSSH Client is installed."
-           );
-           1
-       }
-   }
+    match Command::new("ssh").args(&args).status() {
+        Ok(st) => st.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!(
+                "[colab] Failed launching `ssh` ({e}). Ensure Windows OpenSSH Client is installed."
+            );
+            1
+        }
+    }
 }
 
 pub fn spawn_remote_cmd_ssh(proxy_cmd: &str, identity: Option<&str>, cmd: &[String]) -> i32 {
-   let mut args = build_ssh_base_args(proxy_cmd, identity);
-   let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-   args.push(if is_tty { "-t" } else { "-T" }.to_string());
-   args.push(SSH_HOST.to_string());
+    let mut args = build_ssh_base_args(proxy_cmd, identity);
+    let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    args.push(if is_tty { "-t" } else { "-T" }.to_string());
+    args.push(SSH_HOST.to_string());
 
-   let joined = if cmd.len() == 1 {
-       cmd[0].clone()
-   } else {
-       cmd.iter()
-           .map(|w| {
-               if w.contains([' ', '\'', '"', '$', '&', ';']) {
-                   format!("'{}'", w.replace('\'', "'\\''"))
-               } else {
-                   w.clone()
-               }
-           })
-           .collect::<Vec<_>>()
-           .join(" ")
-   };
+    let joined = if cmd.len() == 1 {
+        cmd[0].clone()
+    } else {
+        cmd.iter()
+            .map(|w| {
+                if w.contains([' ', '\'', '"', '$', '&', ';']) {
+                    format!("'{}'", w.replace('\'', "'\\''"))
+                } else {
+                    w.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
 
-   args.push(format!("cd {DEFAULT_REMOTE_DIR} 2>/dev/null; {joined}"));
+    args.push(format!("cd {DEFAULT_REMOTE_DIR} 2>/dev/null; {joined}"));
 
-   match Command::new("ssh").args(&args).status() {
-       Ok(st) => st.code().unwrap_or(1),
-       Err(e) => {
-           eprintln!("[colab] Failed launching `ssh` ({e}).");
-           1
-       }
-   }
+    match Command::new("ssh").args(&args).status() {
+        Ok(st) => st.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("[colab] Failed launching `ssh` ({e}).");
+            1
+        }
+    }
 }
