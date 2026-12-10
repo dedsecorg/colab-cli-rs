@@ -707,7 +707,7 @@ impl ContentsClient {
 
        let fmt = data["format"].as_str().unwrap_or("");
        let out_bytes = match fmt {
-           "base64" => B64.decode(data["content"].as_str().unwrap_or("").trim())?,
+           "base64" => decode_contents_base64(data["content"].as_str().context("Missing base64 file content")?)?,
            "json" => serde_json::to_vec_pretty(&data["content"])?,
            _ => data["content"].as_str().unwrap_or("").as_bytes().to_vec(),
        };
@@ -723,5 +723,23 @@ impl ContentsClient {
        }
        resp.error_for_status()?;
        Ok(())
+   }
+}
+
+// Jupyter's Contents API can wrap base64 lines in ASCII whitespace.
+fn decode_contents_base64(encoded: &str) -> Result<Vec<u8>> {
+   let compact: Vec<u8> = encoded.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+   B64.decode(compact).context("Invalid base64 file content")
+}
+
+#[cfg(test)]
+mod contents_tests {
+   use super::decode_contents_base64;
+
+   #[test]
+   fn accepts_wrapped_binary_content() {
+       assert_eq!(decode_contents_base64(" \tAAEC\r\n/f7/\n").unwrap(), [0, 1, 2, 253, 254, 255]);
+       assert!(decode_contents_base64("").unwrap().is_empty());
+       assert!(decode_contents_base64("AA!C").is_err());
    }
 }
