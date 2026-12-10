@@ -1,0 +1,44 @@
+[package]
+name = "colab-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Native Windows Google Colab CLI in Rust"
+license = "Apache-2.0"
+repository = "https://github.com/dedsecorg/colab-cli-rs"
+
+[[bin]]
+name = "colab"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+crossterm = "0.28"
+dirs = "5.0"
+fs2 = "0.4"
+futures-util = "0.3"
+keyring = { version = "3.6", features = ["windows-native"] }
+open = "5.3"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart", "stream"] }
+rustyline = "14.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tempfile = "3.13"
+tokio = { version = "1.41", features = ["full"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"
+urlencoding = "2.1"
+uuid = { version = "1.11", features = ["v4"] }
+which = "6.0"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

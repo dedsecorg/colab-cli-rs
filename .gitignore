@@ -1,0 +1,26 @@
+/target/
+/dist/
+/colab-windows-x86_64-*.zip
+/colab.exe.sha256
+/Rust Google Colab CLI.txt
+
+# Local credentials, Colab state, and scratch output
+.env
+.env.*
+credentials.json
+application_default_credentials.json
+client_secret*.json
+oauth_config.json
+token.json
+sessions.json
+sessions.json.lock
+settings.json
+settings.json.lock
+history/
+.colab-cli/
+.config/colab-cli/
+*.pem
+*.key
+*.pfx
+*.log
+*_output.ipynb

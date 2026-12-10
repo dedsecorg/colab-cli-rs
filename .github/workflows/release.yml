@@ -1,0 +1,73 @@
+name: Release Windows Binary
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build colab.exe (Windows x64)
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build optimized release binary
+        run: cargo build --release --locked
+
+      - name: Verify bundled documentation
+        shell: pwsh
+        run: |
+          $exe = 'target/release/colab.exe'
+          & $exe version
+          if ($LASTEXITCODE -ne 0) { throw 'Version command failed' }
+          foreach ($command in @('readme', 'README', 'skill', 'SKILL')) {
+            & $exe $command | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Documentation command failed: $command" }
+          }
+
+      - name: Package release archive and SHA256 checksum
+        shell: pwsh
+        run: |
+          $archiveLabel = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:RELEASE_TAG } else { $env:GITHUB_SHA.Substring(0, 12) }
+          if ($archiveLabel -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw 'Unsupported release tag' }
+          New-Item -ItemType Directory -Force dist/package | Out-Null
+          Copy-Item target/release/colab.exe, LICENSE, NOTICE, README.md, SKILL.md -Destination dist/package
+          Compress-Archive -Path 'dist/package/*' -DestinationPath "dist/colab-windows-x86_64-$archiveLabel.zip"
+          $hash = (Get-FileHash 'dist/package/colab.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  colab.exe" | Set-Content -Encoding ascii dist/colab.exe.sha256
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: colab-windows-x86_64
+          path: |
+            dist/package/colab.exe
+            dist/colab.exe.sha256
+            dist/*.zip
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/package/colab.exe
+            dist/colab.exe.sha256
+            dist/*.zip

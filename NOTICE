@@ -1,0 +1,11 @@
+colab-cli-rs (Native Rust Edition for Windows)
+Copyright 2026 dedsecorg and contributors
+
+This project is an independent Rust port based on the interface and protocols of
+Google Colab CLI. It bundles that project's Colab Session Operator guide:
+
+  https://github.com/googlecolab/google-colab-cli
+  Copyright 2026 Google LLC
+  Licensed under the Apache License, Version 2.0.
+
+This project is not affiliated with, sponsored by, or endorsed by Google LLC.

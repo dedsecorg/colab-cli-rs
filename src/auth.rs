@@ -1,0 +1,461 @@
+use crate::state::{default_colab_dir, expand_tilde};
+use anyhow::{bail, Context, Result};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use chrono::{DateTime, Duration, Utc};
+use clap::ValueEnum;
+use keyring::Entry;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::time::{timeout, Duration as TokioDuration};
+use url::Url;
+use uuid::Uuid;
+
+const BUNDLED_OAUTH_CONFIG: &str = r#"{
+ "installed": {
+   "client_id": "764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com",
+   "project_id": "colab-cli",
+   "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+   "token_uri": "https://oauth2.googleapis.com/token",
+   "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
+   "client_secret": "d-FL95Q19q7MQmFpd7hHD0Ty",
+   "redirect_uris": ["http://localhost"]
+ }
+}"#;
+
+const REMOTE_REDIRECT_URI: &str = "https://sdk.cloud.google.com/applicationdefaultauthcode.html";
+const KEYRING_SERVICE_NAME: &str = "google-colab-cli";
+const KEYRING_USERNAME: &str = "oauth_token";
+
+pub const PUBLIC_SCOPES: &[&str] = &[
+   "openid",
+   "https://www.googleapis.com/auth/userinfo.profile",
+   "https://www.googleapis.com/auth/userinfo.email",
+   "https://www.googleapis.com/auth/cloud-platform",
+   "https://www.googleapis.com/auth/colaboratory",
+   "https://www.googleapis.com/auth/drive.file",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AuthProvider {
+   Oauth2,
+   Adc,
+}
+
+impl AuthProvider {
+   pub fn as_str(&self) -> &'static str {
+       match self {
+           AuthProvider::Oauth2 => "oauth2",
+           AuthProvider::Adc => "adc",
+       }
+   }
+}
+
+#[derive(Debug, Deserialize)]
+struct ClientConfigWrapper {
+   installed: Option<InstalledClientConfig>,
+   web: Option<InstalledClientConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct InstalledClientConfig {
+   client_id: String,
+   client_secret: String,
+   #[serde(default = "default_auth_uri")]
+   auth_uri: String,
+   #[serde(default = "default_token_uri")]
+   token_uri: String,
+}
+
+fn default_auth_uri() -> String {
+   "https://accounts.google.com/o/oauth2/auth".to_string()
+}
+fn default_token_uri() -> String {
+   "https://oauth2.googleapis.com/token".to_string()
+}
+
+/// Compatible JSON schema with Python's `google.oauth2.credentials.Credentials.to_json()`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthorizedUserToken {
+   #[serde(default)]
+   pub token: Option<String>,
+   #[serde(default)]
+   pub refresh_token: Option<String>,
+   #[serde(default = "default_token_uri")]
+   pub token_uri: String,
+   pub client_id: String,
+   pub client_secret: String,
+   #[serde(default)]
+   pub scopes: Option<Vec<String>>,
+   #[serde(default)]
+   pub expiry: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenExchangeResponse {
+   access_token: String,
+   refresh_token: Option<String>,
+   expires_in: Option<i64>,
+   scope: Option<String>,
+}
+
+fn legacy_token_path() -> Option<PathBuf> {
+   default_colab_dir().ok().map(|d| d.join("token.json"))
+}
+
+fn remove_legacy_token() -> bool {
+   if let Some(p) = legacy_token_path() {
+       if p.exists() {
+           return fs::remove_file(p).is_ok();
+       }
+   }
+   false
+}
+
+fn get_keyring_token() -> Option<AuthorizedUserToken> {
+   let entry = Entry::new(KEYRING_SERVICE_NAME, KEYRING_USERNAME).ok()?;
+   let raw = entry.get_password().ok()?;
+   serde_json::from_str(&raw).ok()
+}
+
+fn save_keyring_token(tok: &AuthorizedUserToken) -> Result<()> {
+   let entry = Entry::new(KEYRING_SERVICE_NAME, KEYRING_USERNAME)?;
+   let json = serde_json::to_string(tok)?;
+   entry.set_password(&json)?;
+   Ok(())
+}
+
+pub fn clear_oauth_token() -> Result<bool> {
+   let removed_legacy = remove_legacy_token();
+   let mut removed_keyring = false;
+   if let Ok(entry) = Entry::new(KEYRING_SERVICE_NAME, KEYRING_USERNAME) {
+       match entry.delete_credential() {
+           Ok(()) => removed_keyring = true,
+           Err(keyring::Error::NoEntry) => {}
+           Err(e) => bail!("Keyring delete error: {e}"),
+       }
+   }
+   Ok(removed_legacy || removed_keyring)
+}
+
+fn load_client_config(config_path: Option<&str>) -> Result<InstalledClientConfig> {
+   let raw = if let Some(p) = config_path {
+       let expanded = expand_tilde(p);
+       if expanded.exists() {
+           fs::read_to_string(&expanded)?
+       } else {
+           BUNDLED_OAUTH_CONFIG.to_string()
+       }
+   } else {
+       BUNDLED_OAUTH_CONFIG.to_string()
+   };
+
+   let wrapper: ClientConfigWrapper = serde_json::from_str(&raw)?;
+   wrapper
+       .installed
+       .or(wrapper.web)
+       .context("Invalid client OAuth JSON config")
+}
+
+async fn refresh_user_token(http: &Client, creds: &mut AuthorizedUserToken) -> Result<()> {
+   let refresh_token = creds
+       .refresh_token
+       .as_deref()
+       .context("Missing refresh_token")?;
+
+   let form = [
+       ("client_id", creds.client_id.as_str()),
+       ("client_secret", creds.client_secret.as_str()),
+       ("refresh_token", refresh_token),
+       ("grant_type", "refresh_token"),
+   ];
+
+   let resp: TokenExchangeResponse = http
+       .post(&creds.token_uri)
+       .form(&form)
+       .send()
+       .await?
+       .error_for_status()
+       .context("Token refresh HTTP error")?
+       .json()
+       .await?;
+
+   creds.token = Some(resp.access_token);
+   if let Some(rt) = resp.refresh_token {
+       creds.refresh_token = Some(rt);
+   }
+   if let Some(secs) = resp.expires_in {
+       creds.expiry = Some(Utc::now() + Duration::seconds(secs));
+   }
+   Ok(())
+}
+
+async fn wait_for_loopback_code(listener: TcpListener, redirect: &Url, state: &str) -> Result<String> {
+   timeout(TokioDuration::from_secs(300), async {
+       loop {
+           let (mut socket, _) = listener.accept().await?;
+           let mut request = String::new();
+           let read = timeout(TokioDuration::from_secs(2), async {
+               BufReader::new((&mut socket).take(8192)).read_line(&mut request).await
+           }).await;
+           if !matches!(read, Ok(Ok(_))) || !request.ends_with("\r\n") {
+               continue;
+           }
+
+           let mut fields = request.split_whitespace();
+           let (Some("GET"), Some(target), Some("HTTP/1.1" | "HTTP/1.0"), None) =
+               (fields.next(), fields.next(), fields.next(), fields.next())
+           else {
+               let _ = socket.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+               continue;
+           };
+           let callback = if target.starts_with("/?") { redirect.join(target).ok() } else { None };
+           if let Some(callback) = callback {
+               let mut states = callback.query_pairs().filter(|(key, _)| key == "state");
+               if states.next().is_some_and(|(_, value)| value == state) && states.next().is_none() {
+                   let mut codes = callback.query_pairs().filter(|(key, _)| key == "code");
+                   let result = if let Some((_, error)) = callback.query_pairs().find(|(key, _)| key == "error") {
+                       Err(anyhow::anyhow!("Google OAuth authorization failed: {error}"))
+                   } else {
+                       codes.next().filter(|(_, code)| !code.is_empty() && codes.next().is_none())
+                           .map(|(_, code)| code.into_owned())
+                           .context("OAuth callback did not contain exactly one authorization code")
+                   };
+                   let body = if result.is_ok() {
+                       "Authorization response received. You can close this tab and return to Colab CLI."
+                   } else {
+                       "Authorization failed. Return to Colab CLI for details."
+                   };
+                   let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                   let _ = socket.write_all(response.as_bytes()).await;
+                   return result;
+               }
+           }
+           let _ = socket.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+       }
+   }).await.context("Timed out waiting for Google sign-in")?
+}
+
+async fn run_oauth_flow(http: &Client, cfg: &InstalledClientConfig) -> Result<AuthorizedUserToken> {
+   let verifier_bytes = [*Uuid::new_v4().as_bytes(), *Uuid::new_v4().as_bytes()].concat();
+   let verifier = URL_SAFE_NO_PAD.encode(verifier_bytes);
+   let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+   let state = Uuid::new_v4().simple().to_string();
+   let headless = std::env::var_os("COLAB_NO_BROWSER").as_deref() == Some(std::ffi::OsStr::new("1"));
+   let listener = if headless {
+       None
+   } else {
+       match TcpListener::bind("127.0.0.1:0").await {
+           Ok(listener) => Some(listener),
+           Err(err) => {
+               eprintln!("Could not start the local OAuth callback ({err}). Using copy-paste sign-in.");
+               None
+           }
+       }
+   };
+   let redirect = match &listener {
+       Some(listener) => Url::parse(&format!("http://{}/", listener.local_addr()?))?,
+       None => Url::parse(REMOTE_REDIRECT_URI)?,
+   };
+   let mut auth_url = Url::parse(&cfg.auth_uri)?;
+   {
+       let mut query = auth_url.query_pairs_mut();
+       query.append_pair("response_type", "code")
+           .append_pair("client_id", &cfg.client_id)
+           .append_pair("redirect_uri", redirect.as_str())
+           .append_pair("scope", &PUBLIC_SCOPES.join(" "))
+           .append_pair("prompt", "consent select_account")
+           .append_pair("access_type", "offline")
+           .append_pair("state", &state)
+           .append_pair("code_challenge", &challenge)
+           .append_pair("code_challenge_method", "S256");
+       if listener.is_none() {
+           query.append_pair("token_usage", "remote");
+       }
+   }
+
+   eprintln!("\nTo authorize colab-cli, visit this URL in any browser:\n\n  {auth_url}\n");
+   if !headless {
+       let _ = open::that(auth_url.as_str());
+   }
+   let code = if let Some(listener) = listener {
+       wait_for_loopback_code(listener, &redirect, &state).await?
+   } else {
+       eprintln!("After approving, Google will display an authorization code.");
+       eprint!("Enter the authorization code: ");
+       io::stderr().flush()?;
+       let mut input = String::new();
+       io::stdin().read_line(&mut input)?;
+       if input.trim().is_empty() {
+           bail!("Authorization cancelled (empty code).");
+       }
+       input.trim().to_owned()
+   };
+
+   let form = [
+       ("code", code.as_str()),
+       ("client_id", cfg.client_id.as_str()),
+       ("client_secret", cfg.client_secret.as_str()),
+       ("redirect_uri", redirect.as_str()),
+       ("grant_type", "authorization_code"),
+       ("code_verifier", verifier.as_str()),
+   ];
+
+   let tok: TokenExchangeResponse = http
+       .post(&cfg.token_uri)
+       .form(&form)
+       .send()
+       .await?
+       .error_for_status()
+       .context("Failed exchanging authorization code")?
+       .json()
+       .await?;
+
+   Ok(AuthorizedUserToken {
+       token: Some(tok.access_token),
+       refresh_token: tok.refresh_token,
+       token_uri: cfg.token_uri.clone(),
+       client_id: cfg.client_id.clone(),
+       client_secret: cfg.client_secret.clone(),
+       scopes: tok
+           .scope
+           .map(|s| s.split_whitespace().map(String::from).collect()),
+       expiry: tok
+           .expires_in
+           .map(|secs| Utc::now() + Duration::seconds(secs)),
+   })
+}
+
+async fn get_oauth2_access_token(
+   http: &Client,
+   config_path: Option<&str>,
+   force_refresh: bool,
+) -> Result<String> {
+   let cfg = load_client_config(config_path)?;
+   let mut needs_save = false;
+
+   let mut creds = get_keyring_token();
+   if creds.is_some() {
+       remove_legacy_token();
+   } else if let Some(legacy) = legacy_token_path() {
+       if legacy.exists() {
+           if let Ok(raw) = fs::read_to_string(&legacy) {
+               if let Ok(parsed) = serde_json::from_str::<AuthorizedUserToken>(&raw) {
+                   creds = Some(parsed);
+                   needs_save = true;
+               }
+           }
+       }
+   }
+
+   let is_valid = |c: &AuthorizedUserToken| -> bool {
+       if force_refresh {
+           return false;
+       }
+       let Some(t) = &c.token else { return false };
+       if t.is_empty() {
+           return false;
+       }
+       match c.expiry {
+           Some(exp) => exp > Utc::now() + Duration::seconds(60),
+           None => false,
+       }
+   };
+
+   let final_creds = match creds {
+       Some(mut c) if is_valid(&c) => c,
+       Some(mut c) => {
+           if refresh_user_token(http, &mut c).await.is_ok() {
+               needs_save = true;
+               c
+           } else {
+               needs_save = true;
+               run_oauth_flow(http, &cfg).await?
+           }
+       }
+       None => {
+           needs_save = true;
+           run_oauth_flow(http, &cfg).await?
+       }
+   };
+
+   if needs_save {
+       if let Err(e) = save_keyring_token(&final_creds) {
+           eprintln!(
+               "Warning: Could not save OAuth token to Windows Credential Manager ({e}). \
+               Use --auth=adc if keyring is unavailable."
+           );
+       } else {
+           remove_legacy_token();
+       }
+   }
+
+   final_creds
+       .token
+       .context("Credentials contain no valid access token")
+}
+
+fn discover_windows_adc_file() -> Option<PathBuf> {
+   if let Ok(env_path) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS") {
+       let p = PathBuf::from(env_path);
+       if p.exists() {
+           return Some(p);
+       }
+   }
+   // Windows gcloud location: %APPDATA%\gcloud\application_default_credentials.json
+   if let Some(appdata) = dirs::config_dir() {
+       let win_adc = appdata
+           .join("gcloud")
+           .join("application_default_credentials.json");
+       if win_adc.exists() {
+           return Some(win_adc);
+       }
+   }
+   // Fallback Unix-style ~/.config/gcloud/...
+   if let Some(home) = dirs::home_dir() {
+       let unix_adc = home
+           .join(".config")
+           .join("gcloud")
+           .join("application_default_credentials.json");
+       if unix_adc.exists() {
+           return Some(unix_adc);
+       }
+   }
+   None
+}
+
+async fn get_adc_access_token(http: &Client) -> Result<String> {
+   let Some(adc_path) = discover_windows_adc_file() else {
+       eprintln!(
+           "No valid default credentials found. To authenticate, run:\n\n\
+           \x20 gcloud auth application-default login \\\n\
+           \x20     --scopes=openid,https://www.googleapis.com/auth/cloud-platform,\
+           https://www.googleapis.com/auth/userinfo.email,\
+           https://www.googleapis.com/auth/colaboratory\n"
+       );
+       std::process::exit(1);
+   };
+
+   let raw = fs::read_to_string(&adc_path)?;
+   let mut creds: AuthorizedUserToken = serde_json::from_str(&raw)
+       .context("ADC file is not an authorized_user JSON credential")?;
+   refresh_user_token(http, &mut creds).await?;
+   creds.token.context("Failed minting access token from ADC")
+}
+
+pub async fn get_access_token(
+   http: &Client,
+   config_path: Option<&str>,
+   provider: AuthProvider,
+   force_refresh: bool,
+) -> Result<String> {
+   match provider {
+       AuthProvider::Oauth2 => get_oauth2_access_token(http, config_path, force_refresh).await,
+       AuthProvider::Adc => get_adc_access_token(http).await,
+   }
+}
