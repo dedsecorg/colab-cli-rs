@@ -71,7 +71,7 @@ enum Commands {
     New {
         #[arg(short = 's', long)]
         session: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "tpu")]
         gpu: Option<String>,
         #[arg(long)]
         tpu: Option<String>,
@@ -106,7 +106,7 @@ enum Commands {
         file: Option<PathBuf>,
         #[arg(long)]
         output_image: Option<PathBuf>,
-        #[arg(long, default_value_t = 30.0)]
+        #[arg(long, default_value_t = 30.0, value_parser = parse_timeout_secs, allow_negative_numbers = true)]
         timeout: f64,
         #[arg(long)]
         env: Vec<String>,
@@ -123,7 +123,7 @@ enum Commands {
     Run {
         #[arg(short = 's', long)]
         session: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "tpu")]
         gpu: Option<String>,
         #[arg(long)]
         tpu: Option<String>,
@@ -131,7 +131,7 @@ enum Commands {
         high_mem: bool,
         #[arg(long)]
         keep: bool,
-        #[arg(long, default_value_t = 30.0)]
+        #[arg(long, default_value_t = 30.0, value_parser = parse_timeout_secs, allow_negative_numbers = true)]
         timeout: f64,
         #[arg(long)]
         env: Vec<String>,
@@ -148,7 +148,7 @@ enum Commands {
         proxy_mode: bool,
         #[arg(short = 'i', long)]
         identity: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "tpu")]
         gpu: Option<String>,
         #[arg(long)]
         tpu: Option<String>,
@@ -223,7 +223,7 @@ enum Commands {
     Url {
         #[arg(short = 's', long)]
         session: Option<String>,
-        #[arg(long, default_value = "https://colab.research.google.com")]
+        #[arg(long, default_value = "https://colab.research.google.com", value_parser = normalize_colab_host)]
         host: String,
         #[arg(long)]
         open: bool,
@@ -587,6 +587,54 @@ fn format_session_line(
     parts.join(" | ")
 }
 
+fn parse_timeout_secs(raw: &str) -> std::result::Result<f64, String> {
+    let secs = raw
+        .parse::<f64>()
+        .map_err(|_| "expected seconds as a number")?;
+    let duration = std::time::Duration::try_from_secs_f64(secs)
+        .map_err(|_| "expected finite, non-negative seconds within range (0 disables timeout)")?;
+    if std::time::Instant::now().checked_add(duration).is_none() {
+        return Err("timeout is too large".into());
+    }
+    Ok(secs)
+}
+
+fn normalize_colab_host(raw: &str) -> std::result::Result<String, String> {
+    let raw = raw.trim();
+    let invalid = "expected an HTTP(S) base URL without credentials, query, or fragment";
+    if raw.chars().any(char::is_whitespace) || raw.contains('\\') {
+        return Err(invalid.into());
+    }
+    let url = url::Url::parse(raw).map_err(|_| invalid)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !raw
+            .split_once("://")
+            .is_some_and(|(_, rest)| !rest.starts_with('/') && !rest.is_empty())
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid.into());
+    }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+fn history_export_extension(path: &Path) -> Result<String> {
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    anyhow::ensure!(
+        matches!(ext.as_str(), "jsonl" | "md" | "txt" | "ipynb"),
+        "Unsupported export format for '{}'. Use .jsonl, .md, .txt, or .ipynb.",
+        path.display()
+    );
+    Ok(ext)
+}
+
 fn parse_env_vars(raw_envs: &[String]) -> Vec<(String, String)> {
     let key_re = Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").unwrap();
     let mut out = Vec::new();
@@ -642,11 +690,7 @@ fn build_env_prelude(envs: &[(String, String)]) -> String {
 }
 
 fn export_history(events: &[Value], session_name: &str, output_path: &Path) -> Result<()> {
-    let ext = output_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let ext = history_export_extension(output_path)?;
 
     match ext.as_str() {
         "jsonl" => {
@@ -755,10 +799,7 @@ fn export_history(events: &[Value], session_name: &str, output_path: &Path) -> R
             });
             fs::write(output_path, serde_json::to_string_pretty(&nb)?)?;
         }
-        _ => {
-            println!("[colab] Unsupported export format: .{ext}");
-            return Ok(());
-        }
+        _ => unreachable!("history export extension was validated"),
     }
     println!("[colab] Exported history to '{}'.", output_path.display());
     Ok(())
@@ -1068,12 +1109,11 @@ async fn run_async(cli: Cli) -> Result<()> {
                 eprintln!("[colab] Session '{name}' not found.");
                 std::process::exit(1);
             };
-            let host_clean = host.trim_end_matches('/');
             let backend_path = format!("/tun/m/{}", s.endpoint);
             let dbu_val = urlencoding::encode(&backend_path);
             let connect_url = format!(
-               "{host_clean}/notebooks/empty.ipynb?dbu={dbu_val}#datalabBackendUrl={host_clean}{backend_path}"
-           );
+                "{host}/notebooks/empty.ipynb?dbu={dbu_val}#datalabBackendUrl={host}{backend_path}"
+            );
             println!("{connect_url}");
             if open {
                 let _ = open::that(&connect_url);
@@ -1810,6 +1850,9 @@ async fn run_async(cli: Cli) -> Result<()> {
             event_type,
             output,
         } => {
+            if let Some(path) = &output {
+                history_export_extension(path)?;
+            }
             let Some(sess_name) = session else {
                 let list = ctx.history.list_sessions();
                 if list.is_empty() {
@@ -2020,4 +2063,91 @@ async fn run_async(cli: Cli) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod flag_tests {
+    use super::*;
+    use clap::error::ErrorKind;
+
+    #[test]
+    fn timeout_arguments_reject_bad_values() {
+        for command in ["exec", "run"] {
+            for value in ["-1", "NaN", "inf", "1e50"] {
+                let mut args = vec!["colab", command, "--timeout", value];
+                if command == "run" {
+                    args.push("script.py");
+                }
+                assert_eq!(
+                    Cli::try_parse_from(args).err().unwrap().kind(),
+                    ErrorKind::ValueValidation
+                );
+            }
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["colab", "exec", "--timeout=0"])
+                .unwrap()
+                .command,
+            Commands::Exec { timeout: 0.0, .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["colab", "run", "script.py"])
+                .unwrap()
+                .command,
+            Commands::Run { timeout: 30.0, .. }
+        ));
+    }
+
+    #[test]
+    fn hardware_flags_conflict_on_all_commands() {
+        for command in ["new", "start", "run", "ssh"] {
+            let mut args = vec!["colab", command, "--gpu", "T4", "--tpu", "V5E1"];
+            if command == "run" {
+                args.push("script.py");
+            }
+            assert_eq!(
+                Cli::try_parse_from(args).err().unwrap().kind(),
+                ErrorKind::ArgumentConflict
+            );
+        }
+    }
+
+    #[test]
+    fn url_host_rejects_non_base_urls() {
+        for invalid in [
+            "not a URL",
+            "https:/example.test",
+            "file:///tmp",
+            "https://u:p@example.test",
+            "https://example.test/?query",
+            "https://example.test/#fragment",
+        ] {
+            assert_eq!(
+                Cli::try_parse_from(["colab", "url", "--host", invalid])
+                    .err()
+                    .unwrap()
+                    .kind(),
+                ErrorKind::ValueValidation
+            );
+        }
+        assert_eq!(
+            normalize_colab_host(" https://example.test:8443/prefix/ ").unwrap(),
+            "https://example.test:8443/prefix"
+        );
+    }
+
+    #[test]
+    fn history_export_rejects_unsupported_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        for invalid in ["file.csv", "no-extension"] {
+            let output = dir.path().join(invalid);
+            assert!(export_history(&[], "test", &output).is_err());
+            assert!(!output.exists());
+        }
+        for ext in ["JSONL", "md", "txt", "ipynb"] {
+            let output = dir.path().join(format!("history.{ext}"));
+            export_history(&[], "test", &output).unwrap();
+            assert!(output.is_file());
+        }
+    }
 }

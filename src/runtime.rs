@@ -231,8 +231,10 @@ impl ColabRuntime {
         ws.send(Message::Text(exec_msg.to_string())).await?;
 
         let timeout_dur = idle_timeout_secs
-            .filter(|&t| t > 0.0)
-            .map(Duration::from_secs_f64);
+            .filter(|&secs| secs != 0.0)
+            .map(Duration::try_from_secs_f64)
+            .transpose()
+            .context("Invalid kernel idle timeout")?;
 
         let mut outputs: Vec<Value> = Vec::new();
         let mut saw_idle = false;

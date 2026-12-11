@@ -146,16 +146,18 @@ pub fn clear_oauth_token() -> Result<bool> {
 fn load_client_config(config_path: Option<&str>) -> Result<InstalledClientConfig> {
     let raw = if let Some(p) = config_path {
         let expanded = expand_tilde(p);
-        if expanded.exists() {
-            fs::read_to_string(&expanded)?
-        } else {
-            BUNDLED_OAUTH_CONFIG.to_string()
-        }
+        fs::read_to_string(&expanded).with_context(|| {
+            format!(
+                "Failed to read OAuth client config '{}'",
+                expanded.display()
+            )
+        })?
     } else {
         BUNDLED_OAUTH_CONFIG.to_string()
     };
 
-    let wrapper: ClientConfigWrapper = serde_json::from_str(&raw)?;
+    let wrapper: ClientConfigWrapper =
+        serde_json::from_str(&raw).context("Invalid OAuth client config JSON")?;
     wrapper
         .installed
         .or(wrapper.web)
@@ -339,6 +341,14 @@ async fn run_oauth_flow(http: &Client, cfg: &InstalledClientConfig) -> Result<Au
     })
 }
 
+fn matches_client_config(
+    path: Option<&str>,
+    cfg: &InstalledClientConfig,
+    creds: &AuthorizedUserToken,
+) -> bool {
+    path.is_none() || creds.client_id == cfg.client_id
+}
+
 async fn get_oauth2_access_token(
     http: &Client,
     config_path: Option<&str>,
@@ -375,7 +385,7 @@ async fn get_oauth2_access_token(
         }
     };
 
-    let final_creds = match creds {
+    let final_creds = match creds.filter(|c| matches_client_config(config_path, &cfg, c)) {
         Some(c) if is_valid(&c) => c,
         Some(mut c) => {
             if refresh_user_token(http, &mut c).await.is_ok() {
@@ -492,5 +502,34 @@ pub async fn get_access_token(
     match provider {
         AuthProvider::Oauth2 => get_oauth2_access_token(http, config_path, force_refresh).await,
         AuthProvider::Adc => get_adc_access_token(http).await,
+    }
+}
+
+#[cfg(test)]
+mod client_config_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_config_is_required_and_must_match_cached_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.json");
+        let raw_path = path.to_str().unwrap();
+        let missing = load_client_config(Some(raw_path)).unwrap_err();
+        assert!(missing
+            .to_string()
+            .contains("Failed to read OAuth client config"));
+        fs::write(&path, "{").unwrap();
+        assert!(load_client_config(Some(raw_path)).is_err());
+        fs::write(
+            &path,
+            r#"{"installed":{"client_id":"test-client","client_secret":"placeholder"}}"#,
+        )
+        .unwrap();
+        let cfg = load_client_config(Some(raw_path)).unwrap();
+        let mut creds: AuthorizedUserToken = serde_json::from_str(r#"{"client_id":"different","client_secret":"placeholder","token_uri":"https://example.test/token"}"#).unwrap();
+        assert!(!matches_client_config(Some(raw_path), &cfg, &creds));
+        assert!(matches_client_config(None, &cfg, &creds));
+        creds.client_id = cfg.client_id.clone();
+        assert!(matches_client_config(Some(raw_path), &cfg, &creds));
     }
 }
