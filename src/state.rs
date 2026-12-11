@@ -302,28 +302,47 @@ impl HistoryLogger {
     }
 
     pub fn list_sessions(&self) -> Vec<String> {
-        let Ok(entries) = fs::read_dir(&self.log_dir) else {
-            return Vec::new();
-        };
-        let mut names: Vec<String> = entries
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().to_string();
-                name.strip_suffix(".jsonl").map(|s| s.to_string())
-            })
-            .collect();
-        names.sort();
-        names
+        self.list_sessions_checked().unwrap_or_default()
     }
 
-    pub fn get_history(&self, session_name: &str) -> Vec<Value> {
+    pub fn list_sessions_checked(&self) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&self.log_dir)? {
+            let entry = entry?;
+            if let Some(name) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_suffix(".jsonl"))
+            {
+                if entry.path().is_file() {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    pub fn has_history(&self, session_name: &str) -> Result<bool> {
+        self.log_path(session_name)
+            .try_exists()
+            .context("Could not check session history")
+    }
+
+    pub fn read_history(&self, session_name: &str) -> Result<Vec<Value>> {
         let path = self.log_path(session_name);
-        let Ok(raw) = fs::read_to_string(path) else {
-            return Vec::new();
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("Could not read history '{}'", path.display()))
+            }
         };
-        raw.lines()
+        Ok(raw
+            .lines()
             .filter(|l| !l.trim().is_empty())
             .filter_map(|l| serde_json::from_str(l).ok())
-            .collect()
+            .collect())
     }
 }

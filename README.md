@@ -36,7 +36,7 @@ colab new --tpu 'v6e1,v5e1' --wait 120 -s tpu-dev
 - **Run Python or notebooks.** Use `colab exec -s dev -f analysis.ipynb` in an existing session or `colab repl -s dev` for an interactive prompt. `exec` also accepts Python from stdin and can save a plot with `--output-image`.
 - **Run a script on a fresh VM.** `colab run --gpu T4 train.py --epochs 5` forwards script arguments and the exit code. It releases the VM when the script finishes unless you pass `--keep`.
 - **Work with remote files.** Use `ls`, `upload`, `download`, `edit`, and `rm`. Use `install` to add Python packages and `drivemount` to mount Google Drive with browser consent.
-- **Keep an execution record.** `colab log -s dev -o history.ipynb` exports session history as a notebook. Markdown, plain text, and JSON Lines are also supported. Run `colab <command> --help` for flags and examples of accepted arguments.
+- **Keep an execution record.** `colab log -s dev -o history.ipynb` exports session history as a notebook. Markdown, plain text, and JSON Lines are also supported. Omit `-s` with `-o` to export recorded history across sessions. Run `colab <command> --help` for flags and examples of accepted arguments.
 
 ![FP16 matrix multiplication throughput measured on a Colab Tesla T4](docs/t4_benchmark.png)
 

@@ -53,11 +53,11 @@ struct Cli {
     auth: AuthProvider,
 
     /// Use the Colab Public API (colaboratory.googleapis.com)
-    #[arg(long, env = "COLAB_CLI_PUBLIC_API", global = true)]
+    #[arg(long, global = true)]
     public_api: bool,
 
     /// Force the legacy Colab Tunnel API (colab.research.google.com)
-    #[arg(long, global = true, overrides_with = "public_api")]
+    #[arg(long, global = true)]
     no_public_api: bool,
 
     #[command(subcommand)]
@@ -305,15 +305,7 @@ struct AppContext {
 }
 
 impl AppContext {
-    fn new(cli: &Cli) -> Result<Self> {
-        let use_public_api_flag = if cli.public_api {
-            Some(true)
-        } else if cli.no_public_api {
-            Some(false)
-        } else {
-            None
-        };
-
+    fn new(cli: &Cli, use_public_api_flag: Option<bool>) -> Result<Self> {
         Ok(Self {
             http: Client::builder().user_agent("colab-cli").build()?,
             store: StateStore::new(cli.config.as_deref())?,
@@ -737,12 +729,15 @@ fn export_history(events: &[Value], session_name: &str, output_path: &Path) -> R
             fs::write(output_path, txt)?;
         }
         "ipynb" => {
-            let mut cells = vec![json!({
+            let mut cells = Vec::new();
+            if !events.is_empty() {
+                cells.push(json!({
                 "id": Uuid::new_v4().to_string(),
                 "cell_type": "markdown",
                 "metadata": {},
                 "source": [format!("# Colab Session: {session_name}\nGenerated from colab-cli history log.")]
-            })];
+                }));
+            }
             for ev in events {
                 if ev["event_type"].as_str() == Some("execution") {
                     cells.push(json!({
@@ -775,8 +770,36 @@ fn export_history(events: &[Value], session_name: &str, output_path: &Path) -> R
     Ok(())
 }
 
+fn resolve_use_public_api(
+    explicit: Option<bool>,
+    read_env: impl FnOnce() -> std::result::Result<String, std::env::VarError>,
+) -> Result<Option<bool>> {
+    if explicit.is_some() {
+        return Ok(explicit);
+    }
+    let raw = match read_env() {
+        Ok(raw) => raw,
+        Err(std::env::VarError::NotPresent) => return Ok(None),
+        Err(err) => return Err(err).context("Invalid COLAB_CLI_PUBLIC_API value"),
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(Some(true)),
+        "" | "0" | "false" | "no" | "off" => Ok(Some(false)),
+        _ => anyhow::bail!(
+            "Invalid COLAB_CLI_PUBLIC_API value: expected true/false, 1/0, yes/no, or on/off."
+        ),
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if cli.public_api && cli.no_public_api {
+        eprintln!("error: --public-api cannot be used with --no-public-api");
+        std::process::exit(2);
+    }
+    let use_public_api = (cli.public_api || cli.no_public_api).then_some(cli.public_api);
+    let use_public_api =
+        resolve_use_public_api(use_public_api, || std::env::var("COLAB_CLI_PUBLIC_API"))?;
 
     match &cli.command {
         Commands::Version => {
@@ -810,11 +833,11 @@ fn main() -> Result<()> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(run_async(cli))
+        .block_on(run_async(cli, use_public_api))
 }
 
-async fn run_async(cli: Cli) -> Result<()> {
-    let ctx = AppContext::new(&cli)?;
+async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
+    let ctx = AppContext::new(&cli, use_public_api)?;
 
     match cli.command {
         Commands::Version | Commands::Pay | Commands::Readme | Commands::Skill => {
@@ -1809,7 +1832,7 @@ async fn run_async(cli: Cli) -> Result<()> {
             if let Some(path) = &output {
                 history_export_extension(path)?;
             }
-            let Some(sess_name) = session else {
+            if session.is_none() && output.is_none() {
                 let list = ctx.history.list_sessions();
                 if list.is_empty() {
                     println!("[colab] No session history found.");
@@ -1820,13 +1843,29 @@ async fn run_async(cli: Cli) -> Result<()> {
                     }
                 }
                 return Ok(());
-            };
-
-            let mut events = ctx.history.get_history(&sess_name);
-            if events.is_empty() {
-                println!("[colab] No history found for session '{sess_name}'.");
-                return Ok(());
             }
+
+            let mut events = if let Some(name) = &session {
+                anyhow::ensure!(
+                    ctx.history.has_history(name)? || ctx.store.get(name).is_some(),
+                    "No session or recorded history found for '{name}'."
+                );
+                ctx.history.read_history(name)?
+            } else {
+                let mut events = Vec::new();
+                for name in ctx.history.list_sessions_checked()? {
+                    events.extend(ctx.history.read_history(&name)?);
+                }
+                events.sort_by(|left, right| {
+                    let timestamp = |event: &Value| {
+                        event["timestamp"]
+                            .as_str()
+                            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                    };
+                    timestamp(left).cmp(&timestamp(right))
+                });
+                events
+            };
             if let Some(et) = event_type {
                 events.retain(|e| e["event_type"].as_str() == Some(et.as_str()));
             }
@@ -1837,7 +1876,13 @@ async fn run_async(cli: Cli) -> Result<()> {
             }
 
             if let Some(out_path) = output {
-                export_history(&events, &sess_name, &out_path)?;
+                export_history(
+                    &events,
+                    session.as_deref().unwrap_or("All sessions"),
+                    &out_path,
+                )?;
+            } else if events.is_empty() {
+                println!("[colab] No matching history entries.");
             } else {
                 for ev in events {
                     let ts = ev["timestamp"]
@@ -2015,6 +2060,31 @@ async fn run_async(cli: Cli) -> Result<()> {
 mod flag_tests {
     use super::*;
     use clap::error::ErrorKind;
+
+    #[test]
+    fn api_selection_preserves_explicit_choice_and_settings_fallback() {
+        use std::env::VarError;
+
+        for choice in [true, false] {
+            assert_eq!(
+                resolve_use_public_api(Some(choice), || panic!("environment consulted")).unwrap(),
+                Some(choice)
+            );
+        }
+        assert_eq!(
+            resolve_use_public_api(None, || Err(VarError::NotPresent)).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_use_public_api(None, || Ok(" YES ".into())).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_use_public_api(None, || Ok("off".into())).unwrap(),
+            Some(false)
+        );
+        assert!(resolve_use_public_api(None, || Ok("invalid".into())).is_err());
+    }
 
     #[test]
     fn timeout_arguments_reject_bad_values() {

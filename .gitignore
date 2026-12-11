@@ -1,5 +1,6 @@
 /target/
 /dist/
+/gpu-blitz-out/
 /colab-windows-x86_64-*.zip
 /colab.exe.sha256
 /Rust Google Colab CLI.txt

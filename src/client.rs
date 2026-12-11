@@ -220,15 +220,19 @@ where
                 continue;
             }
             let label = hardware_label(target.accelerator.as_str());
+            let attempt_timeout = match target.variant {
+                Variant::Tpu => StdDuration::from_secs(120),
+                _ => StdDuration::from_secs(45),
+            };
             for step in 0..attempts {
                 let remaining = policy.wait.saturating_sub(started.elapsed());
                 if waiting && remaining.is_zero() {
                     bail!("Allocation wait expired: {}", failures.join("; "));
                 }
                 let budget = if waiting {
-                    remaining.min(StdDuration::from_secs(45))
+                    remaining.min(attempt_timeout)
                 } else {
-                    StdDuration::from_secs(45)
+                    attempt_timeout
                 };
                 let countdown = if waiting {
                     format!(", {:.1}s left", remaining.as_secs_f64())
@@ -1081,6 +1085,29 @@ mod allocation_tests {
         assert_eq!(visited, [0, 1, 2]);
         assert_eq!(result, "assigned");
         assert_eq!(target, targets[2]);
+    }
+
+    #[tokio::test]
+    async fn tpu_attempts_have_a_longer_budget_and_respect_wait() {
+        let targets = [AllocationTarget::new(
+            Variant::Tpu,
+            Accelerator::V6E1,
+            false,
+        )];
+        for (wait, cap) in [(0, 120), (60, 60), (180, 120)] {
+            let policy = AssignPolicy {
+                retries: 0,
+                wait: StdDuration::from_secs(wait),
+            };
+            let (_, selected) = allocate(&targets, policy, |_, budget| {
+                assert!(budget <= StdDuration::from_secs(cap));
+                assert!(budget > StdDuration::from_secs(cap - 1));
+                ready(Ok(()))
+            })
+            .await
+            .unwrap();
+            assert_eq!(selected, targets[0]);
+        }
     }
 
     #[tokio::test]

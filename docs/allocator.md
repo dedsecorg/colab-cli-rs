@@ -14,7 +14,7 @@ GPU choices are `T4`, `L4`, `G4`, `A100`, and `H100`. TPU choices are `v5e1` and
 
 - `--retries 1` is the default: the initial attempt plus one retry per accelerator for transient failures. Use `--retries 0` to move on after one attempt, or set `COLAB_CLI_ASSIGN_RETRIES` to change the default.
 - `--wait SECONDS` sets a total allocation budget after authentication. With a list of accelerators, the CLI tries each eligible target once per round. With one target, it applies `--retries` within each round. It keeps polling transient failures until the budget expires and does not revisit rejected targets. `--wait 0` disables polling.
-- Each attempt has a 45-second cap, including the assignment lookup and any reconciliation. Progress and the remaining wait budget are printed to stderr. `--timeout` on `run` controls kernel execution separately.
+- Each attempt is capped at 45 seconds for CPU and GPU, or 120 seconds for TPU, including the assignment lookup and any reconciliation. A shorter remaining `--wait` budget takes precedence. Progress and the remaining wait budget are printed to stderr. `--timeout` on `run` controls kernel execution separately.
 - `--high-mem` requests High-RAM on CPU, T4, and A100. The CLI keeps the supported shape on L4, G4, H100, and both TPU types.
 
 ## Reading allocation failures
