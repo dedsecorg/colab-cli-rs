@@ -1,5 +1,7 @@
 # colab-cli-rs (`colab.exe`)
 
+[![GitHub Sponsors](https://img.shields.io/github/sponsors/dedsecorg?style=flat&logo=githubsponsors&color=ea4aaa)](https://github.com/sponsors/dedsecorg)
+
 Unofficial Windows-first Rust port of [Google Colab CLI](https://github.com/googlecolab/google-colab-cli). Not affiliated with or endorsed by Google LLC.
 
 Run Python in Colab, manage runtimes and files, and connect over SSH from Windows without a local Python environment or WSL. The CLI embeds this README and the upstream agent guide as `colab readme` and `colab skill` (also `colab README` and `colab SKILL`). The release workflow builds Windows x64; other platforms are not verified.
