@@ -9,8 +9,8 @@ use auth::{clear_oauth_token, get_access_token, AuthProvider};
 use chrono::{Duration, Local, Utc};
 use clap::{Parser, Subcommand};
 use client::{
-    format_consumption_status, hardware_label, shape_display_label, Accelerator, ColabClient,
-    ContentsClient, HttpStatusError, Shape, Variant,
+    format_consumption_status, hardware_label, shape_display_label, Accelerator, AllocationTarget,
+    AssignPolicy, ColabClient, ContentsClient, HttpStatusError, Variant,
 };
 use regex::Regex;
 use reqwest::{Client, StatusCode};
@@ -64,6 +64,52 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Clone)]
+struct AcceleratorChain(Vec<Accelerator>);
+
+#[derive(clap::Args)]
+struct HardwareArgs {
+    /// GPU accelerator or ordered fallback chain (e.g. A100,L4,T4)
+    #[arg(long, conflicts_with = "tpu", value_parser = |raw: &str| client::parse_gpu_chain(raw).map(AcceleratorChain))]
+    gpu: Option<AcceleratorChain>,
+    /// TPU accelerator or ordered fallback chain (e.g. v6e1,v5e1)
+    #[arg(long, value_parser = |raw: &str| client::parse_tpu_chain(raw).map(AcceleratorChain))]
+    tpu: Option<AcceleratorChain>,
+    /// Request High-RAM on CPU, T4, or A100
+    #[arg(long)]
+    high_mem: bool,
+    /// Additional attempts per accelerator (default: 1)
+    #[arg(long, env = "COLAB_CLI_ASSIGN_RETRIES")]
+    retries: Option<u32>,
+    /// Maximum seconds to keep polling unavailable pools (0 disables waiting)
+    #[arg(long, default_value_t = 0.0, value_parser = parse_timeout_secs, allow_negative_numbers = true)]
+    wait: f64,
+}
+
+impl HardwareArgs {
+    fn allocation_options_set(&self) -> bool {
+        self.gpu.is_some()
+            || self.tpu.is_some()
+            || self.high_mem
+            || self.retries.is_some()
+            || self.wait > 0.0
+    }
+
+    fn targets(&self) -> Vec<AllocationTarget> {
+        let (variant, choices) = if let Some(gpu) = &self.gpu {
+            (Variant::Gpu, gpu.0.as_slice())
+        } else if let Some(tpu) = &self.tpu {
+            (Variant::Tpu, tpu.0.as_slice())
+        } else {
+            (Variant::Default, &[Accelerator::NONE][..])
+        };
+        choices
+            .iter()
+            .map(|&accelerator| AllocationTarget::new(variant, accelerator, self.high_mem))
+            .collect()
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Create a new Colab session
@@ -71,12 +117,8 @@ enum Commands {
     New {
         #[arg(short = 's', long)]
         session: Option<String>,
-        #[arg(long, conflicts_with = "tpu")]
-        gpu: Option<String>,
-        #[arg(long)]
-        tpu: Option<String>,
-        #[arg(long)]
-        high_mem: bool,
+        #[command(flatten)]
+        hardware: HardwareArgs,
     },
     /// List all active sessions
     Sessions,
@@ -123,12 +165,8 @@ enum Commands {
     Run {
         #[arg(short = 's', long)]
         session: Option<String>,
-        #[arg(long, conflicts_with = "tpu")]
-        gpu: Option<String>,
-        #[arg(long)]
-        tpu: Option<String>,
-        #[arg(long)]
-        high_mem: bool,
+        #[command(flatten)]
+        hardware: HardwareArgs,
         #[arg(long)]
         keep: bool,
         #[arg(long, default_value_t = 30.0, value_parser = parse_timeout_secs, allow_negative_numbers = true)]
@@ -148,12 +186,8 @@ enum Commands {
         proxy_mode: bool,
         #[arg(short = 'i', long)]
         identity: Option<String>,
-        #[arg(long, conflicts_with = "tpu")]
-        gpu: Option<String>,
-        #[arg(long)]
-        tpu: Option<String>,
-        #[arg(long)]
-        high_mem: bool,
+        #[command(flatten)]
+        hardware: HardwareArgs,
         #[arg(long)]
         rm: bool,
         #[arg(long)]
@@ -422,24 +456,36 @@ impl AppContext {
     async fn create_session(
         &self,
         name: String,
-        gpu: Option<&str>,
-        tpu: Option<&str>,
-        high_mem: bool,
+        hardware: &HardwareArgs,
         via: Option<&str>,
     ) -> Result<SessionState> {
-        let (variant, accelerator, shape) = resolve_runtime_options(gpu, tpu, high_mem);
-        if high_mem && !accelerator.supports_high_mem() {
-            eprintln!(
-                "[colab] --high-mem ignored: this accelerator only offers one machine shape."
-            );
+        let targets = hardware.targets();
+        if hardware.high_mem {
+            for target in targets
+                .iter()
+                .filter(|target| !target.accelerator.supports_high_mem())
+            {
+                eprintln!(
+                    "[colab] --high-mem ignored for {}: this accelerator offers one machine shape.",
+                    target.accelerator.as_str()
+                );
+            }
         }
 
         eprintln!("[colab] Creating session '{name}'...");
         let client = self.client().await?;
-        let (endpoint, rpi) = match client.assign(variant, accelerator, shape).await {
-            Ok(res) => res,
-            Err(e) => handle_assign_error(e, accelerator, shape),
+        let policy = AssignPolicy {
+            retries: hardware.retries.unwrap_or(1),
+            wait: std::time::Duration::try_from_secs_f64(hardware.wait)?,
         };
+        let (
+            (endpoint, rpi),
+            AllocationTarget {
+                variant,
+                accelerator,
+                shape,
+            },
+        ) = client.assign(&targets, policy).await?;
 
         let s = SessionState {
             name: name.clone(),
@@ -489,82 +535,6 @@ impl AppContext {
             .log_event(name, "session_terminated", json!({ "reason": reason }));
         Ok(())
     }
-}
-
-fn resolve_runtime_options(
-    gpu: Option<&str>,
-    tpu: Option<&str>,
-    high_mem: bool,
-) -> (Variant, Accelerator, Shape) {
-    let (variant, acc) = if let Some(t) = tpu {
-        let a = match t.to_ascii_lowercase().as_str() {
-            "v5e1" => Accelerator::V5E1,
-            "v6e1" => Accelerator::V6E1,
-            _ => {
-                eprintln!("[colab] Unsupported --tpu {t:?}. Supported: V5E1, V6E1.");
-                std::process::exit(2);
-            }
-        };
-        (Variant::Tpu, a)
-    } else if let Some(g) = gpu {
-        let a = match g.to_ascii_lowercase().as_str() {
-            "t4" => Accelerator::T4,
-            "l4" => Accelerator::L4,
-            "g4" => Accelerator::G4,
-            "h100" => Accelerator::H100,
-            "a100" => Accelerator::A100,
-            _ => {
-                eprintln!("[colab] Unsupported --gpu {g:?}. Supported: T4, L4, G4, H100, A100.");
-                std::process::exit(2);
-            }
-        };
-        (Variant::Gpu, a)
-    } else {
-        (Variant::Default, Accelerator::NONE)
-    };
-
-    let shape = if high_mem && acc.supports_high_mem() {
-        Shape::HighRam
-    } else {
-        Shape::Standard
-    };
-    (variant, acc, shape)
-}
-
-fn handle_assign_error(err: HttpStatusError, acc: Accelerator, shape: Shape) -> ! {
-    match err.status {
-        Some(StatusCode::PRECONDITION_FAILED) => {
-            eprintln!(
-                "[colab] Allocation refused (precondition failed / HTTP 412). Too many active \
-               sessions or temporary quota limit. Run `colab stop` to free a session."
-            );
-        }
-        Some(StatusCode::BAD_REQUEST) if acc != Accelerator::NONE => {
-            eprintln!(
-                "[colab] Backend rejected accelerator '{}'. Your account tier may not have \
-               entitlement for it. Try `--gpu T4` or omit `--gpu` for CPU.",
-                acc.as_str()
-            );
-        }
-        Some(s) if matches!(s.as_u16(), 502..=504) => {
-            let hint = if shape == Shape::HighRam {
-                " or omit --high-mem"
-            } else {
-                ""
-            };
-            eprintln!(
-               "[colab] Backend returned HTTP {} while allocating {}. Capacity may be \
-               temporarily unavailable; retry, try another accelerator{}, or check `colab sessions`.",
-               s.as_u16(),
-               hardware_label(acc.as_str()),
-               hint
-           );
-        }
-        _ => {
-            eprintln!("[colab] Allocation failed: {}", err.message);
-        }
-    }
-    std::process::exit(1);
 }
 
 fn format_session_line(
@@ -958,16 +928,10 @@ async fn run_async(cli: Cli) -> Result<()> {
             println!("{}", format_consumption_status(&ccu));
         }
 
-        Commands::New {
-            session,
-            gpu,
-            tpu,
-            high_mem,
-        } => {
+        Commands::New { session, hardware } => {
             let name =
                 session.unwrap_or_else(|| Uuid::new_v4().simple().to_string()[..6].to_string());
-            ctx.create_session(name, gpu.as_deref(), tpu.as_deref(), high_mem, None)
-                .await?;
+            ctx.create_session(name, &hardware, None).await?;
             println!("[colab] Session READY.");
         }
 
@@ -1545,9 +1509,7 @@ async fn run_async(cli: Cli) -> Result<()> {
 
         Commands::Run {
             session,
-            gpu,
-            tpu,
-            high_mem,
+            hardware,
             keep,
             timeout,
             mut env,
@@ -1585,13 +1547,7 @@ async fn run_async(cli: Cli) -> Result<()> {
                 .unwrap_or_else(|| format!("run-{}", &Uuid::new_v4().simple().to_string()[..6]));
 
             let mut s = ctx
-                .create_session(
-                    name.clone(),
-                    gpu.as_deref(),
-                    tpu.as_deref(),
-                    high_mem,
-                    Some("run"),
-                )
+                .create_session(name.clone(), &hardware, Some("run"))
                 .await?;
             eprintln!(
                 "[colab] Session READY ({name}). Executing {}...",
@@ -1926,9 +1882,7 @@ async fn run_async(cli: Cli) -> Result<()> {
             session,
             proxy_mode,
             identity,
-            gpu,
-            tpu,
-            high_mem,
+            hardware,
             rm,
             force,
             ssh_mode,
@@ -1946,9 +1900,9 @@ async fn run_async(cli: Cli) -> Result<()> {
                 if force {
                     ssh::kill_stale_sshd(ctx.http.clone(), &s).await;
                 }
-                if gpu.is_some() || tpu.is_some() || high_mem {
+                if hardware.allocation_options_set() {
                     eprintln!(
-                       "[colab] --gpu/--tpu/--high-mem ignored: only applies to a created runtime."
+                       "[colab] Allocation flags ignored: they only apply to a newly created runtime."
                    );
                 }
                 if rm {
@@ -1973,13 +1927,7 @@ async fn run_async(cli: Cli) -> Result<()> {
                 } else if let Some(ref req_name) = session {
                     if ctx.store.get(req_name).is_none() {
                         let created_s = ctx
-                            .create_session(
-                                req_name.clone(),
-                                gpu.as_deref(),
-                                tpu.as_deref(),
-                                high_mem,
-                                Some("ssh"),
-                            )
+                            .create_session(req_name.clone(), &hardware, Some("ssh"))
                             .await?;
                         (created_s, true)
                     } else {
@@ -1993,9 +1941,9 @@ async fn run_async(cli: Cli) -> Result<()> {
                     (ctx.get_fresh_session(&name, false).await?.unwrap(), false)
                 };
 
-                if (gpu.is_some() || tpu.is_some() || high_mem) && !created && ssh_mode != "cmd" {
+                if (hardware.allocation_options_set()) && !created && ssh_mode != "cmd" {
                     eprintln!(
-                       "[colab] --gpu/--tpu/--high-mem ignored: only applies to a created runtime."
+                       "[colab] Allocation flags ignored: they only apply to a newly created runtime."
                    );
                 }
                 if force {
@@ -2018,18 +1966,16 @@ async fn run_async(cli: Cli) -> Result<()> {
             // 3. Interactive SSH shell (`colab ssh`)
             let (s, created) = if session.is_none() && ctx.store.list().is_empty() {
                 let name = Uuid::new_v4().simple().to_string()[..6].to_string();
-                let created_s = ctx
-                    .create_session(name, gpu.as_deref(), tpu.as_deref(), high_mem, Some("ssh"))
-                    .await?;
+                let created_s = ctx.create_session(name, &hardware, Some("ssh")).await?;
                 (created_s, true)
             } else {
                 let name = ctx.resolve_session_name(session.as_deref()).await?;
                 (ctx.get_fresh_session(&name, false).await?.unwrap(), false)
             };
 
-            if (gpu.is_some() || tpu.is_some() || high_mem) && !created {
+            if (hardware.allocation_options_set()) && !created {
                 eprintln!(
-                    "[colab] --gpu/--tpu/--high-mem ignored: only applies to a created runtime."
+                    "[colab] Allocation flags ignored: they only apply to a newly created runtime."
                 );
             }
             if rm && !created {

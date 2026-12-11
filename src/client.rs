@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
-use std::time::Duration as StdDuration;
+use std::time::{Duration as StdDuration, Instant};
 use url::Url;
 use uuid::Uuid;
 
@@ -95,6 +95,196 @@ impl Shape {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AllocationTarget {
+    pub variant: Variant,
+    pub accelerator: Accelerator,
+    pub shape: Shape,
+}
+
+pub fn parse_gpu_chain(raw: &str) -> Result<Vec<Accelerator>, String> {
+    parse_chain(
+        raw,
+        |item| match item {
+            "T4" => Some(Accelerator::T4),
+            "L4" => Some(Accelerator::L4),
+            "G4" => Some(Accelerator::G4),
+            "A100" => Some(Accelerator::A100),
+            "H100" => Some(Accelerator::H100),
+            _ => None,
+        },
+        "T4, L4, G4, A100, H100",
+    )
+}
+
+pub fn parse_tpu_chain(raw: &str) -> Result<Vec<Accelerator>, String> {
+    parse_chain(
+        raw,
+        |item| match item {
+            "V5E1" | "V5E" | "V5E-1" => Some(Accelerator::V5E1),
+            "V6E1" | "V6E" | "V6E-1" => Some(Accelerator::V6E1),
+            _ => None,
+        },
+        "V5E1, V6E1",
+    )
+}
+
+fn parse_chain(
+    raw: &str,
+    parse: impl Fn(&str) -> Option<Accelerator>,
+    supported: &str,
+) -> Result<Vec<Accelerator>, String> {
+    raw.split(',')
+        .map(|item| {
+            parse(&item.trim().to_ascii_uppercase()).ok_or_else(|| {
+                format!(
+                    "Unsupported accelerator {item:?}; choose from {supported} in fallback order"
+                )
+            })
+        })
+        .collect()
+}
+
+impl AllocationTarget {
+    pub fn new(variant: Variant, accelerator: Accelerator, high_mem: bool) -> Self {
+        let shape = if high_mem && accelerator.supports_high_mem() {
+            Shape::HighRam
+        } else {
+            Shape::Standard
+        };
+        Self {
+            variant,
+            accelerator,
+            shape,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct AssignPolicy {
+    pub retries: u32,
+    pub wait: StdDuration,
+}
+
+#[derive(Debug)]
+enum AttemptError {
+    Transient(String),
+    Rejected(String),
+    Fatal(anyhow::Error),
+}
+
+impl From<HttpStatusError> for AttemptError {
+    fn from(err: HttpStatusError) -> Self {
+        match err.status {
+            Some(status) if matches!(status.as_u16(), 429 | 502..=504) => {
+                Self::Transient(format!("HTTP {}", status.as_u16()))
+            }
+            Some(status) if matches!(status.as_u16(), 400 | 403 | 412) => Self::Rejected(format!(
+                "HTTP {} (request rejected; check account access or quota)",
+                status.as_u16()
+            )),
+            _ if err.transient_transport => {
+                Self::Transient("connection interrupted or timed out".into())
+            }
+            _ => Self::Fatal(err.into()),
+        }
+    }
+}
+
+async fn allocate<T, F>(
+    targets: &[AllocationTarget],
+    policy: AssignPolicy,
+    mut attempt: impl FnMut(usize, StdDuration) -> F,
+) -> Result<(T, AllocationTarget)>
+where
+    F: std::future::Future<Output = Result<T, AttemptError>>,
+{
+    let started = Instant::now();
+    let waiting = !policy.wait.is_zero();
+    let mut eligible = vec![true; targets.len()];
+    let mut failures = vec![String::new(); targets.len()];
+    let attempts = if waiting && targets.len() > 1 {
+        1
+    } else {
+        u64::from(policy.retries) + 1
+    };
+    let backoff = std::env::var("COLAB_CLI_RETRY_BACKOFF")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .and_then(|secs| StdDuration::try_from_secs_f64(secs).ok())
+        .unwrap_or(StdDuration::from_secs(5));
+
+    loop {
+        for (idx, target) in targets.iter().enumerate() {
+            if !eligible[idx] {
+                continue;
+            }
+            let label = hardware_label(target.accelerator.as_str());
+            for step in 0..attempts {
+                let remaining = policy.wait.saturating_sub(started.elapsed());
+                if waiting && remaining.is_zero() {
+                    bail!("Allocation wait expired: {}", failures.join("; "));
+                }
+                let budget = if waiting {
+                    remaining.min(StdDuration::from_secs(45))
+                } else {
+                    StdDuration::from_secs(45)
+                };
+                let countdown = if waiting {
+                    format!(", {:.1}s left", remaining.as_secs_f64())
+                } else {
+                    String::new()
+                };
+                eprintln!("[colab] Trying {label} ({}, attempt {}/{attempts}, up to {:.1}s{countdown})...",
+                    shape_display_label(target.shape.name()), step + 1, budget.as_secs_f64());
+                match attempt(idx, budget).await {
+                    Ok(value) => {
+                        eprintln!("[colab] Allocated {label}.");
+                        return Ok((value, *target));
+                    }
+                    Err(AttemptError::Fatal(err)) => {
+                        return Err(err.context(format!("Allocation failed for {label}")))
+                    }
+                    Err(AttemptError::Rejected(reason)) => {
+                        eprintln!("[colab] {label}: {reason}");
+                        failures[idx] = format!("{label}: {reason}");
+                        eligible[idx] = false;
+                        break;
+                    }
+                    Err(AttemptError::Transient(reason)) => {
+                        eprintln!("[colab] {label}: {reason}");
+                        failures[idx] = format!("{label}: {reason}");
+                    }
+                }
+                if step + 1 < attempts {
+                    let delay = backoff
+                        .min(StdDuration::from_secs(30))
+                        .saturating_mul(1 << step.min(3))
+                        .min(StdDuration::from_secs(30));
+                    let delay = if waiting {
+                        delay.min(policy.wait.saturating_sub(started.elapsed()))
+                    } else {
+                        delay
+                    };
+                    eprintln!("[colab] Retrying {label} in {:.1}s...", delay.as_secs_f64());
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+        let remaining = policy.wait.saturating_sub(started.elapsed());
+        if !waiting || !eligible.contains(&true) || remaining.is_zero() {
+            bail!("Unable to allocate a runtime: {}", failures.join("; "));
+        }
+        let delay = remaining.min(StdDuration::from_secs(20));
+        eprintln!(
+            "[colab] Pools unavailable. Next poll in {:.1}s ({:.1}s left).",
+            delay.as_secs_f64(),
+            remaining.as_secs_f64()
+        );
+        tokio::time::sleep(delay).await;
+    }
+}
+
 pub fn shape_display_label(shape: &str) -> &'static str {
     if shape == "HIGH_RAM" || shape == "1" {
         "High-RAM"
@@ -155,6 +345,7 @@ pub fn format_consumption_status(ccu: &CcuInfo) -> String {
 pub struct HttpStatusError {
     pub status: Option<StatusCode>,
     pub message: String,
+    transient_transport: bool,
 }
 
 impl std::fmt::Display for HttpStatusError {
@@ -239,13 +430,20 @@ impl ColabClient {
             req = req.body("{}");
         }
 
-        let resp = req.send().await.map_err(|e| HttpStatusError {
-            status: e.status(),
-            message: format!("Network error on {method} {url}: {e}"),
-        })?;
-
+        let transport_error = |err: reqwest::Error| HttpStatusError {
+            status: err.status(),
+            transient_transport: err.is_timeout()
+                || err.is_connect()
+                || err.is_body()
+                || (err.is_request() && !err.is_builder()),
+            message: format!(
+                "Network error on {method} {}: {}",
+                url.path(),
+                err.without_url()
+            ),
+        };
+        let resp = req.send().await.map_err(&transport_error)?;
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
 
         if !status.is_success() {
             let mut hint = String::new();
@@ -272,10 +470,12 @@ impl ColabClient {
             }
             return Err(HttpStatusError {
                 status: Some(status),
+                transient_transport: false,
                 message: format!("Failed {method} {url}: {status}{hint}"),
             });
         }
 
+        let text = resp.text().await.map_err(transport_error)?;
         Ok(Self::strip_xssi(&text).to_string())
     }
 
@@ -291,10 +491,8 @@ impl ColabClient {
             .await?;
         serde_json::from_str(&body).map_err(|e| HttpStatusError {
             status: None,
-            message: format!(
-                "JSON decode error: {e} (body: {})",
-                &body[..body.len().min(200)]
-            ),
+            transient_transport: false,
+            message: format!("JSON decode error: {e}"),
         })
     }
 
@@ -471,98 +669,110 @@ impl ColabClient {
 
     pub async fn assign(
         &self,
-        variant: Variant,
-        accelerator: Accelerator,
-        shape: Shape,
-    ) -> std::result::Result<(String, RuntimeProxyInfo), HttpStatusError> {
-        let nbh = Uuid::new_v4();
-        let url = Self::build_assign_url(nbh, variant, accelerator, shape).unwrap();
-
-        let first: Value = self
-            .issue_json(Method::GET, url.clone(), None, None)
-            .await?;
-        if let (Some(ep), Some(rpi)) = (
-            first.get("endpoint").and_then(|v| v.as_str()),
-            first.get("runtimeProxyInfo"),
-        ) {
-            if let Ok(parsed_rpi) = serde_json::from_value::<RuntimeProxyInfo>(rpi.clone()) {
-                return Ok((ep.to_string(), parsed_rpi));
-            }
-        }
-
-        let mut xsrf_token = first["token"].as_str().unwrap_or_default().to_string();
-        let retries: u32 = std::env::var("COLAB_CLI_ASSIGN_RETRIES")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(3);
-        let backoff_base: f64 = std::env::var("COLAB_CLI_RETRY_BACKOFF")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(10.0);
-
-        for attempt in 0..=retries {
-            match self
-                .issue_json::<Value>(
-                    Method::POST,
-                    url.clone(),
-                    Some(vec![("X-Goog-Colab-Token", xsrf_token.as_str())]),
-                    None,
+        targets: &[AllocationTarget],
+        policy: AssignPolicy,
+    ) -> Result<((String, RuntimeProxyInfo), AllocationTarget)> {
+        // Keep one notebook ID per target so a timed-out POST can be reconciled by GET.
+        let urls = targets
+            .iter()
+            .map(|target| {
+                Self::build_assign_url(
+                    Uuid::new_v4(),
+                    target.variant,
+                    target.accelerator,
+                    target.shape,
                 )
-                .await
-            {
-                Ok(post_val) => {
-                    let ep = post_val["endpoint"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_string();
-                    let rpi: RuntimeProxyInfo = serde_json::from_value(
-                        post_val["runtimeProxyInfo"].clone(),
-                    )
-                    .map_err(|e| HttpStatusError {
-                        status: None,
-                        message: format!("Malformed PostAssignmentResponse: {e}"),
-                    })?;
-                    return Ok((ep, rpi));
-                }
-                Err(err) => {
-                    let retryable = match err.status {
-                        Some(StatusCode::BAD_GATEWAY)
-                        | Some(StatusCode::SERVICE_UNAVAILABLE)
-                        | Some(StatusCode::GATEWAY_TIMEOUT)
-                        | None => true,
-                        _ => false,
-                    };
-                    if !retryable || attempt >= retries {
-                        return Err(err);
-                    }
-                    let delay = backoff_base * 2f64.powi(attempt as i32);
-                    tokio::time::sleep(StdDuration::from_secs_f64(delay)).await;
+            })
+            .collect::<Result<Vec<_>>>()?;
+        allocate(targets, policy, |idx, budget| {
+            self.try_assign(&urls[idx], budget)
+        })
+        .await
+    }
 
-                    // Reconcile uncertain POST via GET before retrying
-                    let check: Value = self
-                        .issue_json(Method::GET, url.clone(), None, None)
-                        .await?;
-                    if let (Some(ep), Some(rpi)) = (
-                        check.get("endpoint").and_then(|v| v.as_str()),
-                        check.get("runtimeProxyInfo"),
-                    ) {
-                        if let Ok(parsed_rpi) =
-                            serde_json::from_value::<RuntimeProxyInfo>(rpi.clone())
-                        {
-                            return Ok((ep.to_string(), parsed_rpi));
-                        }
-                    }
-                    if let Some(tok) = check.get("token").and_then(|v| v.as_str()) {
-                        xsrf_token = tok.to_string();
-                    }
-                }
-            }
+    async fn try_assign(
+        &self,
+        url: &Url,
+        budget: StdDuration,
+    ) -> Result<(String, RuntimeProxyInfo), AttemptError> {
+        enum Check {
+            Assigned(String, RuntimeProxyInfo),
+            Token(String),
         }
 
-        Err(HttpStatusError {
-            status: None,
-            message: "Assignment retries exhausted".to_string(),
-        })
+        fn parse_check(value: Value) -> Result<Check, AttemptError> {
+            if let Some(endpoint) = value["endpoint"].as_str().filter(|s| !s.is_empty()) {
+                let proxy = serde_json::from_value(value["runtimeProxyInfo"].clone())
+                    .context("Malformed runtime proxy information")
+                    .map_err(AttemptError::Fatal)?;
+                return Ok(Check::Assigned(endpoint.to_owned(), proxy));
+            }
+            value["token"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| Check::Token(s.to_owned()))
+                .ok_or_else(|| {
+                    AttemptError::Fatal(anyhow::anyhow!(
+                        "Missing XSRF token in assignment response"
+                    ))
+                })
+        }
+
+        let started = Instant::now();
+        let check = || async {
+            let value = self
+                .issue_json(Method::GET, url.clone(), None, None)
+                .await?;
+            parse_check(value)
+        };
+        let xsrf = match tokio::time::timeout(budget, check()).await {
+            Ok(Ok(Check::Assigned(endpoint, proxy))) => return Ok((endpoint, proxy)),
+            Ok(Ok(Check::Token(token))) => token,
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                return Err(AttemptError::Transient(
+                    "assignment lookup timed out".into(),
+                ))
+            }
+        };
+        let remaining = budget.saturating_sub(started.elapsed());
+        // Reserve part of this attempt for a same-notebook lookup after an uncertain POST.
+        let reserve = (remaining / 4).min(StdDuration::from_secs(5));
+        let post_budget = remaining - reserve;
+        if post_budget.is_zero() {
+            return Err(AttemptError::Transient(
+                "assignment attempt timed out before POST".into(),
+            ));
+        }
+        let post = self.issue_json::<Value>(
+            Method::POST,
+            url.clone(),
+            Some(vec![("X-Goog-Colab-Token", xsrf.as_str())]),
+            None,
+        );
+        let reason = match tokio::time::timeout(post_budget, post).await {
+            Ok(Ok(value)) => match parse_check(value) {
+                Ok(Check::Assigned(endpoint, proxy)) => return Ok((endpoint, proxy)),
+                _ => {
+                    return Err(AttemptError::Fatal(anyhow::anyhow!(
+                        "Malformed allocation response. Check `colab sessions` before retrying."
+                    )))
+                }
+            },
+            Ok(Err(err)) => match AttemptError::from(err) {
+                AttemptError::Transient(reason) => reason,
+                err => return Err(err),
+            },
+            Err(_) => "allocation request timed out".into(),
+        };
+        match tokio::time::timeout(budget.saturating_sub(started.elapsed()), check()).await {
+            Ok(Ok(Check::Assigned(endpoint, proxy))) => Ok((endpoint, proxy)),
+            Ok(Ok(Check::Token(_))) => Err(AttemptError::Transient(reason)),
+            // Do not risk allocating another VM when the previous outcome is unknown.
+            _ => Err(AttemptError::Fatal(anyhow::anyhow!(
+                "{reason}; could not confirm the allocation outcome. Check `colab sessions` before retrying."
+            ))),
+        }
     }
 
     /// DriveFS ephemeral credentials propagation (`commands/automation.py`)
@@ -749,6 +959,7 @@ impl ContentsClient {
         if resp.status() == StatusCode::NOT_FOUND {
             return Err(HttpStatusError {
                 status: Some(StatusCode::NOT_FOUND),
+                transient_transport: false,
                 message: format!("File or directory not found: {remote_path}"),
             }
             .into());
@@ -804,5 +1015,116 @@ mod contents_tests {
         );
         assert!(decode_contents_base64("").unwrap().is_empty());
         assert!(decode_contents_base64("AA!C").is_err());
+    }
+}
+
+#[cfg(test)]
+mod allocation_tests {
+    use super::*;
+    use std::future::ready;
+
+    #[test]
+    fn chains_keep_order_and_only_request_supported_shapes() {
+        let gpu = parse_gpu_chain("a100, l4, t4").unwrap();
+        assert_eq!(gpu, [Accelerator::A100, Accelerator::L4, Accelerator::T4]);
+        for (accelerator, high_ram) in gpu.into_iter().zip([true, false, true]) {
+            let target = AllocationTarget::new(Variant::Gpu, accelerator, true);
+            let url = ColabClient::build_assign_url(
+                Uuid::nil(),
+                target.variant,
+                target.accelerator,
+                target.shape,
+            )
+            .unwrap();
+            assert_eq!(
+                url.query_pairs()
+                    .any(|(key, value)| key == "shape" && value == "hm"),
+                high_ram
+            );
+        }
+        assert_eq!(
+            parse_tpu_chain("v6e,v5e-1").unwrap(),
+            [Accelerator::V6E1, Accelerator::V5E1]
+        );
+        assert_eq!(
+            AllocationTarget::new(Variant::Tpu, Accelerator::V6E1, true).shape,
+            Shape::Standard
+        );
+        for invalid in ["A100,RTX5090", "", "T4,", "T4,,L4", "V100"] {
+            assert!(parse_gpu_chain(invalid).is_err(), "accepted {invalid:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_skips_rejection_and_records_the_winner() {
+        let targets = [Accelerator::H100, Accelerator::A100, Accelerator::L4]
+            .map(|acc| AllocationTarget::new(Variant::Gpu, acc, true));
+        let mut visited = Vec::new();
+        let (result, target) = allocate(
+            &targets,
+            AssignPolicy {
+                retries: 0,
+                wait: StdDuration::ZERO,
+            },
+            |idx, budget| {
+                assert_eq!(budget, StdDuration::from_secs(45));
+                visited.push(idx);
+                ready(match idx {
+                    0 => Err(AttemptError::Rejected("HTTP 400".into())),
+                    1 => Err(AttemptError::Transient("HTTP 503".into())),
+                    _ => Ok("assigned"),
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(visited, [0, 1, 2]);
+        assert_eq!(result, "assigned");
+        assert_eq!(target, targets[2]);
+    }
+
+    #[tokio::test]
+    async fn short_wait_caps_attempt_and_does_not_start_another_after_expiry() {
+        let targets = [AllocationTarget::new(
+            Variant::Gpu,
+            Accelerator::A100,
+            false,
+        )];
+        let wait = StdDuration::from_millis(40);
+        let mut attempts = 0;
+        let result =
+            allocate::<(), _>(&targets, AssignPolicy { retries: 10, wait }, |_, budget| {
+                attempts += 1;
+                assert!(budget <= wait);
+                async move {
+                    tokio::time::sleep(budget).await;
+                    Err(AttemptError::Transient("HTTP 503".into()))
+                }
+            })
+            .await;
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn fatal_error_never_falls_back() {
+        let targets = [Accelerator::A100, Accelerator::T4]
+            .map(|acc| AllocationTarget::new(Variant::Gpu, acc, false));
+        let error = allocate::<(), _>(
+            &targets,
+            AssignPolicy {
+                retries: 1,
+                wait: StdDuration::ZERO,
+            },
+            |idx, _| {
+                assert_eq!(idx, 0);
+                ready(Err(AttemptError::Fatal(anyhow::anyhow!(
+                    "unknown allocation outcome"
+                ))))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("unknown allocation outcome"));
     }
 }
