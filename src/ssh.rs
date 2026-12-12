@@ -469,3 +469,61 @@ pub fn spawn_remote_cmd_ssh(proxy_cmd: &str, identity: Option<&str>, cmd: &[Stri
         }
     }
 }
+
+pub struct PortForwardGuard {
+    child: std::process::Child,
+}
+
+impl PortForwardGuard {
+    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
+    }
+}
+
+impl Drop for PortForwardGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub fn spawn_port_forward_ssh(
+    proxy_cmd: &str,
+    identity: Option<&str>,
+    local_port: u16,
+    remote_port: u16,
+) -> Result<PortForwardGuard> {
+    let mut args = build_ssh_base_args(proxy_cmd, identity);
+    args.extend([
+        "-N".to_string(),
+        "-T".to_string(),
+        "-o".to_string(),
+        "ExitOnForwardFailure=yes".to_string(),
+        "-o".to_string(),
+        "ServerAliveInterval=15".to_string(),
+        "-o".to_string(),
+        "ServerAliveCountMax=4".to_string(),
+        "-L".to_string(),
+        format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}"),
+        SSH_HOST.to_string(),
+    ]);
+
+    let mut cmd = Command::new("ssh");
+    cmd.args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("Failed spawning `ssh` port-forward: {e}"))?;
+
+    Ok(PortForwardGuard { child })
+}

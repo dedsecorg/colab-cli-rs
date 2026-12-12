@@ -1,0 +1,2470 @@
+use anyhow::{anyhow, bail, Context, Result};
+use futures_util::StreamExt;
+use reqwest::Client;
+use rustyline::completion::{Completer, Pair};
+use rustyline::highlight::Highlighter;
+use rustyline::hint::Hinter;
+use rustyline::history::DefaultHistory;
+use rustyline::validate::{ValidationContext, ValidationResult, Validator};
+use rustyline::{
+    Cmd, ConditionalEventHandler, Editor, Event, EventContext, EventHandler, Helper, KeyCode,
+    KeyEvent, Modifiers, Movement, RepeatCount,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::auth::AuthProvider;
+use crate::ssh::{self, PortForwardGuard};
+use crate::state::SessionState;
+
+const DEFAULT_PINNED_BUDGET_BYTES: usize = 16 * 1024;
+const DEFAULT_ATTACH_BUDGET_BYTES: usize = 64 * 1024;
+
+const IGNORED_DIR_NAMES: &[&str] = &[
+    ".git",
+    "target",
+    "targets",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".idea",
+    ".vscode",
+    "dist",
+    "build",
+];
+
+const IGNORED_FILE_NAMES: &[&str] = &[
+    "Cargo.lock",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+];
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ChatMessage {
+    role: String,
+    content: String,
+}
+
+#[derive(Clone)]
+struct TranscriptTurn {
+    role: String,
+    content: String,
+    removed_from_context: bool,
+}
+
+#[derive(Default)]
+struct SharedClipboardState {
+    last_ctrl_a: Option<Instant>,
+    last_alt_c: Option<Instant>,
+    last_user_prompt: Option<String>,
+    last_model_reply: Option<String>,
+    transcript: Vec<TranscriptTurn>,
+}
+
+impl SharedClipboardState {
+    fn format_full_transcript(&self) -> String {
+        let mut out = String::new();
+        for turn in &self.transcript {
+            let tag = match turn.role.as_str() {
+                "user" => "## User",
+                "assistant" => "## Assistant",
+                "system" => "## System",
+                other => other,
+            };
+            if turn.removed_from_context {
+                out.push_str(&format!(
+                    "{tag} [removed from model context]\n{}\n\n",
+                    turn.content
+                ));
+            } else {
+                out.push_str(&format!("{tag}\n{}\n\n", turn.content));
+            }
+        }
+        out.trim_end().to_string()
+    }
+}
+
+fn copy_to_os_clipboard(text: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        clipboard_win::set_clipboard_string(text)
+            .map_err(|e| anyhow!("Windows clipboard error: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        bail!("Direct OS clipboard copy is currently enabled on Windows builds only.");
+    }
+}
+
+/// Extracts the last fenced ``` code block from `text`, if any.
+fn extract_last_fenced_code_block(text: &str) -> Option<String> {
+    let mut blocks: Vec<String> = Vec::new();
+    let mut inside = false;
+    let mut current: Vec<&str> = Vec::new();
+
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            if inside {
+                blocks.push(current.join("\n"));
+                current.clear();
+                inside = false;
+            } else {
+                inside = true;
+                current.clear();
+            }
+        } else if inside {
+            current.push(line);
+        }
+    }
+    blocks.pop().filter(|b| !b.trim().is_empty())
+}
+
+fn notify_clipboard(msg: &str) {
+    eprint!("\r\x1b[2K[colab] {msg}\n");
+    let _ = io::stderr().flush();
+}
+
+fn is_ignored_dir(name: &str) -> bool {
+    (name.starts_with('.') && name != "." && name != "..")
+        || IGNORED_DIR_NAMES
+            .iter()
+            .any(|ig| ig.eq_ignore_ascii_case(name))
+}
+
+fn is_ignored_file(name: &str) -> bool {
+    IGNORED_FILE_NAMES
+        .iter()
+        .any(|ig| ig.eq_ignore_ascii_case(name))
+}
+
+fn read_clean_utf8_file(path: &Path, max_bytes: usize) -> Result<Option<String>> {
+    let meta = fs::metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Ok(None);
+    }
+    if meta.len() as usize > max_bytes {
+        bail!(
+            "'{}' is {} bytes, exceeding remaining budget ({} bytes).",
+            path.display(),
+            meta.len(),
+            max_bytes
+        );
+    }
+    let bytes = fs::read(path)?;
+    if bytes
+        .iter()
+        .any(|&b| b == 0 || (b < 0x09) || (b > 0x0D && b < 0x20 && b != 0x1B))
+    {
+        return Ok(None);
+    }
+    match String::from_utf8(bytes) {
+        Ok(s) => Ok(Some(s.trim_start_matches('\u{feff}').to_string())),
+        Err(_) => Ok(None),
+    }
+}
+
+fn collect_sorted_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let mut entries: Vec<_> = fs::read_dir(root)?.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let ft = match entry.file_type() {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
+        if ft.is_dir() {
+            if !is_ignored_dir(&name) {
+                collect_sorted_files(&path, out)?;
+            }
+        } else if ft.is_file() && !is_ignored_file(&name) {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Resolves an optional local bootstrap script via `COLAB_SETUP_SCRIPT` or `.colab/setup.ps1`.
+fn find_optional_setup_script(workspace_root: &Path) -> Option<PathBuf> {
+    if let Ok(env_script) = std::env::var("COLAB_SETUP_SCRIPT") {
+        let trimmed = env_script.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let mut cur = Some(workspace_root);
+    while let Some(dir) = cur {
+        let p = dir.join(".colab").join("setup.ps1");
+        if p.is_file() {
+            return Some(p);
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// Auto-resolves a default preset directory via `--preset-dir`, `.colab/context`, or `COLAB_PRESET_DIR`.
+pub fn resolve_preset_dir(explicit: Option<&Path>, workspace_root: &Path) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(p.to_path_buf());
+    }
+    let local_ctx = workspace_root.join(".colab").join("context");
+    if local_ctx.is_dir() {
+        return Some(local_ctx);
+    }
+    if let Ok(env_dir) = std::env::var("COLAB_PRESET_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Loads deterministic, sorted UTF-8 files from `preset_dir` for token-0 KV prefix pinning.
+fn load_pinned_prefix_context(
+    preset_dir: &Path,
+    max_bytes: usize,
+) -> Result<(String, usize, usize)> {
+    if !preset_dir.exists() {
+        return Ok((String::new(), 0, 0));
+    }
+    let mut files = Vec::new();
+    collect_sorted_files(preset_dir, &mut files)?;
+
+    let mut remaining = max_bytes;
+    let mut loaded_count = 0usize;
+    let mut total_bytes = 0usize;
+    let mut sections = Vec::new();
+
+    for f in files {
+        let rel = f
+            .strip_prefix(preset_dir)
+            .unwrap_or(&f)
+            .to_string_lossy()
+            .replace('\\', "/");
+        match read_clean_utf8_file(&f, remaining) {
+            Ok(Some(text)) => {
+                let len = text.len();
+                if len == 0 {
+                    continue;
+                }
+                remaining = remaining.saturating_sub(len);
+                total_bytes += len;
+                loaded_count += 1;
+                sections.push(format!(
+                    "--- BEGIN PINNED FILE: {rel} ---\n{text}\n--- END PINNED FILE: {rel} ---"
+                ));
+            }
+            Ok(None) => continue,
+            Err(e) => {
+                eprintln!("[colab] Skipping pinned file '{rel}': {e}");
+            }
+        }
+    }
+
+    if sections.is_empty() {
+        return Ok((String::new(), 0, 0));
+    }
+
+    let block = format!(
+        "Pinned workspace reference files (cached in KV prefix):\n\n{}",
+        sections.join("\n\n")
+    );
+    Ok((block, loaded_count, total_bytes))
+}
+
+fn compose_system_message(pinned_block: &str, user_system: Option<&str>) -> Option<String> {
+    let sys = user_system.map(str::trim).unwrap_or("");
+    match (!pinned_block.is_empty(), !sys.is_empty()) {
+        (true, true) => Some(format!("{pinned_block}\n\n{sys}")),
+        (true, false) => Some(pinned_block.to_string()),
+        (false, true) => Some(sys.to_string()),
+        (false, false) => None,
+    }
+}
+
+/// Scans `prompt` for inline `@path` tokens and expands matching local files or folders.
+fn expand_at_mentions(
+    prompt: &str,
+    workspace_root: &Path,
+    budget_bytes: usize,
+) -> (String, usize, usize) {
+    let mut targets: BTreeSet<String> = BTreeSet::new();
+    let bytes = prompt.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let valid_boundary = i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'\t' | b'\r' | b'\n' | b'(' | b'[' | b'{'
+                );
+            if valid_boundary && i + 1 < bytes.len() {
+                let mut end = i + 1;
+                if bytes[end] == b'"' {
+                    end += 1;
+                    let start_q = end;
+                    while end < bytes.len() && bytes[end] != b'"' && bytes[end] != b'\n' {
+                        end += 1;
+                    }
+                    let raw = &prompt[start_q..end];
+                    if !raw.is_empty() {
+                        targets.insert(raw.to_string());
+                    }
+                    i = (end + 1).min(bytes.len());
+                    continue;
+                } else {
+                    while end < bytes.len()
+                        && !matches!(
+                            bytes[end],
+                            b' ' | b'\t' | b'\r' | b'\n' | b')' | b']' | b'}' | b',' | b';'
+                        )
+                    {
+                        end += 1;
+                    }
+                    let token = &prompt[i + 1..end];
+                    let stripped = token.trim_end_matches(|c: char| matches!(c, ':' | '?' | '!'));
+                    let raw = if matches!(stripped, "." | "..")
+                        || stripped.ends_with("/.")
+                        || stripped.ends_with("/..")
+                        || stripped.ends_with("\\.")
+                        || stripped.ends_with("\\..")
+                    {
+                        stripped
+                    } else {
+                        stripped.trim_end_matches('.')
+                    };
+                    if !raw.is_empty() {
+                        targets.insert(raw.to_string());
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if targets.is_empty() {
+        return (String::new(), 0, 0);
+    }
+
+    let mut remaining = budget_bytes;
+    let mut attached_files = 0usize;
+    let mut attached_bytes = 0usize;
+    let mut sections = Vec::new();
+
+    let mut ordered_targets: Vec<String> = targets.into_iter().collect();
+    ordered_targets.sort_by_key(|raw| {
+        let p = PathBuf::from(raw);
+        let full = if p.is_absolute() { p } else { workspace_root.join(p) };
+        if full.is_file() { 0usize } else { 1usize }
+    });
+
+    for raw in ordered_targets {
+        let candidate = {
+            let p = PathBuf::from(&raw);
+            if p.is_absolute() {
+                p
+            } else {
+                workspace_root.join(&p)
+            }
+        };
+        if !candidate.exists() {
+            if raw.contains('/') || raw.contains('\\') {
+                eprintln!("[colab] @mention path not found: '{}'", raw);
+            }
+            continue;
+        }
+
+        if candidate.is_file() {
+            let label = candidate
+                .strip_prefix(workspace_root)
+                .unwrap_or(&candidate)
+                .to_string_lossy()
+                .replace('\\', "/");
+            match read_clean_utf8_file(&candidate, remaining) {
+                Ok(Some(content)) => {
+                    let len = content.len();
+                    remaining = remaining.saturating_sub(len);
+                    attached_files += 1;
+                    attached_bytes += len;
+                    sections.push(format!(
+                        "--- BEGIN FILE: {label} ---\n{content}\n--- END FILE: {label} ---"
+                    ));
+                }
+                Ok(None) => {
+                    eprintln!("[colab] Skipped binary/non-UTF8 file '@{raw}'.");
+                }
+                Err(e) => {
+                    eprintln!("[colab] Could not attach '@{raw}': {e}");
+                }
+            }
+        } else if candidate.is_dir() {
+            let mut dir_files = Vec::new();
+            if let Err(e) = collect_sorted_files(&candidate, &mut dir_files) {
+                eprintln!("[colab] Could not read directory '@{raw}': {e}");
+                continue;
+            }
+            for f in dir_files {
+                let label = f
+                    .strip_prefix(workspace_root)
+                    .unwrap_or(&f)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                match read_clean_utf8_file(&f, remaining) {
+                    Ok(Some(content)) => {
+                        let len = content.len();
+                        if len == 0 {
+                            continue;
+                        }
+                        remaining = remaining.saturating_sub(len);
+                        attached_files += 1;
+                        attached_bytes += len;
+                        sections.push(format!(
+                            "--- BEGIN FILE: {label} ---\n{content}\n--- END FILE: {label} ---"
+                        ));
+                    }
+                    Ok(None) => continue,
+                    Err(e) => {
+                        eprintln!(
+                            "[colab] Skipping large file while expanding '@{raw}': {e}"
+                        );
+                        continue;
+                    }
+                }
+            }
+        }
+    }
+
+    if sections.is_empty() {
+        return (String::new(), 0, 0);
+    }
+
+    (
+        format!("{}\n\n", sections.join("\n\n")),
+        attached_files,
+        attached_bytes,
+    )
+}
+
+struct ChatHelper {
+    workspace_root: PathBuf,
+}
+
+impl Completer for ChatHelper {
+    type Candidate = Pair;
+
+    fn complete(
+        &self,
+        line: &str,
+        pos: usize,
+        _ctx: &rustyline::Context<'_>,
+    ) -> rustyline::Result<(usize, Vec<Pair>)> {
+        let slice = &line[..pos];
+
+        if !slice.contains(' ') && slice.starts_with('/') {
+            let cmds = [
+                "/attach ",
+                "/clear",
+                "/copy ",
+                "/copy all",
+                "/copy code",
+                "/copy prompt",
+                "/copy reply",
+                "/ctx",
+                "/exit",
+                "/paste",
+                "/pinned",
+                "/save ",
+                "/system ",
+            ];
+            let matches: Vec<Pair> = cmds
+                .iter()
+                .filter(|c| c.starts_with(slice))
+                .map(|c| Pair {
+                    display: (*c).to_string(),
+                    replacement: (*c).to_string(),
+                })
+                .collect();
+            return Ok((0, matches));
+        }
+
+        if let Some(at_idx) = slice.rfind('@') {
+            let valid_boundary = at_idx == 0
+                || matches!(
+                    slice.as_bytes()[at_idx - 1],
+                    b' ' | b'\t' | b'\r' | b'\n' | b'(' | b'[' | b'{'
+                );
+            let typed = &slice[at_idx + 1..];
+            if valid_boundary && !typed.contains([' ', '\t', '\n']) {
+                let normalized = typed.replace('\\', "/");
+                let (dir_prefix, file_prefix) = match normalized.rfind('/') {
+                    Some(slash) => (&normalized[..=slash], &normalized[slash + 1..]),
+                    None => ("", normalized.as_str()),
+                };
+
+                let search_dir = if dir_prefix.is_empty() {
+                    self.workspace_root.clone()
+                } else {
+                    let p = PathBuf::from(dir_prefix);
+                    if p.is_absolute() {
+                        p
+                    } else {
+                        self.workspace_root.join(p)
+                    }
+                };
+
+                let mut candidates = Vec::new();
+                if let Ok(entries) = fs::read_dir(&search_dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        let Ok(ft) = entry.file_type() else {
+                            continue;
+                        };
+                        if ft.is_dir() && is_ignored_dir(&name) {
+                            continue;
+                        }
+                        if ft.is_file() && is_ignored_file(&name) {
+                            continue;
+                        }
+                        if name
+                            .to_ascii_lowercase()
+                            .starts_with(&file_prefix.to_ascii_lowercase())
+                        {
+                            let suffix = if ft.is_dir() { "/" } else { "" };
+                            let replacement = format!("@{dir_prefix}{name}{suffix}");
+                            let display = format!("{name}{suffix}");
+                            candidates.push(Pair {
+                                display,
+                                replacement,
+                            });
+                        }
+                    }
+                }
+                candidates.sort_by(|a, b| a.display.cmp(&b.display));
+                return Ok((at_idx, candidates));
+            }
+        }
+
+        Ok((pos, Vec::new()))
+    }
+}
+
+impl Hinter for ChatHelper {
+    type Hint = String;
+}
+
+impl Highlighter for ChatHelper {}
+
+impl Validator for ChatHelper {
+    fn validate(&self, ctx: &mut ValidationContext<'_>) -> rustyline::Result<ValidationResult> {
+        if ctx.input().ends_with('\\') {
+            Ok(ValidationResult::Incomplete)
+        } else {
+            Ok(ValidationResult::Valid(None))
+        }
+    }
+}
+
+impl Helper for ChatHelper {}
+
+/// Returns `true` ONLY when unread KEY_DOWN character events are already queued in the console
+/// input buffer (i.e. a real clipboard paste burst), ignoring KEY_UP, modifier releases, and mouse events.
+fn has_queued_paste_keydown() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::{
+            GetNumberOfConsoleInputEvents, GetStdHandle, PeekConsoleInputW, INPUT_RECORD,
+            KEY_EVENT, STD_INPUT_HANDLE,
+        };
+        unsafe {
+            let handle = GetStdHandle(STD_INPUT_HANDLE);
+            let mut count: u32 = 0;
+            if GetNumberOfConsoleInputEvents(handle, &mut count) == 0 || count == 0 {
+                return false;
+            }
+            let mut buf: [INPUT_RECORD; 64] = std::mem::zeroed();
+            let to_peek = count.min(buf.len() as u32);
+            let mut read: u32 = 0;
+            if PeekConsoleInputW(handle, buf.as_mut_ptr(), to_peek, &mut read) == 0 {
+                return false;
+            }
+            for rec in &buf[..read as usize] {
+                if rec.EventType == KEY_EVENT as u16 {
+                    let ke = rec.Event.KeyEvent;
+                    let ch = ke.uChar.UnicodeChar;
+                    // Only count genuine key-down events carrying printable text, Tab, CR, or LF
+                    if ke.bKeyDown != 0 && (ch == 9 || ch == 10 || ch == 13 || ch >= 32) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+struct SmartEnterHandler;
+
+impl ConditionalEventHandler for SmartEnterHandler {
+    fn handle(
+        &self,
+        _evt: &Event,
+        _n: RepeatCount,
+        _positive: bool,
+        _ctx: &EventContext<'_>,
+    ) -> Option<Cmd> {
+        if has_queued_paste_keydown() {
+            Some(Cmd::Newline)
+        } else {
+            Some(Cmd::AcceptLine)
+        }
+    }
+}
+
+struct SmartCtrlAHandler {
+    shared: Arc<Mutex<SharedClipboardState>>,
+}
+
+impl ConditionalEventHandler for SmartCtrlAHandler {
+    fn handle(
+        &self,
+        _evt: &Event,
+        _n: RepeatCount,
+        _positive: bool,
+        ctx: &EventContext<'_>,
+    ) -> Option<Cmd> {
+        let now = Instant::now();
+        if let Ok(mut st) = self.shared.lock() {
+            let is_double = st
+                .last_ctrl_a
+                .map(|prev| now.duration_since(prev) <= Duration::from_millis(550))
+                .unwrap_or(false);
+
+            if is_double {
+                st.last_ctrl_a = None;
+                let full = st.format_full_transcript();
+                if full.is_empty() {
+                    notify_clipboard("Chat history is empty — nothing to copy yet.");
+                } else if let Err(e) = copy_to_os_clipboard(&full) {
+                    notify_clipboard(&format!("Clipboard error: {e}"));
+                } else {
+                    notify_clipboard(&format!(
+                        "Copied full chat transcript ({} turns, {} chars) to clipboard.",
+                        st.transcript.len(),
+                        full.len()
+                    ));
+                }
+                return Some(Cmd::Repaint);
+            }
+
+            st.last_ctrl_a = Some(now);
+            let buf = ctx.line();
+            if !buf.trim().is_empty() {
+                match copy_to_os_clipboard(buf) {
+                    Ok(()) => notify_clipboard(&format!(
+                        "Copied current prompt draft ({} chars) to clipboard. (Double-tap Ctrl+A for full chat history)",
+                        buf.len()
+                    )),
+                    Err(e) => notify_clipboard(&format!("Clipboard error: {e}")),
+                }
+            } else if let Some(ref last_p) = st.last_user_prompt {
+                match copy_to_os_clipboard(last_p) {
+                    Ok(()) => notify_clipboard(&format!(
+                        "Copied last prompt ({} chars) to clipboard. (Double-tap Ctrl+A for full chat history)",
+                        last_p.len()
+                    )),
+                    Err(e) => notify_clipboard(&format!("Clipboard error: {e}")),
+                }
+            } else {
+                notify_clipboard("Prompt and history are empty.");
+            }
+        }
+        Some(Cmd::Repaint)
+    }
+}
+
+struct SmartAltCHandler {
+    shared: Arc<Mutex<SharedClipboardState>>,
+}
+
+impl ConditionalEventHandler for SmartAltCHandler {
+    fn handle(
+        &self,
+        _evt: &Event,
+        _n: RepeatCount,
+        _positive: bool,
+        _ctx: &EventContext<'_>,
+    ) -> Option<Cmd> {
+        let now = Instant::now();
+        if let Ok(mut st) = self.shared.lock() {
+            let is_double = st
+                .last_alt_c
+                .map(|prev| now.duration_since(prev) <= Duration::from_millis(550))
+                .unwrap_or(false);
+
+            let Some(reply) = st.last_model_reply.clone() else {
+                notify_clipboard("No model reply in history yet.");
+                return Some(Cmd::Repaint);
+            };
+
+            if is_double {
+                st.last_alt_c = None;
+                match copy_to_os_clipboard(&reply) {
+                    Ok(()) => notify_clipboard(&format!(
+                        "Copied full last model reply ({} chars) to clipboard.",
+                        reply.len()
+                    )),
+                    Err(e) => notify_clipboard(&format!("Clipboard error: {e}")),
+                }
+            } else {
+                st.last_alt_c = Some(now);
+                if let Some(code) = extract_last_fenced_code_block(&reply) {
+                    match copy_to_os_clipboard(&code) {
+                        Ok(()) => notify_clipboard(&format!(
+                            "Copied last code block ({} chars) to clipboard. (Double-tap Alt+C for full reply)",
+                            code.len()
+                        )),
+                        Err(e) => notify_clipboard(&format!("Clipboard error: {e}")),
+                    }
+                } else {
+                    match copy_to_os_clipboard(&reply) {
+                        Ok(()) => notify_clipboard(&format!(
+                            "Copied last model reply ({} chars) to clipboard.",
+                            reply.len()
+                        )),
+                        Err(e) => notify_clipboard(&format!("Clipboard error: {e}")),
+                    }
+                }
+            }
+        }
+        Some(Cmd::Repaint)
+    }
+}
+
+pub struct ChatOptions {
+    pub identity: Option<String>,
+    pub port: u16,
+    pub remote_port: u16,
+    pub system: Option<String>,
+    pub prompt: Option<String>,
+    pub max_tokens: i64,
+    pub temperature: f64,
+    pub preset_dir: Option<PathBuf>,
+    pub no_preset: bool,
+    pub max_attach_bytes: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TurnMetrics {
+    cache_tokens: Option<u64>,
+    prompt_eval_tokens: Option<u64>,
+    prompt_tok_per_sec: Option<f64>,
+    gen_tokens: Option<u64>,
+    gen_tok_per_sec: Option<f64>,
+    prompt_total_override: Option<u64>,
+    total_tokens_override: Option<u64>,
+    elapsed_secs: f64,
+    emitted_chunks: u64,
+}
+
+impl TurnMetrics {
+    fn ingest_sse_json(&mut self, val: &Value) {
+        if let Some(t) = val.get("timings") {
+            if let Some(c) = t.get("cache_n").and_then(Value::as_u64) {
+                self.cache_tokens = Some(c);
+            }
+            if let Some(p) = t.get("prompt_n").and_then(Value::as_u64) {
+                self.prompt_eval_tokens = Some(p);
+            }
+            if let Some(ps) = t.get("prompt_per_second").and_then(Value::as_f64) {
+                if ps.is_finite() && ps > 0.0 {
+                    self.prompt_tok_per_sec = Some(ps);
+                }
+            }
+            if let Some(g) = t.get("predicted_n").and_then(Value::as_u64) {
+                self.gen_tokens = Some(g);
+            }
+            if let Some(gs) = t.get("predicted_per_second").and_then(Value::as_f64) {
+                if gs.is_finite() && gs > 0.0 {
+                    self.gen_tok_per_sec = Some(gs);
+                }
+            }
+        }
+
+        if let Some(u) = val.get("usage") {
+            if let Some(pt) = u.get("prompt_tokens").and_then(Value::as_u64) {
+                self.prompt_total_override = Some(pt);
+            }
+            if let Some(ct) = u.get("completion_tokens").and_then(Value::as_u64) {
+                if self.gen_tokens.is_none() {
+                    self.gen_tokens = Some(ct);
+                }
+            }
+            if let Some(tt) = u.get("total_tokens").and_then(Value::as_u64) {
+                self.total_tokens_override = Some(tt);
+            }
+            if let Some(cached) = u
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .and_then(Value::as_u64)
+            {
+                if self.cache_tokens.is_none() {
+                    self.cache_tokens = Some(cached);
+                }
+            }
+        }
+    }
+
+    fn current_context_tokens(&self, history_chars_fallback: usize) -> u64 {
+        let gen = self.gen_tokens.unwrap_or(self.emitted_chunks);
+        if let (Some(c), Some(p)) = (self.cache_tokens, self.prompt_eval_tokens) {
+            return c + p + gen;
+        }
+        if let Some(tt) = self.total_tokens_override {
+            return tt;
+        }
+        if let Some(pt) = self.prompt_total_override {
+            return pt + gen;
+        }
+        ((history_chars_fallback + 3) / 4) as u64
+    }
+
+    fn format_footer(&self, max_ctx: Option<u64>, history_chars_fallback: usize) -> String {
+        let cur_ctx = self.current_context_tokens(history_chars_fallback);
+
+        let (ctx_part, ansi_color) = match max_ctx.filter(|&m| m > 0) {
+            Some(max) => {
+                let pct = (cur_ctx as f64 / max as f64) * 100.0;
+                let color = if pct >= 90.0 {
+                    "\x1b[31m" // Red warning near KV saturation
+                } else if pct >= 75.0 {
+                    "\x1b[33m" // Yellow caution
+                } else {
+                    "\x1b[2m" // Subtle dim default
+                };
+                (
+                    format!(
+                        "ctx: {} / {} ({:.1}%)",
+                        format_u64_commas(cur_ctx),
+                        format_u64_commas(max),
+                        pct
+                    ),
+                    color,
+                )
+            }
+            None => (
+                format!("ctx: ~{} tok", format_u64_commas(cur_ctx)),
+                "\x1b[2m",
+            ),
+        };
+
+        let cache_part = match (
+            self.cache_tokens,
+            self.prompt_eval_tokens,
+            self.prompt_total_override,
+        ) {
+            (Some(c), Some(p), _) => {
+                let speed = self
+                    .prompt_tok_per_sec
+                    .map(|s| format!(" @ {:.0} tok/s", s))
+                    .unwrap_or_default();
+                format!(
+                    "cache: {} hit + {} new{}",
+                    format_u64_commas(c),
+                    format_u64_commas(p),
+                    speed
+                )
+            }
+            (Some(c), None, Some(pt)) => {
+                let new_tok = pt.saturating_sub(c);
+                format!(
+                    "cache: {} hit + {} new",
+                    format_u64_commas(c),
+                    format_u64_commas(new_tok)
+                )
+            }
+            (None, None, Some(pt)) => format!("prompt: {} tok", format_u64_commas(pt)),
+            _ => String::new(),
+        };
+
+        let gen_count = self.gen_tokens.unwrap_or(self.emitted_chunks);
+        let gen_speed = self.gen_tok_per_sec.or_else(|| {
+            if self.elapsed_secs > 0.05 && gen_count > 0 {
+                Some(gen_count as f64 / self.elapsed_secs)
+            } else {
+                None
+            }
+        });
+        let gen_part = match gen_speed {
+            Some(s) => format!("gen: {} tok @ {:.1} tok/s", format_u64_commas(gen_count), s),
+            None => format!("gen: {} tok", format_u64_commas(gen_count)),
+        };
+
+        let mut parts = vec![ctx_part];
+        if !cache_part.is_empty() {
+            parts.push(cache_part);
+        }
+        parts.push(gen_part);
+
+        format!("{ansi_color}[{}]\x1b[0m", parts.join(" | "))
+    }
+}
+
+fn format_u64_commas(mut n: u64) -> String {
+    if n < 1_000 {
+        return n.to_string();
+    }
+    let mut groups = Vec::new();
+    while n >= 1_000 {
+        groups.push(format!("{:03}", n % 1_000));
+        n /= 1_000;
+    }
+    groups.push(n.to_string());
+    groups.reverse();
+    groups.join(",")
+}
+
+fn parse_max_ctx_from_props_or_slots(val: &Value) -> Option<u64> {
+    // 1. Direct `default_generation_settings.n_ctx` in llama-server `/props` (already per-slot n_ctx)
+    if let Some(n_ctx) = val
+        .pointer("/default_generation_settings/n_ctx")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+    {
+        return Some(n_ctx);
+    }
+    // 2. Top-level `n_ctx` in `/props` (divide by `total_slots` if present)
+    if let Some(n_ctx) = val.get("n_ctx").and_then(Value::as_u64).filter(|&n| n > 0) {
+        let slots = val
+            .get("total_slots")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1);
+        return Some(n_ctx / slots);
+    }
+    // 3. `/slots` array fallback (`[{ "n_ctx": 24576, ... }]`)
+    if let Some(arr) = val.as_array() {
+        if let Some(n_ctx) = arr
+            .first()
+            .and_then(|s| s.get("n_ctx"))
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0)
+        {
+            return Some(n_ctx);
+        }
+    }
+    // 4. OpenAI `/v1/models` style `max_model_len` (vLLM / sglang fallback)
+    if let Some(max_len) = val
+        .pointer("/data/0/max_model_len")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+    {
+        return Some(max_len);
+    }
+    None
+}
+
+async fn fetch_server_max_context(http: &Client, port: u16) -> Option<u64> {
+    for endpoint in ["/props", "/slots", "/v1/models"] {
+        let url = format!("http://127.0.0.1:{port}{endpoint}");
+        if let Ok(resp) = http
+            .get(&url)
+            .timeout(Duration::from_millis(1200))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<Value>().await {
+                    if let Some(ctx) = parse_max_ctx_from_props_or_slots(&val) {
+                        return Some(ctx);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+const AUTO_TRIM_THRESHOLD_RATIO: f64 = 0.95;
+
+#[derive(Clone, Debug)]
+struct ContextStats {
+    tokens_per_byte: f64,
+    last_exact_context_tokens: Option<u64>,
+    trimmed_messages_total: usize,
+}
+
+impl Default for ContextStats {
+    fn default() -> Self {
+        Self {
+            // Code-heavy prompts average ~3.4 bytes/token (~0.294 tok/byte)
+            tokens_per_byte: 1.0 / 3.4,
+            last_exact_context_tokens: None,
+            trimmed_messages_total: 0,
+        }
+    }
+}
+
+impl ContextStats {
+    fn estimate_tokens(&self, bytes: usize) -> u64 {
+        if bytes == 0 {
+            return 0;
+        }
+        ((bytes as f64) * self.tokens_per_byte).ceil() as u64
+    }
+
+    fn estimate_message_tokens(&self, msg: &ChatMessage) -> u64 {
+        // Account for ChatML / role framing overhead (~6 tokens per message)
+        self.estimate_tokens(msg.content.len()) + 6
+    }
+
+    fn estimate_history_tokens(&self, history: &[ChatMessage]) -> u64 {
+        history.iter().map(|m| self.estimate_message_tokens(m)).sum()
+    }
+
+    fn observe_turn(&mut self, history: &[ChatMessage], metrics: &TurnMetrics) {
+        let exact = metrics.current_context_tokens(0);
+        if exact > 0 {
+            self.last_exact_context_tokens = Some(exact);
+            let total_bytes: usize = history.iter().map(|m| m.content.len() + 16).sum();
+            if total_bytes > 64 {
+                let measured = (exact as f64) / (total_bytes as f64);
+                // Clamp to sane tokenizer bounds (0.15 ..= 0.65 tok/byte) and blend smoothly
+                let clamped = measured.clamp(0.15, 0.65);
+                self.tokens_per_byte = (self.tokens_per_byte * 0.3) + (clamped * 0.7);
+            }
+        }
+    }
+}
+
+/// Marks oldest non-removed non-system turns in the display transcript as `[removed from model context]`
+/// whenever sliding-window auto-trim evicts `evicted_contents` from `history`.
+fn mark_trimmed_in_transcript(
+    transcript: &mut [TranscriptTurn],
+    evicted_contents: &[(String, String)],
+) {
+    for (role, content) in evicted_contents {
+        if let Some(turn) = transcript.iter_mut().find(|t| {
+            !t.removed_from_context && t.role == *role && t.content == *content
+        }) {
+            turn.removed_from_context = true;
+        }
+    }
+}
+
+/// Trims oldest non-system conversation turns in `history` when estimated usage + generation headroom
+/// exceeds 95% of `max_ctx`. Never evicts index-0 `system` (preserving pinned KV prefix) or the latest user turn.
+/// Returns `(evicted_role_content_pairs, estimated_tokens_after_trim, ceiling_tokens)`.
+fn auto_trim_history_for_budget(
+    history: &mut Vec<ChatMessage>,
+    max_ctx: u64,
+    requested_max_tokens: i64,
+    stats: &mut ContextStats,
+) -> (Vec<(String, String)>, u64, u64) {
+    if max_ctx == 0 {
+        return (Vec::new(), stats.estimate_history_tokens(history), 0);
+    }
+
+    let threshold_ceiling = ((max_ctx as f64) * AUTO_TRIM_THRESHOLD_RATIO).floor() as u64;
+    // Reserve modest generation headroom so the reply itself does not trigger HTTP 400 mid-stream
+    let default_headroom = (max_ctx / 12).clamp(256, 1024);
+    let gen_headroom = if requested_max_tokens > 0 {
+        (requested_max_tokens as u64).min(max_ctx / 4).max(128)
+    } else {
+        default_headroom
+    };
+    let prompt_budget = threshold_ceiling.saturating_sub(gen_headroom).max(max_ctx / 2);
+
+    let first_conv_idx = if history.first().map(|m| m.role.as_str()) == Some("system") {
+        1usize
+    } else {
+        0usize
+    };
+
+    let mut evicted: Vec<(String, String)> = Vec::new();
+
+    // Always keep at least the system prompt (if any) + the newest user message at the tail
+    while history.len() > first_conv_idx + 1 {
+        let est_now = stats.estimate_history_tokens(history);
+        if est_now <= prompt_budget {
+            break;
+        }
+
+        let removed_first = history.remove(first_conv_idx);
+        let was_user = removed_first.role == "user";
+        evicted.push((removed_first.role, removed_first.content));
+
+        // Pop paired assistant response right behind the user message to keep user/assistant alternation valid
+        if was_user
+            && history.len() > first_conv_idx + 1
+            && history[first_conv_idx].role == "assistant"
+        {
+            let removed_reply = history.remove(first_conv_idx);
+            evicted.push((removed_reply.role, removed_reply.content));
+        }
+    }
+
+    if !evicted.is_empty() {
+        stats.trimmed_messages_total += evicted.len();
+        stats.last_exact_context_tokens = None;
+    }
+
+    let final_est = stats.estimate_history_tokens(history);
+    (evicted, final_est, threshold_ceiling)
+}
+
+fn render_ctx_report(
+    history: &[ChatMessage],
+    max_ctx: Option<u64>,
+    pinned_dir: Option<&Path>,
+    pinned_files: usize,
+    pinned_bytes: usize,
+    user_system: Option<&str>,
+    stats: &ContextStats,
+) -> String {
+    let sys_override_bytes = user_system.map(str::len).unwrap_or(0);
+    let pinned_est = stats.estimate_tokens(pinned_bytes);
+    let sys_override_est = stats.estimate_tokens(sys_override_bytes);
+
+    let conv_msgs: Vec<&ChatMessage> = history.iter().filter(|m| m.role != "system").collect();
+    let user_turns = conv_msgs.iter().filter(|m| m.role == "user").count();
+    let assistant_turns = conv_msgs.iter().filter(|m| m.role == "assistant").count();
+    let conv_bytes: usize = conv_msgs.iter().map(|m| m.content.len()).sum();
+    let conv_est: u64 = conv_msgs.iter().map(|m| stats.estimate_message_tokens(m)).sum();
+
+    let total_est = stats.estimate_history_tokens(history);
+    let active_tok = stats.last_exact_context_tokens.unwrap_or(total_est);
+    let exact_tag = if stats.last_exact_context_tokens.is_some() {
+        "exact from server"
+    } else {
+        "calibrated estimate"
+    };
+
+    let mut out = String::new();
+    out.push_str("[colab] Context Window Breakdown:\n");
+
+    if let Some(max) = max_ctx.filter(|&m| m > 0) {
+        let pct = ((active_tok as f64) / (max as f64)) * 100.0;
+        let trim_at = ((max as f64) * AUTO_TRIM_THRESHOLD_RATIO).floor() as u64;
+        let width = 24usize;
+        let filled = (((pct / 100.0) * (width as f64)).round() as usize).min(width);
+        let bar = format!(
+            "[{}{}]",
+            "#".repeat(filled),
+            "-".repeat(width.saturating_sub(filled))
+        );
+        out.push_str(&format!(
+            "  Usage:       {} {} / {} tok ({:.1}%, {})\n",
+            bar,
+            format_u64_commas(active_tok),
+            format_u64_commas(max),
+            pct,
+            exact_tag
+        ));
+        out.push_str(&format!(
+            "  Auto-trim:   95.0% ceiling ({} tok) | Evicted so far: {} msg(s)\n",
+            format_u64_commas(trim_at),
+            stats.trimmed_messages_total
+        ));
+    } else {
+        out.push_str(&format!(
+            "  Usage:       ~{} tok ({}; server max_ctx unknown)\n",
+            format_u64_commas(active_tok),
+            exact_tag
+        ));
+    }
+
+    let pin_label = pinned_dir
+        .map(|p| format!("{} ({} files)", p.display(), pinned_files))
+        .unwrap_or_else(|| "none".to_string());
+    out.push_str(&format!(
+        "  Pinned KV:   ~{} tok ({} B) — {}\n",
+        format_u64_commas(pinned_est),
+        pinned_bytes,
+        pin_label
+    ));
+    out.push_str(&format!(
+        "  System msg:  ~{} tok ({} B)\n",
+        format_u64_commas(sys_override_est),
+        sys_override_bytes
+    ));
+    out.push_str(&format!(
+        "  Chat turns:  ~{} tok ({} B across {} user + {} assistant msgs)",
+        format_u64_commas(conv_est),
+        conv_bytes,
+        user_turns,
+        assistant_turns
+    ));
+    out
+}
+enum StreamOutcome {
+    Completed(String, TurnMetrics),
+    Aborted(String, TurnMetrics),
+}
+
+pub fn pick_or_bootstrap_session(
+    sessions: &[SessionState],
+    explicit: Option<&str>,
+    workspace_root: &Path,
+) -> Result<Option<String>> {
+    if let Some(name) = explicit {
+        return Ok(Some(name.to_string()));
+    }
+
+    if sessions.is_empty() {
+        // Only offer to run a local bootstrap script if one actually exists on disk;
+        // otherwise skip quietly so public clones without private lab scripts stay completely clean.
+        if io::stdin().is_terminal() {
+            if let Some(setup_script) = find_optional_setup_script(workspace_root) {
+                eprintln!("[colab] No active Colab sessions found.");
+                eprint!(
+                    "[colab] Found '{}'. Run it now to provision a GPU LLM session? [Y/n]: ",
+                    setup_script.display()
+                );
+                io::stderr().flush()?;
+                let mut ans = String::new();
+                io::stdin().read_line(&mut ans)?;
+                let trimmed = ans.trim().to_ascii_lowercase();
+                if trimmed.is_empty() || trimmed == "y" || trimmed == "yes" {
+                    eprint!("[colab] Session name [llm]: ");
+                    io::stderr().flush()?;
+                    let mut sname = String::new();
+                    io::stdin().read_line(&mut sname)?;
+                    let chosen = if sname.trim().is_empty() {
+                        "llm".to_string()
+                    } else {
+                        sname.trim().to_string()
+                    };
+
+                    let exe_dir = std::env::current_exe()?
+                        .parent()
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_else(|| workspace_root.to_path_buf());
+                    let cur_path = std::env::var("PATH").unwrap_or_default();
+                    let merged_path = format!("{};{}", exe_dir.display(), cur_path);
+
+                    let status = Command::new("powershell.exe")
+                        .args([
+                            "-NoProfile",
+                            "-ExecutionPolicy",
+                            "Bypass",
+                            "-File",
+                            &setup_script.to_string_lossy(),
+                            "-Session",
+                            &chosen,
+                        ])
+                        .env("PATH", merged_path)
+                        .status()
+                        .context("Failed to launch powershell.exe for bootstrap script")?;
+
+                    if !status.success() {
+                        bail!("Bootstrap script exited with status {}", status);
+                    }
+                    return Ok(Some(chosen));
+                }
+            }
+        }
+        return Ok(None);
+    }
+
+    if sessions.len() == 1 || !io::stdin().is_terminal() {
+        eprintln!("[colab] Using active session '{}'.", sessions[0].name);
+        return Ok(Some(sessions[0].name.clone()));
+    }
+
+    eprintln!("\nActive Colab Sessions:");
+    for (idx, s) in sessions.iter().enumerate() {
+        eprintln!("  [{}] {}", idx + 1, s.name);
+    }
+    loop {
+        eprint!("Select session [1-{}] (Enter for 1): ", sessions.len());
+        io::stderr().flush()?;
+        let mut line = String::new();
+        let n = io::stdin().read_line(&mut line)?;
+        if n == 0 {
+            bail!("Aborted session selection.");
+        }
+        let t = line.trim();
+        if t.is_empty() {
+            return Ok(Some(sessions[0].name.clone()));
+        }
+        if let Ok(choice) = t.parse::<usize>() {
+            if (1..=sessions.len()).contains(&choice) {
+                return Ok(Some(sessions[choice - 1].name.clone()));
+            }
+        }
+        if let Some(found) = sessions.iter().find(|s| s.name.eq_ignore_ascii_case(t)) {
+            return Ok(Some(found.name.clone()));
+        }
+        eprintln!("Invalid choice '{}'. Enter a number or session name.", t);
+    }
+}
+
+async fn is_llm_healthy(http: &Client, port: u16) -> bool {
+    let url = format!("http://127.0.0.1:{port}/health");
+    matches!(
+        http.get(&url).timeout(Duration::from_millis(1200)).send().await,
+        Ok(resp) if resp.status().is_success()
+    )
+}
+
+fn read_explicit_paste_block(
+    rl: &mut Editor<ChatHelper, DefaultHistory>,
+    initial: Option<&str>,
+) -> Result<Option<String>> {
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(first) = initial {
+        lines.push(first.to_string());
+    }
+    eprintln!(
+        "[colab] Explicit paste mode — finish with /end (or Ctrl-D) on its own line, /cancel or Ctrl-C to abort."
+    );
+    loop {
+        match rl.readline("... ") {
+            Ok(line) => {
+                let trimmed = line.trim();
+                if trimmed == "/cancel" {
+                    eprintln!("[colab] Paste cancelled.");
+                    return Ok(None);
+                }
+                if trimmed == "/end" {
+                    break;
+                }
+                lines.push(line);
+            }
+            Err(rustyline::error::ReadlineError::Interrupted) => {
+                eprintln!("^C [colab] Paste cancelled.");
+                return Ok(None);
+            }
+            Err(rustyline::error::ReadlineError::Eof) => break,
+            Err(e) => bail!("Readline error during paste: {e}"),
+        }
+    }
+    let joined = lines.join("\n");
+    if joined.trim().is_empty() {
+        eprintln!("[colab] Empty paste block ignored.");
+        return Ok(None);
+    }
+    Ok(Some(joined))
+}
+
+fn handle_copy_command(arg: &str, shared: &Arc<Mutex<SharedClipboardState>>) {
+    let Ok(st) = shared.lock() else {
+        return;
+    };
+    let mode = arg.trim().to_ascii_lowercase();
+    match mode.as_str() {
+        "" | "code" => {
+            let Some(ref reply) = st.last_model_reply else {
+                eprintln!("[colab] No model reply available to copy yet.");
+                return;
+            };
+            if let Some(code) = extract_last_fenced_code_block(reply) {
+                match copy_to_os_clipboard(&code) {
+                    Ok(()) => eprintln!(
+                        "[colab] Copied last fenced code block ({} chars) to clipboard.",
+                        code.len()
+                    ),
+                    Err(e) => eprintln!("[colab] {e}"),
+                }
+            } else if mode == "code" {
+                eprintln!("[colab] No fenced code block found in the last reply (use `/copy reply` for full text).");
+            } else {
+                match copy_to_os_clipboard(reply) {
+                    Ok(()) => eprintln!(
+                        "[colab] No code fence in last reply — copied full reply ({} chars) to clipboard.",
+                        reply.len()
+                    ),
+                    Err(e) => eprintln!("[colab] {e}"),
+                }
+            }
+        }
+        "reply" | "last" => {
+            let Some(ref reply) = st.last_model_reply else {
+                eprintln!("[colab] No model reply available to copy yet.");
+                return;
+            };
+            match copy_to_os_clipboard(reply) {
+                Ok(()) => eprintln!(
+                    "[colab] Copied full last model reply ({} chars) to clipboard.",
+                    reply.len()
+                ),
+                Err(e) => eprintln!("[colab] {e}"),
+            }
+        }
+        "prompt" => {
+            let Some(ref p) = st.last_user_prompt else {
+                eprintln!("[colab] No sent prompt in history yet.");
+                return;
+            };
+            match copy_to_os_clipboard(p) {
+                Ok(()) => eprintln!(
+                    "[colab] Copied last user prompt ({} chars) to clipboard.",
+                    p.len()
+                ),
+                Err(e) => eprintln!("[colab] {e}"),
+            }
+        }
+        "all" | "history" => {
+            let full = st.format_full_transcript();
+            if full.is_empty() {
+                eprintln!("[colab] Chat transcript is empty.");
+                return;
+            }
+            match copy_to_os_clipboard(&full) {
+                Ok(()) => eprintln!(
+                    "[colab] Copied full chat transcript ({} turns, {} chars) to clipboard.",
+                    st.transcript.len(),
+                    full.len()
+                ),
+                Err(e) => eprintln!("[colab] {e}"),
+            }
+        }
+        _ => {
+            eprintln!("[colab] Usage: /copy [code | reply | prompt | all]");
+        }
+    }
+}
+
+fn handle_save_command(
+    raw_arg: &str,
+    workspace_root: &Path,
+    shared: &Arc<Mutex<SharedClipboardState>>,
+) {
+    let trimmed = raw_arg.trim();
+    if trimmed.is_empty() {
+        eprintln!("[colab] Usage: /save <path> (writes last fenced code block, or `/save --full <path>` for full reply)");
+        return;
+    }
+    let (force_full, path_part) = if let Some(rest) = trimmed.strip_prefix("--full ") {
+        (true, rest.trim().trim_matches('"'))
+    } else {
+        (false, trimmed.trim_matches('"'))
+    };
+
+    let reply = {
+        let Ok(st) = shared.lock() else {
+            return;
+        };
+        match st.last_model_reply.clone() {
+            Some(r) => r,
+            None => {
+                eprintln!("[colab] No model reply available to save yet.");
+                return;
+            }
+        }
+    };
+
+    let (payload, kind) = if !force_full {
+        if let Some(code) = extract_last_fenced_code_block(&reply) {
+            (code, "fenced code block")
+        } else {
+            (reply, "full reply (no code fence found)")
+        }
+    } else {
+        (reply, "full reply")
+    };
+
+    let dst = {
+        let p = PathBuf::from(path_part);
+        if p.is_absolute() {
+            p
+        } else {
+            workspace_root.join(p)
+        }
+    };
+
+    if let Some(parent) = dst.parent() {
+        if let Err(e) = fs::create_dir_all(parent) {
+            eprintln!("[colab] Could not create directory '{}': {e}", parent.display());
+            return;
+        }
+    }
+    match fs::write(&dst, &payload) {
+        Ok(()) => eprintln!(
+            "[colab] Saved {} ({} bytes) -> {}",
+            kind,
+            payload.len(),
+            dst.display()
+        ),
+        Err(e) => eprintln!("[colab] Failed writing '{}': {e}", dst.display()),
+    }
+}
+
+pub async fn run_chat(
+    opts: ChatOptions,
+    session_name: Option<&str>,
+    auth_provider: AuthProvider,
+    config_override: Option<&Path>,
+    workspace_root: &Path,
+) -> Result<()> {
+    let http = Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(10))
+        .build()?;
+
+    let mut _tunnel_guard: Option<PortForwardGuard> = None;
+
+    if is_llm_healthy(&http, opts.port).await {
+        eprintln!(
+            "[colab] Connected to existing local LLM endpoint on 127.0.0.1:{}.",
+            opts.port
+        );
+    } else {
+        let sname = session_name.ok_or_else(|| {
+            anyhow!(
+                "No LLM endpoint listening on 127.0.0.1:{} and no active Colab session found. Create a session with 'colab new' (with an OpenAI-compatible server on port {}) or start a local server.",
+                opts.port,
+                opts.remote_port
+            )
+        })?;
+
+        if let Err(code) = ssh::resolve_pubkey(opts.identity.as_deref()) {
+            bail!("Missing or unreadable SSH public key (exit code {code}).");
+        }
+
+        eprintln!(
+            "[colab] Opening SSH port-forward 127.0.0.1:{} -> {}:127.0.0.1:{} ...",
+            opts.port, sname, opts.remote_port
+        );
+        let proxy_cmd = ssh::build_proxy_command_line(
+            sname,
+            opts.identity.as_deref(),
+            "cmd",
+            auth_provider,
+            config_override,
+        )?;
+        let mut guard = ssh::spawn_port_forward_ssh(
+            &proxy_cmd,
+            opts.identity.as_deref(),
+            opts.port,
+            opts.remote_port,
+        )?;
+
+        let mut ready = false;
+        for _ in 0..60 {
+            if let Some(status) = guard.try_wait()? {
+                bail!(
+                    "SSH tunnel exited prematurely ({status}). Verify an inference server is listening on 127.0.0.1:{} inside session '{sname}'.",
+                    opts.remote_port
+                );
+            }
+            if is_llm_healthy(&http, opts.port).await {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        if !ready {
+            bail!(
+                "SSH tunnel opened, but http://127.0.0.1:{}/health did not become healthy within 30s on session '{sname}'.",
+                opts.port
+            );
+        }
+        eprintln!(
+            "[colab] Tunnel ready -> inference server healthy on 127.0.0.1:{}.",
+            opts.port
+        );
+        _tunnel_guard = Some(guard);
+    }
+
+    let mut server_max_ctx = fetch_server_max_context(&http, opts.port).await;
+
+    // Load pinned preset directory (token-0 KV prefix cache)
+    let active_preset_dir = if opts.no_preset {
+        None
+    } else {
+        resolve_preset_dir(opts.preset_dir.as_deref(), workspace_root)
+    };
+
+    let (pinned_block, pinned_files, pinned_bytes) = if let Some(ref pdir) = active_preset_dir {
+        let res = load_pinned_prefix_context(pdir, DEFAULT_PINNED_BUDGET_BYTES)?;
+        if res.1 > 0 {
+            eprintln!(
+                "[colab] Pinned KV-prefix loaded: {} file(s), {} bytes (~{} tokens) from '{}'.",
+                res.1,
+                res.2,
+                (res.2 + 3) / 4,
+                pdir.display()
+            );
+        }
+        res
+    } else {
+        (String::new(), 0, 0)
+    };
+
+    // Purely in-RAM model context & display transcript (never touches disk)
+    let mut history: Vec<ChatMessage> = Vec::new();
+    let mut ctx_stats = ContextStats::default();
+    let shared_clip = Arc::new(Mutex::new(SharedClipboardState::default()));
+    let mut user_system_override = opts.system.clone();
+
+    if let Some(combined_sys) =
+        compose_system_message(&pinned_block, user_system_override.as_deref())
+    {
+        history.push(ChatMessage {
+            role: "system".to_string(),
+            content: combined_sys.clone(),
+        });
+        if let Ok(mut st) = shared_clip.lock() {
+            st.transcript.push(TranscriptTurn {
+                role: "system".to_string(),
+                content: combined_sys,
+                removed_from_context: false,
+            });
+        }
+    }
+
+    let attach_budget = if opts.max_attach_bytes == 0 {
+        DEFAULT_ATTACH_BUDGET_BYTES
+    } else {
+        opts.max_attach_bytes
+    };
+
+    // Single-shot mode (`colab chat -p "... @src/main.rs"`)
+    if let Some(one_shot) = opts.prompt {
+        let (at_ctx, count, bytes) = expand_at_mentions(&one_shot, workspace_root, attach_budget);
+        if count > 0 {
+            eprintln!("[colab] Attached {count} file(s) ({bytes} bytes) via @mentions.");
+        }
+        history.push(ChatMessage {
+            role: "user".to_string(),
+            content: format!("{at_ctx}{one_shot}"),
+        });
+        let outcome = stream_completion(
+            &http,
+            opts.port,
+            &history,
+            opts.max_tokens,
+            opts.temperature,
+        )
+        .await?;
+        println!();
+        if let StreamOutcome::Completed(ref reply, ref metrics) = outcome {
+            let total_chars: usize = history.iter().map(|m| m.content.len()).sum::<usize>() + reply.len();
+            eprintln!("{}", metrics.format_footer(server_max_ctx, total_chars));
+        }
+        return Ok(());
+    }
+
+    eprintln!(
+        "[colab] Interactive LLM Chat (100% in-RAM history).\n\
+         [colab] Context:  Max window: {} | Pinned prefix dir: {}\n\
+         [colab] Mentions: Type @file or @folder anywhere (+ Tab to autocomplete)\n\
+         [colab] Keys:     Enter=send | Shift+Enter / Alt+Enter / Ctrl+J / '\\'=newline | Ctrl+V=smart multi-line paste\n\
+         [colab]           Ctrl+A=copy draft/last prompt | 2x Ctrl+A=copy all | Alt+C=copy code/reply | Ctrl+Shift+Del=clear | 2x Ctrl+C=exit\n\
+         [colab] Commands: /ctx, /save [--full] <path>, /pinned, /copy [code|reply|prompt|all], /paste, /attach <path>, /system <text>, /clear, /exit\n",
+        server_max_ctx
+            .map(|m| format!("{} tokens", format_u64_commas(m)))
+            .unwrap_or_else(|| "auto (probing on turn 1)".to_string()),
+        active_preset_dir
+            .as_ref()
+            .map(|p| format!("{} ({} files)", p.display(), pinned_files))
+            .unwrap_or_else(|| "none (optional: .colab/context or --preset-dir)".to_string())
+    );
+
+    let mut rl: Editor<ChatHelper, DefaultHistory> =
+        Editor::new().context("Failed initializing rustyline editor")?;
+    rl.set_helper(Some(ChatHelper {
+        workspace_root: workspace_root.to_path_buf(),
+    }));
+
+    rl.bind_sequence(
+        KeyEvent(KeyCode::Enter, Modifiers::SHIFT),
+        EventHandler::Simple(Cmd::Newline),
+    );
+    rl.bind_sequence(
+        KeyEvent(KeyCode::Enter, Modifiers::ALT),
+        EventHandler::Simple(Cmd::Newline),
+    );
+    rl.bind_sequence(KeyEvent::ctrl('j'), EventHandler::Simple(Cmd::Newline));
+    rl.bind_sequence(
+        KeyEvent(KeyCode::Enter, Modifiers::NONE),
+        EventHandler::Conditional(Box::new(SmartEnterHandler)),
+    );
+    rl.bind_sequence(
+        KeyEvent(KeyCode::Delete, Modifiers::CTRL | Modifiers::SHIFT),
+        EventHandler::Simple(Cmd::Kill(Movement::WholeBuffer)),
+    );
+    rl.bind_sequence(
+        KeyEvent(KeyCode::Delete, Modifiers::ALT),
+        EventHandler::Simple(Cmd::Kill(Movement::WholeBuffer)),
+    );
+    rl.bind_sequence(
+        KeyEvent::ctrl('a'),
+        EventHandler::Conditional(Box::new(SmartCtrlAHandler {
+            shared: Arc::clone(&shared_clip),
+        })),
+    );
+    rl.bind_sequence(
+        KeyEvent::alt('c'),
+        EventHandler::Conditional(Box::new(SmartAltCHandler {
+            shared: Arc::clone(&shared_clip),
+        })),
+    );
+
+    let mut pending_attachment = String::new();
+    let mut last_ctrl_c: Option<Instant> = None;
+
+    loop {
+        let prompt_label = if pending_attachment.is_empty() {
+            "you> ".to_string()
+        } else {
+            format!("you (+{}B attached)> ", pending_attachment.len())
+        };
+
+        match rl.readline(&prompt_label) {
+            Ok(mut line) => {
+                last_ctrl_c = None;
+
+                if line.contains("\\\n") {
+                    line = line.replace("\\\n", "\n");
+                }
+
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+
+                if matches!(trimmed, "/exit" | "/quit") {
+                    break;
+                }
+                if matches!(trimmed, "/ctx" | "/context") {
+                    let _ = rl.add_history_entry(trimmed);
+                    if server_max_ctx.is_none() {
+                        server_max_ctx = fetch_server_max_context(&http, opts.port).await;
+                    }
+                    let report = render_ctx_report(
+                        &history,
+                        server_max_ctx,
+                        active_preset_dir.as_deref(),
+                        pinned_files,
+                        pinned_bytes,
+                        user_system_override.as_deref(),
+                        &ctx_stats,
+                    );
+                    eprintln!("{report}");
+                    continue;
+                }
+                if trimmed == "/pinned" {
+                    let _ = rl.add_history_entry(trimmed);
+                    if let Some(ref pdir) = active_preset_dir {
+                        eprintln!(
+                            "[colab] Pinned preset dir: '{}' — {} file(s), {} bytes (~{} tokens) locked in token-0 KV prefix.",
+                            pdir.display(),
+                            pinned_files,
+                            pinned_bytes,
+                            (pinned_bytes + 3) / 4
+                        );
+                    } else {
+                        eprintln!(
+                            "[colab] No pinned preset directory active. Put UTF-8 files in '.colab/context' or pass --preset-dir <DIR>."
+                        );
+                    }
+                    continue;
+                }
+                if matches!(trimmed, "/clear" | "/reset") {
+                    let _ = rl.add_history_entry(trimmed);
+                    history.retain(|m| m.role == "system");
+                    pending_attachment.clear();
+                    if let Ok(mut st) = shared_clip.lock() {
+                        st.transcript.retain(|t| t.role == "system");
+                        st.last_model_reply = None;
+                        st.last_user_prompt = None;
+                    }
+                    ctx_stats.last_exact_context_tokens = None; eprintln!("[colab] Cleared in-RAM conversation turns (pinned KV prefix preserved).");
+                    continue;
+                }
+                if trimmed == "/copy" || trimmed.starts_with("/copy ") {
+                    let _ = rl.add_history_entry(trimmed);
+                    let arg = trimmed.strip_prefix("/copy").unwrap_or("").trim();
+                    handle_copy_command(arg, &shared_clip);
+                    continue;
+                }
+                if trimmed == "/save" || trimmed.starts_with("/save ") {
+                    let _ = rl.add_history_entry(trimmed);
+                    let arg = trimmed.strip_prefix("/save").unwrap_or("").trim();
+                    handle_save_command(arg, workspace_root, &shared_clip);
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("/system ") {
+                    let _ = rl.add_history_entry(trimmed);
+                    let sys_text = rest.trim().to_string();
+                    user_system_override = if sys_text.is_empty() {
+                        None
+                    } else {
+                        Some(sys_text)
+                    };
+                    history.retain(|m| m.role != "system");
+                    let combined =
+                        compose_system_message(&pinned_block, user_system_override.as_deref());
+                    if let Ok(mut st) = shared_clip.lock() {
+                        st.transcript.retain(|t| t.role != "system");
+                        if let Some(ref c) = combined {
+                            st.transcript.insert(
+                                0,
+                                TranscriptTurn {
+                                    role: "system".to_string(),
+                                    content: c.clone(),
+                                    removed_from_context: false,
+                                },
+                            );
+                        }
+                    }
+                    if let Some(c) = combined {
+                        history.insert(
+                            0,
+                            ChatMessage {
+                                role: "system".to_string(),
+                                content: c,
+                            },
+                        );
+                    }
+                    eprintln!(
+                        "[colab] Updated in-RAM system prompt (pinned KV prefix preserved at index 0)."
+                    );
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("/attach ") {
+                    let _ = rl.add_history_entry(trimmed);
+                    let raw_p = rest.trim().trim_matches('"');
+                    let p = PathBuf::from(raw_p);
+                    match fs::read_to_string(&p) {
+                        Ok(content) => {
+                            let fname = p
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| raw_p.to_string());
+                            pending_attachment.push_str(&format!(
+                                "--- BEGIN FILE: {fname} ---\n{content}\n--- END FILE: {fname} ---\n\n"
+                            ));
+                            eprintln!(
+                                "[colab] Queued '{}' ({} bytes) for your next message.",
+                                fname,
+                                content.len()
+                            );
+                        }
+                        Err(e) => eprintln!("[colab] Could not read '{}': {e}", p.display()),
+                    }
+                    continue;
+                }
+
+                let user_body = if trimmed == "/paste" || trimmed.starts_with("/paste ") {
+                    let first = trimmed
+                        .strip_prefix("/paste")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    match read_explicit_paste_block(&mut rl, first)? {
+                        Some(block) => block,
+                        None => continue,
+                    }
+                } else {
+                    line
+                };
+
+                let _ = rl.add_history_entry(&user_body);
+                if let Ok(mut st) = shared_clip.lock() {
+                    st.last_user_prompt = Some(user_body.clone());
+                }
+
+                let (at_context, at_count, at_bytes) =
+                    expand_at_mentions(&user_body, workspace_root, attach_budget);
+                if at_count > 0 {
+                    eprintln!(
+                        "[colab] Attached {} file(s) ({} bytes) from @mentions.",
+                        at_count, at_bytes
+                    );
+                }
+
+                let mut full_user_msg = String::new();
+                if !pending_attachment.is_empty() {
+                    full_user_msg.push_str(&std::mem::take(&mut pending_attachment));
+                }
+                if !at_context.is_empty() {
+                    full_user_msg.push_str(&at_context);
+                }
+                full_user_msg.push_str(&user_body);
+
+                history.push(ChatMessage {
+                    role: "user".to_string(),
+                    content: full_user_msg.clone(),
+                });
+
+                if server_max_ctx.is_none() {
+                    server_max_ctx = fetch_server_max_context(&http, opts.port).await;
+                }
+                if let Some(max_c) = server_max_ctx {
+                    let (evicted, est_after, ceiling) = auto_trim_history_for_budget(
+                        &mut history,
+                        max_c,
+                        opts.max_tokens,
+                        &mut ctx_stats,
+                    );
+                    if !evicted.is_empty() {
+                        if let Ok(mut st) = shared_clip.lock() {
+                            mark_trimmed_in_transcript(&mut st.transcript, &evicted);
+                        }
+                        eprintln!(
+                            "\x1b[33m[colab] Context exceeded 95% ceiling ({} tok) — auto-trimmed {} oldest message(s) (pinned KV prefix preserved; now ~{} tok).\x1b[0m",
+                            format_u64_commas(ceiling),
+                            evicted.len(),
+                            format_u64_commas(est_after)
+                        );
+                    }
+                }
+
+                if let Some(ref mut guard) = _tunnel_guard {
+                    if let Ok(Some(_)) = guard.try_wait() {
+                        if let Some(sname) = session_name {
+                            eprintln!("[colab] SSH tunnel dropped — reconnecting to '{sname}'...");
+                            if let Ok(proxy_cmd) = ssh::build_proxy_command_line(
+                                sname,
+                                opts.identity.as_deref(),
+                                "cmd",
+                                auth_provider,
+                                config_override,
+                            ) {
+                                if let Ok(mut new_guard) = ssh::spawn_port_forward_ssh(
+                                    &proxy_cmd,
+                                    opts.identity.as_deref(),
+                                    opts.port,
+                                    opts.remote_port,
+                                ) {
+                                    for _ in 0..30 {
+                                        if new_guard.try_wait().ok().flatten().is_some() {
+                                            break;
+                                        }
+                                        if is_llm_healthy(&http, opts.port).await {
+                                            break;
+                                        }
+                                        tokio::time::sleep(Duration::from_millis(300)).await;
+                                    }
+                                    _tunnel_guard = Some(new_guard);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                print!("\nmodel> ");
+                io::stdout().flush()?;
+
+                match stream_completion(
+                    &http,
+                    opts.port,
+                    &history,
+                    opts.max_tokens,
+                    opts.temperature,
+                )
+                .await
+                {
+                    Ok(StreamOutcome::Completed(reply, metrics)) => {
+                        if server_max_ctx.is_none() {
+                            server_max_ctx = fetch_server_max_context(&http, opts.port).await;
+                        }
+                        history.push(ChatMessage {
+                            role: "assistant".to_string(),
+                            content: reply.clone(),
+                        });
+                        ctx_stats.observe_turn(&history, &metrics);
+                        let total_chars: usize = history.iter().map(|m| m.content.len()).sum();
+                        println!();
+                        eprintln!("{}\n", metrics.format_footer(server_max_ctx, total_chars));
+                        if let Ok(mut st) = shared_clip.lock() {
+                            st.last_model_reply = Some(reply.clone());
+                            st.transcript.push(TranscriptTurn {
+                                role: "user".to_string(),
+                                content: full_user_msg,
+                                removed_from_context: false,
+                            });
+                            st.transcript.push(TranscriptTurn {
+                                role: "assistant".to_string(),
+                                content: reply,
+                                removed_from_context: false,
+                            });
+                        }
+                    }
+                    Ok(StreamOutcome::Aborted(partial, _metrics)) => {
+                        history.pop();
+                        eprintln!(
+                            "\n\x1b[33m[removed from model context — aborted via Ctrl+C]\x1b[0m\n"
+                        );
+                        if let Ok(mut st) = shared_clip.lock() {
+                            if !partial.trim().is_empty() {
+                                st.last_model_reply = Some(partial.clone());
+                            }
+                            st.transcript.push(TranscriptTurn {
+                                role: "user".to_string(),
+                                content: full_user_msg,
+                                removed_from_context: true,
+                            });
+                            st.transcript.push(TranscriptTurn {
+                                role: "assistant".to_string(),
+                                content: partial,
+                                removed_from_context: true,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("\n[colab] Inference error: {e}\n");
+                        history.pop();
+                    }
+                }
+            }
+            Err(rustyline::error::ReadlineError::Interrupted) => {
+                let now = Instant::now();
+                if let Some(prev) = last_ctrl_c {
+                    if now.duration_since(prev) <= Duration::from_millis(1500) {
+                        eprintln!("[colab] Exiting chat (RAM history cleared).");
+                        break;
+                    }
+                }
+                last_ctrl_c = Some(now);
+                eprintln!("^C (press Ctrl+C again within 1.5s to exit, or keep typing)");
+            }
+            Err(rustyline::error::ReadlineError::Eof) => {
+                break;
+            }
+            Err(e) => {
+                bail!("Readline error: {e}");
+            }
+        }
+    }
+
+    history.clear();
+    if let Ok(mut st) = shared_clip.lock() {
+        st.transcript.clear();
+        st.last_model_reply = None;
+        st.last_user_prompt = None;
+    }
+    Ok(())
+}
+
+async fn stream_completion(
+    http: &Client,
+    port: u16,
+    messages: &[ChatMessage],
+    max_tokens: i64,
+    temperature: f64,
+) -> Result<StreamOutcome> {
+    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let body = json!({
+        "messages": messages,
+        "stream": true,
+        "cache_prompt": true,
+        "timings_per_token": true,
+        "stream_options": { "include_usage": true },
+        "n_predict": max_tokens,
+        "temperature": temperature,
+    });
+
+    let started = Instant::now();
+    let mut metrics = TurnMetrics::default();
+
+    let resp = tokio::select! {
+        res = http.post(&url).json(&body).send() => {
+            res.context("Failed sending request to local inference tunnel")?
+        }
+        _ = tokio::signal::ctrl_c() => {
+            metrics.elapsed_secs = started.elapsed().as_secs_f64();
+            return Ok(StreamOutcome::Aborted(String::new(), metrics));
+        }
+    };
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let err_text = resp.text().await.unwrap_or_default();
+        bail!("Inference server HTTP {status}: {err_text}");
+    }
+
+    let mut stream = resp.bytes_stream();
+    let mut sse_buf = String::new();
+    let mut assistant_reply = String::new();
+    let mut first_token_at: Option<Instant> = None;
+
+    loop {
+        let maybe_chunk = tokio::select! {
+            biased;
+            _ = tokio::signal::ctrl_c() => {
+                metrics.elapsed_secs = first_token_at.unwrap_or(started).elapsed().as_secs_f64();
+                return Ok(StreamOutcome::Aborted(assistant_reply, metrics));
+            }
+            chunk = stream.next() => chunk,
+        };
+
+        let Some(chunk) = maybe_chunk else {
+            break;
+        };
+
+        let bytes = chunk.context("Stream read interrupted")?;
+        sse_buf.push_str(&String::from_utf8_lossy(&bytes));
+
+        while let Some(nl_pos) = sse_buf.find('\n') {
+            let line = sse_buf[..nl_pos].trim().to_string();
+            sse_buf.drain(..=nl_pos);
+
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(data) = line.strip_prefix("data:") {
+                let payload = data.trim();
+                if payload == "[DONE]" {
+                    metrics.elapsed_secs = first_token_at.unwrap_or(started).elapsed().as_secs_f64();
+                    return Ok(StreamOutcome::Completed(assistant_reply, metrics));
+                }
+                if let Ok(val) = serde_json::from_str::<Value>(payload) {
+                    metrics.ingest_sse_json(&val);
+                    if let Some(tok) = val
+                        .pointer("/choices/0/delta/content")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| {
+                            val.pointer("/choices/0/message/content")
+                                .and_then(|v| v.as_str())
+                        })
+                    {
+                        if !tok.is_empty() {
+                            if first_token_at.is_none() {
+                                first_token_at = Some(Instant::now());
+                            }
+                            metrics.emitted_chunks += 1;
+                            print!("{tok}");
+                            io::stdout().flush()?;
+                            assistant_reply.push_str(tok);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    metrics.elapsed_secs = first_token_at.unwrap_or(started).elapsed().as_secs_f64();
+    Ok(StreamOutcome::Completed(assistant_reply, metrics))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustyline::history::DefaultHistory;
+    use tempfile::tempdir;
+
+    #[test]
+    fn expand_at_mentions_resolves_single_and_quoted_files_while_ignoring_decorators() {
+        let dir = tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        let docs_dir = dir.path().join("my docs");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&docs_dir).unwrap();
+
+        fs::write(src_dir.join("lib.rs"), "pub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
+        fs::write(docs_dir.join("spec.md"), "# Architecture Spec\nClean prefix.").unwrap();
+
+        let prompt = "Check @router.post decorator, compare @src/lib.rs with @\"my docs/spec.md\", and ignore user@example.com.";
+        let (expanded, count, bytes) = expand_at_mentions(prompt, dir.path(), 32 * 1024);
+
+        assert_eq!(count, 2);
+        assert!(bytes > 0);
+        assert!(expanded.contains("--- BEGIN FILE: src/lib.rs ---"));
+        assert!(expanded.contains("pub fn add(a: i32, b: i32)"));
+        assert!(expanded.contains("--- BEGIN FILE: my docs/spec.md ---"));
+        assert!(expanded.contains("# Architecture Spec"));
+        assert!(!expanded.contains("router.post"));
+        assert!(!expanded.contains("example.com"));
+    }
+
+    #[test]
+    fn expand_at_mentions_filters_ignored_dirs_lockfiles_and_binaries() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path();
+
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(ws.join("target").join("debug")).unwrap();
+        fs::create_dir_all(ws.join(".git")).unwrap();
+        fs::create_dir_all(ws.join("node_modules").join("pkg")).unwrap();
+
+        fs::write(ws.join("src").join("clean.rs"), "fn main() {}\n").unwrap();
+        fs::write(ws.join("src").join("blob.bin"), b"ELF\x00\x01\x02binary").unwrap();
+        fs::write(ws.join("Cargo.lock"), "[[package]]\nname = \"ignored\"\n").unwrap();
+        fs::write(ws.join("target").join("debug").join("build.rs"), "// ignored target").unwrap();
+        fs::write(ws.join(".git").join("config"), "[core]").unwrap();
+        fs::write(ws.join("node_modules").join("pkg").join("index.js"), "module.exports = {}").unwrap();
+
+        let (expanded, count, _bytes) = expand_at_mentions("Audit @.", ws, 32 * 1024);
+
+        assert_eq!(count, 1, "only src/clean.rs should pass directory/file/binary filters");
+        assert!(expanded.contains("src/clean.rs"));
+        assert!(!expanded.contains("blob.bin"));
+        assert!(!expanded.contains("Cargo.lock"));
+        assert!(!expanded.contains("ignored target"));
+        assert!(!expanded.contains("[core]"));
+        assert!(!expanded.contains("module.exports"));
+    }
+
+    #[test]
+    fn expand_at_mentions_enforces_strict_byte_budget_cap() {
+        let dir = tempdir().unwrap();
+        let sub = dir.path().join("pkg");
+        fs::create_dir_all(&sub).unwrap();
+
+        // Alphabetical order: a_small.txt (20B) fits in 64B budget; b_huge.txt (200B) exceeds remaining budget
+        fs::write(sub.join("a_small.txt"), "12345678901234567890").unwrap();
+        fs::write(sub.join("b_huge.txt"), "X".repeat(200)).unwrap();
+
+        let (expanded, count, bytes) = expand_at_mentions("Inspect @pkg", dir.path(), 64);
+
+        assert_eq!(count, 1);
+        assert_eq!(bytes, 20);
+        assert!(expanded.contains("pkg/a_small.txt"));
+        assert!(!expanded.contains("pkg/b_huge.txt"));
+    }
+
+    #[test]
+    fn pinned_prefix_loads_deterministically_and_preserves_index_zero_with_system_prompt() {
+        let dir = tempdir().unwrap();
+        let ctx_dir = dir.path().join(".colab").join("context");
+        fs::create_dir_all(&ctx_dir).unwrap();
+
+        fs::write(ctx_dir.join("02_rules.md"), "Rule B").unwrap();
+        fs::write(ctx_dir.join("01_arch.md"), "Arch A").unwrap();
+
+        let resolved = resolve_preset_dir(None, dir.path());
+        assert_eq!(resolved.as_deref(), Some(ctx_dir.as_path()));
+
+        let (block, files, bytes) = load_pinned_prefix_context(&ctx_dir, 16 * 1024).unwrap();
+        assert_eq!(files, 2);
+        assert_eq!(bytes, 12);
+
+        let pos_a = block.find("01_arch.md").unwrap();
+        let pos_b = block.find("02_rules.md").unwrap();
+        assert!(pos_a < pos_b, "pinned files must stay sorted for deterministic token-0 KV caching");
+
+        let combined = compose_system_message(&block, Some("Reply concisely in Rust.")).unwrap();
+        assert!(
+            combined.starts_with("Pinned workspace reference files"),
+            "pinned KV prefix must remain at byte 0 even when /system is updated"
+        );
+        assert!(combined.ends_with("Reply concisely in Rust."));
+    }
+
+    #[test]
+    fn public_clone_fallback_skips_missing_preset_and_bootstrap_cleanly() {
+        let isolated = tempdir().unwrap();
+        let sub = isolated.path().join("project");
+        fs::create_dir_all(&sub).unwrap();
+
+        let prev_env = std::env::var_os("COLAB_PRESET_DIR"); std::env::remove_var("COLAB_PRESET_DIR"); assert!(resolve_preset_dir(None, &sub).is_none()); if let Some(v) = prev_env { std::env::set_var("COLAB_PRESET_DIR", v); }
+        let (block, count, bytes) =
+            load_pinned_prefix_context(&sub.join("nonexistent"), 16 * 1024).unwrap();
+        assert!(block.is_empty());
+        assert_eq!(count, 0);
+        assert_eq!(bytes, 0);
+
+        // Explicit session name bypasses bootstrap immediately
+        assert_eq!(
+            pick_or_bootstrap_session(&[], Some("my-gpu"), &sub).unwrap(),
+            Some("my-gpu".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_last_fenced_code_block_and_aborted_transcript_formatting() {
+        let reply = "First block:\n```toml\n[package]\nname = \"demo\"\n```\nUpdated:\n```rust\nfn ok() -> bool {\n    true\n}\n```\nDone.";
+        let extracted = extract_last_fenced_code_block(reply).unwrap();
+        assert_eq!(extracted, "fn ok() -> bool {\n    true\n}");
+        assert!(extract_last_fenced_code_block("Plain prose without fences").is_none());
+
+        let mut clip = SharedClipboardState::default();
+        clip.transcript.push(TranscriptTurn {
+            role: "user".to_string(),
+            content: "Write parser".to_string(),
+            removed_from_context: true,
+        });
+        clip.transcript.push(TranscriptTurn {
+            role: "assistant".to_string(),
+            content: "Partial output...".to_string(),
+            removed_from_context: true,
+        });
+        clip.transcript.push(TranscriptTurn {
+            role: "user".to_string(),
+            content: "Write compact parser".to_string(),
+            removed_from_context: false,
+        });
+
+        let formatted = clip.format_full_transcript();
+        assert!(formatted.contains("## User [removed from model context]\nWrite parser"));
+        assert!(formatted.contains("## Assistant [removed from model context]\nPartial output..."));
+        assert!(formatted.contains("## User\nWrite compact parser"));
+    }
+
+    #[test]
+    fn tab_completer_suggests_at_mentions_and_slash_commands() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::create_dir_all(dir.path().join("target")).unwrap();
+        fs::write(dir.path().join("src").join("chat.rs"), "// chat").unwrap();
+        fs::write(dir.path().join("Cargo.toml"), "[package]").unwrap();
+        fs::write(dir.path().join("Cargo.lock"), "# ignored lock").unwrap();
+
+        let helper = ChatHelper {
+            workspace_root: dir.path().to_path_buf(),
+        };
+        let hist = DefaultHistory::new();
+        let ctx = rustyline::Context::new(&hist);
+
+        let (start, slash_hits) = helper.complete("/pi", 3, &ctx).unwrap();
+        assert_eq!(start, 0);
+        assert!(slash_hits.iter().any(|p| p.replacement == "/pinned"));
+
+        let line = "Explain @";
+        let (at_pos, root_hits) = helper.complete(line, line.len(), &ctx).unwrap();
+        assert_eq!(at_pos, 8);
+        assert!(root_hits.iter().any(|p| p.replacement == "@src/"));
+        assert!(root_hits.iter().any(|p| p.replacement == "@Cargo.toml"));
+        assert!(!root_hits.iter().any(|p| p.replacement.contains("target")));
+        assert!(!root_hits.iter().any(|p| p.replacement.contains("Cargo.lock")));
+    }
+
+    #[test]
+    fn metrics_parses_llama_timings_props_and_formats_context_footer() {
+        let props = json!({
+            "total_slots": 1,
+            "default_generation_settings": {
+                "n_ctx": 24576
+            }
+        });
+        assert_eq!(parse_max_ctx_from_props_or_slots(&props), Some(24576));
+
+        let multi_slot_props = json!({
+            "total_slots": 2,
+            "n_ctx": 49152
+        });
+        assert_eq!(parse_max_ctx_from_props_or_slots(&multi_slot_props), Some(24576));
+
+        let sse_chunk = json!({
+            "choices": [{ "delta": {}, "finish_reason": "stop" }],
+            "timings": {
+                "cache_n": 4200,
+                "prompt_n": 612,
+                "prompt_per_second": 1480.4,
+                "predicted_n": 318,
+                "predicted_per_second": 42.63
+            }
+        });
+
+        let mut metrics = TurnMetrics::default();
+        metrics.ingest_sse_json(&sse_chunk);
+        assert_eq!(metrics.current_context_tokens(0), 4200 + 612 + 318);
+
+        let footer = metrics.format_footer(Some(24576), 0);
+        assert!(footer.contains("ctx: 5,130 / 24,576 (20.9%)"));
+        assert!(footer.contains("cache: 4,200 hit + 612 new @ 1480 tok/s"));
+        assert!(footer.contains("gen: 318 tok @ 42.6 tok/s"));
+        assert!(footer.starts_with("\x1b[2m"), "under 75% should render dim");
+
+        // Near-limit (>= 90%) switches ANSI color to red warning
+        let near_full = metrics.format_footer(Some(5400), 0);
+        assert!(near_full.starts_with("\x1b[31m"));
+    }
+
+    #[test]
+    fn auto_trim_evicts_oldest_pairs_above_95_pct_while_preserving_pinned_system_and_latest_turn() {
+        let mut stats = ContextStats::default();
+        let mut history = vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: "PINNED_KV_PREFIX_RULES ".repeat(20),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: "Old turn 1 question ".repeat(40),
+            },
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: "Old turn 1 answer ".repeat(40),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: "Old turn 2 question ".repeat(40),
+            },
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: "Old turn 2 answer ".repeat(40),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: "Newest coding prompt that must stay".to_string(),
+            },
+        ];
+
+        let mut transcript: Vec<TranscriptTurn> = history
+            .iter()
+            .map(|m| TranscriptTurn {
+                role: m.role.clone(),
+                content: m.content.clone(),
+                removed_from_context: false,
+            })
+            .collect();
+
+        // Set tight 1,000-token max_ctx so 95% ceiling (950) minus headroom forces eviction of oldest turns
+        let (evicted, est_after, ceiling) =
+            auto_trim_history_for_budget(&mut history, 1000, 128, &mut stats);
+
+        assert_eq!(ceiling, 950);
+        assert!(!evicted.is_empty(), "oldest turns should be evicted above 95% budget");
+        assert!(est_after <= 950);
+        assert_eq!(history[0].role, "system", "index-0 pinned KV system prompt must never be evicted");
+        assert!(history[0].content.starts_with("PINNED_KV_PREFIX_RULES"));
+        assert_eq!(
+            history.last().unwrap().content,
+            "Newest coding prompt that must stay",
+            "latest user prompt must never be evicted"
+        );
+
+        mark_trimmed_in_transcript(&mut transcript, &evicted);
+        assert!(!transcript[0].removed_from_context, "system prompt stays active in transcript");
+        assert!(transcript[1].removed_from_context, "evicted turn 1 user marked removed in transcript");
+        assert!(transcript[2].removed_from_context, "evicted turn 1 reply marked removed in transcript");
+
+        let report = render_ctx_report(
+            &history,
+            Some(1000),
+            Some(Path::new(".colab/context")),
+            2,
+            460,
+            Some("Concise Rust"),
+            &stats,
+        );
+        assert!(report.contains("Context Window Breakdown:"));
+        assert!(report.contains("Auto-trim:   95.0% ceiling (950 tok)"));
+        assert!(report.contains("Pinned KV:"));
+        assert!(report.contains("Chat turns:"));
+    }
+}

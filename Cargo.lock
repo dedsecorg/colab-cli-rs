@@ -237,12 +237,13 @@ dependencies = [
 
 [[package]]
 name = "colab-cli"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "chrono",
  "clap",
+ "clipboard-win",
  "crossterm",
  "dirs",
  "fs2",
@@ -264,6 +265,7 @@ dependencies = [
  "urlencoding",
  "uuid",
  "which",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

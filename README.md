@@ -83,3 +83,39 @@ The release workflow targets Windows x64.
 ## License
 
 An unofficial Rust port of [Google Colab CLI](https://github.com/googlecolab/google-colab-cli). Licensed under [Apache 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.
+
+### Interactive LLM Chat (`colab chat`)
+
+Stream multi-turn completions directly from an OpenAI-compatible inference server (such as llama-server, vLLM, or sglang) running on a Colab GPU runtime or local loopback port. Conversation history is kept **100% in RAM** and cleared automatically on exit - nothing is written to disk unless you explicitly run /save.
+
+```powershell
+# Interactive session selector + automatic background SSH port-forward (127.0.0.1:9931)
+colab chat
+
+# Connect to a specific Colab session and custom remote loopback port
+colab chat -s my-gpu --remote-port 8080 --temperature 0.2
+
+# Single-shot streamed query with inline @file context expansion
+colab chat -p "Review error handling in @src/ssh.rs and suggest improvements"
+```
+
+#### Context Pinning & Inline @ Mentions
+- **Inline @file & @folder Mentions (Tab Autocomplete):** Reference local files or directories anywhere in a message (e.g., Compare @src/client.rs with @src/runtime.rs or Summarize @src/). Press Tab after @ to autocomplete paths. Directory expansion automatically skips .git, target, node_modules, lockfiles, symlinks, and binary files while enforcing a per-turn byte cap (--max-attach-bytes, default 32768).
+- **Pinned KV-Prefix Directory (.colab/context or --preset-dir <DIR>):** If .colab/context exists in your workspace (up to 16 KiB of UTF-8 reference files), colab chat loads its files in deterministic sorted order at token 0 of the system message so prefix-caching servers (cache_prompt: true) reuse precomputed GPU KV tensors across turns with zero re-prefill latency. Pass --no-preset to disable.
+
+#### Keyboard Shortcuts & Slash Commands
+
+| Key / Command | Action |
+| :--- | :--- |
+| Enter | Send prompt (auto-detects multi-line Ctrl+V clipboard paste bursts and inserts newlines instead of submitting line-by-line) |
+| Shift+Enter / Alt+Enter / Ctrl+J / trailing \ | Insert a newline inside the unified multi-line prompt buffer |
+| Tab | Autocomplete @file / @folder paths and /slash commands |
+| Ctrl+Shift+Delete (or Alt+Delete) | Clear the entire multi-line prompt draft |
+| Ctrl+A (single / double tap) | Single tap copies current prompt draft (or last sent prompt when empty); double tap copies the full Markdown session transcript |
+| Alt+C (single / double tap) | Single tap copies the last fenced code block (or full reply); double tap copies the full last reply |
+| Ctrl+C (during streaming) | Abort generation immediately; keeps partial text visible in transcript marked [removed from model context] while dropping it from active model context |
+| 2x Ctrl+C (at prompt, <= 1.5s) | Exit chat, wipe in-RAM history, and close the background SSH tunnel |
+| /save [--full] <path> | Write the last fenced code block (or --full reply) to <path> |
+| /copy [code\|reply\|prompt\|all] | Copy last code block, last reply, last prompt, or full transcript to clipboard |
+| /ctx | Show live context window bar, token breakdown (Pinned KV vs System vs Chat turns), and auto-trim stats |
+| /pinned / /system <text> / /clear | Inspect pinned KV-prefix stats, update system prompt (preserving token-0 prefix), or reset conversation turns |

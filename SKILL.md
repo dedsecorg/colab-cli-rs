@@ -83,3 +83,15 @@ by running `uv tool install google-colab-cli` or `pip install google-colab-cli`.
 ## Recovery
 - "Session not found" / 404 / 401 on exec: the backend pruned the VM. `colab exec`/`repl` detect this and clean up local state automatically — run `colab sessions` and re-create with `colab new`.
 - Execution timeout or wedged kernel: `colab restart-kernel -s <name>` (keeps the VM, resets the kernel), or `colab stop` then `colab new`.
+
+## Interactive & One-Shot LLM Chat (`colab chat`)
+
+Use colab chat to talk to an OpenAI-compatible server (/health + /v1/chat/completions, e.g., llama-server or vLLM) listening on loopback inside a Colab session or locally:
+
+- **Auto-Tunneling:** If 127.0.0.1:<port> (default 9931) is not already reachable locally, colab chat selects an active Colab session, spawns a managed OpenSSH ProxyCommand loopback forward (127.0.0.1:<port> -> 127.0.0.1:<remote-port>), waits for /health, and tears the tunnel down automatically on exit.
+- **Non-Interactive / Agent Use (-p):** Run colab chat -s <session> -p "Analyze @src/main.rs" for single-turn streamed output to stdout (diagnostics print to stderr).
+- **Context Controls:**
+  - Inline @path/to/file and @path/to/dir tokens expand UTF-8 workspace files automatically up to --max-attach-bytes (32768 default), skipping build artifacts, .git, lockfiles, and binaries.
+  - Place project rules or architecture notes in .colab/context/ (or pass --preset-dir <DIR>) to pin up to 16 KiB at token 0 for GPU KV-cache reuse across turns (--no-preset disables).
+- **Automatic 95% Context Guard & /ctx:** Queries live server max_ctx (/props, /slots, or /v1/models), prints per-turn local KV cache hit & tok/s metrics on stderr, lets you inspect pinned vs. conversation token usage via /ctx, and auto-trims oldest non-system turn pairs above 95% saturation while keeping token-0 pinned context intact.
+- **Zero Disk Footprint:** All multi-turn state stays strictly in RAM; use /save <path> (or /save --full <path>) inside the REPL when writing generated code to disk.

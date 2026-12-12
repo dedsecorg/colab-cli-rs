@@ -1,4 +1,5 @@
 mod auth;
+mod chat;
 mod client;
 mod runtime;
 mod ssh;
@@ -176,6 +177,42 @@ enum Commands {
         script: PathBuf,
         #[arg(allow_hyphen_values = true)]
         script_args: Vec<String>,
+    },
+    /// Interactive streaming chat with a Colab-hosted or local OpenAI-compatible LLM
+    Chat {
+        /// Session name (if omitted, shows an interactive session selector)
+        #[arg(short = 's', long)]
+        session: Option<String>,
+        /// Optional SSH private key path for auto-tunneling
+        #[arg(short = 'i', long)]
+        identity: Option<String>,
+        /// Local forwarded port for the OpenAI-compatible server
+        #[arg(long, default_value_t = 9931)]
+        port: u16,
+        /// Remote loopback port on the Colab VM
+        #[arg(long, default_value_t = 9931)]
+        remote_port: u16,
+        /// Optional in-RAM system prompt
+        #[arg(long)]
+        system: Option<String>,
+        /// Run a single streamed prompt and exit instead of entering the REPL
+        #[arg(short = 'p', long)]
+        prompt: Option<String>,
+        /// Max tokens to generate (-1 for unlimited up to context window)
+        #[arg(long, default_value_t = -1, allow_negative_numbers = true)]
+        max_tokens: i64,
+        /// Sampling temperature
+        #[arg(long, default_value_t = 0.2)]
+        temperature: f64,
+        /// Pinned KV-prefix context directory (defaults to .colab/context if present)
+        #[arg(long)]
+        preset_dir: Option<PathBuf>,
+        /// Disable automatic loading of pinned preset directory
+        #[arg(long)]
+        no_preset: bool,
+        /// Max bytes per turn for @file / @folder expansion
+        #[arg(long, default_value_t = 65536)]
+        max_attach_bytes: usize,
     },
     /// Connect to a Colab runtime via SSH (or run as OpenSSH ProxyCommand)
     #[command(trailing_var_arg = true)]
@@ -2051,6 +2088,62 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
             }
             std::process::exit(exit_code);
         }
+        Commands::Chat {
+            session,
+            identity,
+            port,
+            remote_port,
+            system,
+            prompt,
+            max_tokens,
+            temperature,
+            preset_dir,
+            no_preset,
+            max_attach_bytes,
+        } => {
+            let mut active: Vec<SessionState> = ctx.store.list().into_values().collect();
+            active.sort_by(|a, b| a.name.cmp(&b.name));
+
+            let mut refreshed = Vec::new();
+            for s in active {
+                if let Ok(Some(fresh)) = ctx.get_fresh_session(&s.name, false).await {
+                    refreshed.push(fresh);
+                }
+            }
+
+            let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let chosen = chat::pick_or_bootstrap_session(
+                &refreshed,
+                session.as_deref(),
+                &workspace_root,
+            )?;
+
+            if let Some(ref sname) = chosen {
+                if let Ok(Some(fresh)) = ctx.get_fresh_session(sname, false).await {
+                    ssh::kill_stale_sshd(ctx.http.clone(), &fresh).await;
+                }
+            }
+
+            chat::run_chat(
+                chat::ChatOptions {
+                    identity,
+                    port,
+                    remote_port,
+                    system,
+                    prompt,
+                    max_tokens,
+                    temperature,
+                    preset_dir,
+                    no_preset,
+                    max_attach_bytes,
+                },
+                chosen.as_deref(),
+                ctx.auth_provider,
+                ctx.config_override.as_deref(),
+                &workspace_root,
+            )
+            .await?;
+        }
     }
 
     Ok(())
@@ -2164,6 +2257,57 @@ mod flag_tests {
             let output = dir.path().join(format!("history.{ext}"));
             export_history(&[], "test", &output).unwrap();
             assert!(output.is_file());
+        }
+    }
+
+    #[test]
+    fn chat_cli_flags_parse_cleanly() {
+        let parsed = Cli::try_parse_from([
+            "colab",
+            "chat",
+            "-s",
+            "llm-vm",
+            "--port",
+            "9931",
+            "--remote-port",
+            "8080",
+            "--max-tokens",
+            "-1",
+            "--temperature",
+            "0.15",
+            "--preset-dir",
+            ".colab/context",
+            "--max-attach-bytes",
+            "65536",
+            "-p",
+            "Review @src/main.rs",
+        ])
+        .expect("colab chat flags should parse");
+
+        match parsed.command {
+            Commands::Chat {
+                session,
+                port,
+                remote_port,
+                max_tokens,
+                temperature,
+                preset_dir,
+                no_preset,
+                max_attach_bytes,
+                prompt,
+                ..
+            } => {
+                assert_eq!(session.as_deref(), Some("llm-vm"));
+                assert_eq!(port, 9931);
+                assert_eq!(remote_port, 8080);
+                assert_eq!(max_tokens, -1);
+                assert!((temperature - 0.15).abs() < f64::EPSILON);
+                assert_eq!(preset_dir, Some(PathBuf::from(".colab/context")));
+                assert!(!no_preset);
+                assert_eq!(max_attach_bytes, 65536);
+                assert_eq!(prompt.as_deref(), Some("Review @src/main.rs"));
+            }
+            _ => panic!("expected Commands::Chat variant"),
         }
     }
 }
