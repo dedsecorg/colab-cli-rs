@@ -68,6 +68,9 @@ struct SharedClipboardState {
     last_user_prompt: Option<String>,
     last_model_reply: Option<String>,
     transcript: Vec<TranscriptTurn>,
+    workspace_root: PathBuf,
+    user_system_override: Option<String>,
+    last_saved_transcript_len: usize,
 }
 
 impl SharedClipboardState {
@@ -497,10 +500,16 @@ impl Completer for ChatHelper {
                 "/copy prompt",
                 "/copy reply",
                 "/ctx",
+                "/endpoint ",
                 "/exit",
+                "/history",
                 "/paste",
                 "/pinned",
+                "/resume ",
+                "/retry",
                 "/save ",
+                "/transcript",
+                "/transcript ",
                 "/system ",
             ];
             let matches: Vec<Pair> = cmds
@@ -771,6 +780,330 @@ impl ConditionalEventHandler for SmartAltCHandler {
     }
 }
 
+/// Normalizes a user-supplied endpoint (`8080`, `127.0.0.1:8080`, `http://localhost:11434/v1`)
+/// into a clean base URL without a trailing `/v1` or trailing slash.
+fn normalize_endpoint_base_url(raw: &str) -> Result<String> {
+    let t = raw.trim().trim_end_matches('/');
+    if t.is_empty() {
+        bail!("Endpoint cannot be empty. Example: /endpoint 127.0.0.1:8080");
+    }
+    let with_scheme = if let Ok(port_only) = t.parse::<u16>() {
+        format!("http://127.0.0.1:{port_only}")
+    } else if t.starts_with("http://") || t.starts_with("https://") {
+        t.to_string()
+    } else {
+        format!("http://{t}")
+    };
+    let cleaned = with_scheme
+        .trim_end_matches('/')
+        .strip_suffix("/v1/chat/completions")
+        .or_else(|| with_scheme.trim_end_matches('/').strip_suffix("/v1"))
+        .unwrap_or(with_scheme.trim_end_matches('/'))
+        .to_string();
+
+    if !cleaned.contains("://") {
+        bail!("Invalid endpoint URL '{raw}'.");
+    }
+    Ok(cleaned)
+}
+
+/// Resolves a transcript target (`None` / `"latest"`, bare name `"refactor"`, or explicit path)
+/// inside `<workspace_root>/.colab/transcripts/`.
+fn resolve_transcript_path(workspace_root: &Path, arg: Option<&str>) -> PathBuf {
+    let base_dir = workspace_root.join(".colab").join("transcripts");
+    let raw = arg.map(str::trim).unwrap_or("");
+    if raw.is_empty() || raw.eq_ignore_ascii_case("latest") {
+        return base_dir.join("latest.md");
+    }
+    let trimmed = raw.trim_matches('"');
+    let p = PathBuf::from(trimmed);
+    if p.is_absolute() || trimmed.contains('/') || trimmed.contains('\\') {
+        let mut full = if p.is_absolute() {
+            p
+        } else {
+            workspace_root.join(p)
+        };
+        if full.extension().is_none() {
+            full.set_extension("md");
+        }
+        full
+    } else {
+        let fname = if trimmed.ends_with(".md") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}.md")
+        };
+        base_dir.join(fname)
+    }
+}
+
+#[derive(Default)]
+struct LoadedTranscript {
+    user_system_override: Option<String>,
+    active_messages: Vec<ChatMessage>,
+    transcript_turns: Vec<TranscriptTurn>,
+}
+
+/// Serializes the session into human-readable, losslessly resumable Markdown.
+/// Stores only the user's custom `/system` override (never duplicating `.colab/context`, which reloads fresh at index 0).
+fn serialize_resumable_transcript(
+    turns: &[TranscriptTurn],
+    user_system_override: Option<&str>,
+) -> String {
+    let mut out = String::from("# colab chat transcript\n\n");
+
+    if let Some(sys) = user_system_override.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str("<!-- colab-turn: role=system active=true -->\n");
+        out.push_str("## System\n");
+        out.push_str(sys);
+        out.push_str("\n\n");
+    }
+
+    for turn in turns {
+        if turn.role == "system" {
+            continue;
+        }
+        let active = !turn.removed_from_context;
+        let heading = match (turn.role.as_str(), active) {
+            ("user", true) => "## User",
+            ("user", false) => "## User [removed from model context]",
+            ("assistant", true) => "## Assistant",
+            ("assistant", false) => "## Assistant [removed from model context]",
+            (other, true) => other,
+            (other, false) => other,
+        };
+        out.push_str(&format!(
+            "<!-- colab-turn: role={} active={} -->\n{}\n{}\n\n",
+            turn.role, active, heading, turn.content
+        ));
+    }
+
+    out.trim_end().to_string() + "\n"
+}
+
+/// Parses a structured Markdown transcript saved by `Alt+S` / `/transcript` (also supporting plain `## User` / `## Assistant` headings).
+fn parse_resumable_transcript(markdown: &str) -> Result<LoadedTranscript> {
+    let mut loaded = LoadedTranscript::default();
+    let mut cur_role: Option<String> = None;
+    let mut cur_active = true;
+    let mut cur_lines: Vec<&str> = Vec::new();
+    let mut skip_next_heading = false;
+
+    let flush_turn = |role: Option<String>,
+                      active: bool,
+                      lines: &mut Vec<&str>,
+                      dest: &mut LoadedTranscript| {
+        let Some(r) = role else {
+            lines.clear();
+            return;
+        };
+        let body = lines.join("\n").trim_matches('\n').to_string();
+        lines.clear();
+        if body.is_empty() && r != "assistant" {
+            return;
+        }
+        if r == "system" {
+            if active && !body.trim().is_empty() {
+                dest.user_system_override = Some(body);
+            }
+            return;
+        }
+        dest.transcript_turns.push(TranscriptTurn {
+            role: r.clone(),
+            content: body.clone(),
+            removed_from_context: !active,
+        });
+        if active {
+            dest.active_messages.push(ChatMessage {
+                role: r,
+                content: body,
+            });
+        }
+    };
+
+    for raw_line in markdown.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(meta) = trimmed
+            .strip_prefix("<!-- colab-turn:")
+            .and_then(|s| s.strip_suffix("-->"))
+        {
+            flush_turn(cur_role.take(), cur_active, &mut cur_lines, &mut loaded);
+            let mut role_val = None;
+            let mut active_val = true;
+            for part in meta.split_whitespace() {
+                if let Some(r) = part.strip_prefix("role=") {
+                    role_val = Some(r.to_string());
+                } else if let Some(a) = part.strip_prefix("active=") {
+                    active_val = a != "false";
+                }
+            }
+            cur_role = role_val;
+            cur_active = active_val;
+            skip_next_heading = true;
+            continue;
+        }
+
+        if skip_next_heading {
+            skip_next_heading = false;
+            if trimmed.starts_with("## ") {
+                continue;
+            }
+        }
+
+        if cur_role.is_none() || !markdown.contains("<!-- colab-turn:") {
+            if trimmed == "## User" || trimmed == "## User [removed from model context]" {
+                flush_turn(cur_role.take(), cur_active, &mut cur_lines, &mut loaded);
+                cur_role = Some("user".to_string());
+                cur_active = !trimmed.contains("[removed from model context]");
+                continue;
+            } else if trimmed == "## Assistant"
+                || trimmed == "## Assistant [removed from model context]"
+            {
+                flush_turn(cur_role.take(), cur_active, &mut cur_lines, &mut loaded);
+                cur_role = Some("assistant".to_string());
+                cur_active = !trimmed.contains("[removed from model context]");
+                continue;
+            } else if trimmed == "## System" && !markdown.contains("<!-- colab-turn:") {
+                flush_turn(cur_role.take(), cur_active, &mut cur_lines, &mut loaded);
+                cur_role = Some("system".to_string());
+                cur_active = true;
+                continue;
+            }
+        }
+
+        if cur_role.is_some() {
+            cur_lines.push(raw_line);
+        }
+    }
+    flush_turn(cur_role.take(), cur_active, &mut cur_lines, &mut loaded);
+
+    Ok(loaded)
+}
+
+fn save_transcript_from_shared(
+    st: &mut SharedClipboardState,
+    arg: Option<&str>,
+) -> Result<(PathBuf, usize, usize)> {
+    let non_sys_count = st.transcript.iter().filter(|t| t.role != "system").count();
+    if non_sys_count == 0 && st.user_system_override.is_none() {
+        bail!("Chat history is empty — nothing to save yet.");
+    }
+    let dst = resolve_transcript_path(&st.workspace_root, arg);
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let payload =
+        serialize_resumable_transcript(&st.transcript, st.user_system_override.as_deref());
+    fs::write(&dst, &payload)?;
+
+    let latest = resolve_transcript_path(&st.workspace_root, None);
+    if dst != latest {
+        let _ = fs::write(&latest, &payload);
+    }
+
+    st.last_saved_transcript_len = st.transcript.len();
+    Ok((dst, non_sys_count, payload.len()))
+}
+
+struct SmartAltSHandler {
+    shared: Arc<Mutex<SharedClipboardState>>,
+}
+
+impl ConditionalEventHandler for SmartAltSHandler {
+    fn handle(
+        &self,
+        _evt: &Event,
+        _n: RepeatCount,
+        _positive: bool,
+        _ctx: &EventContext<'_>,
+    ) -> Option<Cmd> {
+        if let Ok(mut st) = self.shared.lock() {
+            match save_transcript_from_shared(&mut st, None) {
+                Ok((dst, turns, bytes)) => notify_clipboard(&format!(
+                    "Saved resumable transcript ({} msg(s), {} bytes) -> {} (resume with `colab chat --resume`)",
+                    turns,
+                    bytes,
+                    dst.display()
+                )),
+                Err(e) => notify_clipboard(&format!("{e}")),
+            }
+        }
+        Some(Cmd::Repaint)
+    }
+}
+
+/// Separates prepended `--- BEGIN FILE: ... ---` attachment blocks from the user's actual typed prompt
+/// so replaying a resumed chat doesn't flood the terminal or Up-arrow history with raw file dumps.
+fn split_attachments_from_user_prompt(raw: &str) -> (usize, &str) {
+    let mut rest = raw;
+    let mut files = 0usize;
+    while let Some(after_begin) = rest.strip_prefix("--- BEGIN FILE: ") {
+        let Some(end_marker_pos) = after_begin.find("--- END FILE ---") else {
+            break;
+        };
+        files += 1;
+        rest = after_begin[end_marker_pos + "--- END FILE ---".len()..].trim_start_matches(['\r', '\n']);
+    }
+    (files, rest)
+}
+
+/// Formats resumed/in-RAM turns for clean terminal scrollback display.
+fn render_resumed_scrollback(turns: &[TranscriptTurn], max_turns: Option<usize>) -> String {
+    let non_sys: Vec<&TranscriptTurn> = turns.iter().filter(|t| t.role != "system").collect();
+    if non_sys.is_empty() {
+        return String::new();
+    }
+    let start = match max_turns {
+        Some(n) if non_sys.len() > n => non_sys.len() - n,
+        _ => 0,
+    };
+
+    let mut out = String::new();
+    if start > 0 {
+        out.push_str(&format!(
+            "\x1b[2m--- [{} earlier message(s) omitted; run `/history all` to view full log] ---\x1b[0m\n\n",
+            start
+        ));
+    } else {
+        out.push_str("\x1b[2m--- Resumed Conversation History ---\x1b[0m\n\n");
+    }
+
+    for turn in &non_sys[start..] {
+        match (turn.role.as_str(), turn.removed_from_context) {
+            ("user", false) => {
+                let (attached_count, clean_prompt) = split_attachments_from_user_prompt(&turn.content);
+                out.push_str(&format!("you> {clean_prompt}\n"));
+                if attached_count > 0 {
+                    out.push_str(&format!(
+                        "\x1b[2m[colab] ({attached_count} attached file(s) restored in model context)\x1b[0m\n"
+                    ));
+                }
+                out.push('\n');
+            }
+            ("user", true) => {
+                let (_attached_count, clean_prompt) = split_attachments_from_user_prompt(&turn.content);
+                out.push_str(&format!(
+                    "\x1b[2myou> {clean_prompt} [removed from model context]\x1b[0m\n\n"
+                ));
+            }
+            ("assistant", false) => {
+                out.push_str(&format!("model> {}\n\n", turn.content));
+            }
+            ("assistant", true) => {
+                out.push_str(&format!(
+                    "\x1b[2mmodel> {}\n[removed from model context]\x1b[0m\n\n",
+                    turn.content
+                ));
+            }
+            (other, _) => {
+                out.push_str(&format!("{other}> {}\n\n", turn.content));
+            }
+        }
+    }
+    out.push_str("\x1b[2m--- End of Resumed History ---\x1b[0m\n");
+    out
+}
+
 pub struct ChatOptions {
     pub identity: Option<String>,
     pub port: u16,
@@ -782,6 +1115,8 @@ pub struct ChatOptions {
     pub preset_dir: Option<PathBuf>,
     pub no_preset: bool,
     pub max_attach_bytes: usize,
+    pub resume: Option<String>,
+    pub endpoint: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -993,9 +1328,9 @@ fn parse_max_ctx_from_props_or_slots(val: &Value) -> Option<u64> {
     None
 }
 
-async fn fetch_server_max_context(http: &Client, port: u16) -> Option<u64> {
+async fn fetch_server_max_context(http: &Client, base_url: &str) -> Option<u64> {
     for endpoint in ["/props", "/slots", "/v1/models"] {
-        let url = format!("http://127.0.0.1:{port}{endpoint}");
+        let url = format!("{base_url}{endpoint}");
         if let Ok(resp) = http
             .get(&url)
             .timeout(Duration::from_millis(1200))
@@ -1229,6 +1564,7 @@ fn render_ctx_report(
 enum StreamOutcome {
     Completed(String, TurnMetrics),
     Aborted(String, TurnMetrics),
+    Disconnected(String, String),
 }
 
 pub fn pick_or_bootstrap_session(
@@ -1329,12 +1665,21 @@ pub fn pick_or_bootstrap_session(
     }
 }
 
-async fn is_llm_healthy(http: &Client, port: u16) -> bool {
-    let url = format!("http://127.0.0.1:{port}/health");
-    matches!(
-        http.get(&url).timeout(Duration::from_millis(1200)).send().await,
-        Ok(resp) if resp.status().is_success()
-    )
+async fn is_endpoint_healthy(http: &Client, base_url: &str) -> bool {
+    for suffix in ["/health", "/v1/models"] {
+        let url = format!("{base_url}{suffix}");
+        if let Ok(resp) = http
+            .get(&url)
+            .timeout(Duration::from_millis(1500))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn read_explicit_paste_block(
@@ -1533,21 +1878,26 @@ pub async fn run_chat(
         .build()?;
 
     let mut _tunnel_guard: Option<PortForwardGuard> = None;
+    let mut active_base_url = match opts.endpoint.as_deref() {
+        Some(ep) => normalize_endpoint_base_url(ep)?,
+        None => format!("http://127.0.0.1:{}", opts.port),
+    };
+    let mut using_custom_endpoint = opts.endpoint.is_some();
 
-    if is_llm_healthy(&http, opts.port).await {
+    if using_custom_endpoint {
+        if is_endpoint_healthy(&http, &active_base_url).await {
+            eprintln!("[colab] Connected directly to endpoint {active_base_url}.");
+        } else {
+            eprintln!(
+                "[colab] Warning: {active_base_url} did not respond to /health or /v1/models yet (you can switch anytime via `/endpoint <host:port>`)."
+            );
+        }
+    } else if is_endpoint_healthy(&http, &active_base_url).await {
         eprintln!(
-            "[colab] Connected to existing local LLM endpoint on 127.0.0.1:{}.",
-            opts.port
+            "[colab] Connected to existing local LLM endpoint on {}.",
+            active_base_url
         );
-    } else {
-        let sname = session_name.ok_or_else(|| {
-            anyhow!(
-                "No LLM endpoint listening on 127.0.0.1:{} and no active Colab session found. Create a session with 'colab new' (with an OpenAI-compatible server on port {}) or start a local server.",
-                opts.port,
-                opts.remote_port
-            )
-        })?;
-
+    } else if let Some(sname) = session_name {
         if let Err(code) = ssh::resolve_pubkey(opts.identity.as_deref()) {
             bail!("Missing or unreadable SSH public key (exit code {code}).");
         }
@@ -1578,7 +1928,7 @@ pub async fn run_chat(
                     opts.remote_port
                 );
             }
-            if is_llm_healthy(&http, opts.port).await {
+            if is_endpoint_healthy(&http, &active_base_url).await {
                 ready = true;
                 break;
             }
@@ -1586,18 +1936,28 @@ pub async fn run_chat(
         }
         if !ready {
             bail!(
-                "SSH tunnel opened, but http://127.0.0.1:{}/health did not become healthy within 30s on session '{sname}'.",
-                opts.port
+                "SSH tunnel opened, but {}/health did not become healthy within 30s on session '{sname}'.",
+                active_base_url
             );
         }
         eprintln!(
-            "[colab] Tunnel ready -> inference server healthy on 127.0.0.1:{}.",
-            opts.port
+            "[colab] Tunnel ready -> inference server healthy on {}.",
+            active_base_url
         );
         _tunnel_guard = Some(guard);
+    } else if opts.resume.is_some() && opts.prompt.is_none() {
+        eprintln!(
+            "[colab] No active Colab session or local server on {} — loading resumed transcript offline. Run `/endpoint <host:port>` when your local fallback server is ready.",
+            active_base_url
+        );
+    } else {
+        bail!(
+            "No LLM endpoint listening on 127.0.0.1:{} and no active Colab session found. Create a session with 'colab new', pass '--endpoint <host:port>', or start a local server.",
+            opts.port
+        );
     }
 
-    let mut server_max_ctx = fetch_server_max_context(&http, opts.port).await;
+    let mut server_max_ctx = fetch_server_max_context(&http, &active_base_url).await;
 
     // Load pinned preset directory (token-0 KV prefix cache)
     let active_preset_dir = if opts.no_preset {
@@ -1623,10 +1983,40 @@ pub async fn run_chat(
     };
 
     // Purely in-RAM model context & display transcript (never touches disk)
+    let attach_budget = if opts.max_attach_bytes == 0 { DEFAULT_ATTACH_BUDGET_BYTES } else { opts.max_attach_bytes };
     let mut history: Vec<ChatMessage> = Vec::new();
     let mut ctx_stats = ContextStats::default();
-    let shared_clip = Arc::new(Mutex::new(SharedClipboardState::default()));
     let mut user_system_override = opts.system.clone();
+    let mut resumed_turns: Vec<TranscriptTurn> = Vec::new();
+    let mut resumed_messages: Vec<ChatMessage> = Vec::new();
+
+    if let Some(ref resume_arg) = opts.resume {
+        let tpath = resolve_transcript_path(workspace_root, Some(resume_arg));
+        let raw_md = fs::read_to_string(&tpath).with_context(|| {
+            format!(
+                "Could not read transcript to resume at '{}'",
+                tpath.display()
+            )
+        })?;
+        let parsed = parse_resumable_transcript(&raw_md)?;
+        if user_system_override.is_none() {
+            user_system_override = parsed.user_system_override;
+        }
+        resumed_turns = parsed.transcript_turns;
+        resumed_messages = parsed.active_messages;
+        eprintln!(
+            "[colab] Resumed transcript '{}': {} active context message(s) ({} total logged turns).",
+            tpath.display(),
+            resumed_messages.len(),
+            resumed_turns.len()
+        );
+    }
+
+    let shared_clip = Arc::new(Mutex::new(SharedClipboardState {
+        workspace_root: workspace_root.to_path_buf(),
+        user_system_override: user_system_override.clone(),
+        ..Default::default()
+    }));
 
     if let Some(combined_sys) =
         compose_system_message(&pinned_block, user_system_override.as_deref())
@@ -1644,13 +2034,23 @@ pub async fn run_chat(
         }
     }
 
-    let attach_budget = if opts.max_attach_bytes == 0 {
-        DEFAULT_ATTACH_BUDGET_BYTES
-    } else {
-        opts.max_attach_bytes
-    };
-
-    // Single-shot mode (`colab chat -p "... @src/main.rs"`)
+    if !resumed_messages.is_empty() || !resumed_turns.is_empty() {
+        history.extend(resumed_messages);
+        if let Ok(mut st) = shared_clip.lock() {
+            st.last_user_prompt = resumed_turns
+                .iter()
+                .rev()
+                .find(|t| t.role == "user")
+                .map(|t| t.content.clone());
+            st.last_model_reply = resumed_turns
+                .iter()
+                .rev()
+                .find(|t| t.role == "assistant")
+                .map(|t| t.content.clone());
+            st.transcript.extend(resumed_turns);
+            st.last_saved_transcript_len = st.transcript.len();
+        }
+    }
     if let Some(one_shot) = opts.prompt {
         let (at_ctx, count, bytes) = expand_at_mentions(&one_shot, workspace_root, attach_budget);
         if count > 0 {
@@ -1662,7 +2062,7 @@ pub async fn run_chat(
         });
         let outcome = stream_completion(
             &http,
-            opts.port,
+            &active_base_url,
             &history,
             opts.max_tokens,
             opts.temperature,
@@ -1681,8 +2081,8 @@ pub async fn run_chat(
          [colab] Context:  Max window: {} | Pinned prefix dir: {}\n\
          [colab] Mentions: Type @file or @folder anywhere (+ Tab to autocomplete)\n\
          [colab] Keys:     Enter=send | Shift+Enter / Alt+Enter / Ctrl+J / '\\'=newline | Ctrl+V=smart multi-line paste\n\
-         [colab]           Ctrl+A=copy draft/last prompt | 2x Ctrl+A=copy all | Alt+C=copy code/reply | Ctrl+Shift+Del=clear | 2x Ctrl+C=exit\n\
-         [colab] Commands: /ctx, /save [--full] <path>, /pinned, /copy [code|reply|prompt|all], /paste, /attach <path>, /system <text>, /clear, /exit\n",
+         [colab]           Alt+S=save transcript | Ctrl+A=copy draft | 2x Ctrl+A=copy all | Alt+C=copy code/reply | Ctrl+Shift+Del=clear | 2x Ctrl+C=exit\n\
+         [colab] Commands: /ctx, /history [n|all], /transcript [name], /resume [name], /endpoint [host:port], /retry, /save [--full] <path>, /pinned, /copy, /paste, /attach, /system, /clear, /exit\n",
         server_max_ctx
             .map(|m| format!("{} tokens", format_u64_commas(m)))
             .unwrap_or_else(|| "auto (probing on turn 1)".to_string()),
@@ -1731,9 +2131,35 @@ pub async fn run_chat(
             shared: Arc::clone(&shared_clip),
         })),
     );
+    rl.bind_sequence(
+        KeyEvent::alt('s'),
+        EventHandler::Conditional(Box::new(SmartAltSHandler {
+            shared: Arc::clone(&shared_clip),
+        })),
+    );
+
+    if opts.resume.is_some() {
+        if let Ok(st) = shared_clip.lock() {
+            for t in &st.transcript {
+                if t.role == "user" {
+                    let (_files, clean_prompt) = split_attachments_from_user_prompt(&t.content);
+                    if !clean_prompt.trim().is_empty() {
+                        let _ = rl.add_history_entry(clean_prompt);
+                    }
+                }
+            }
+            // Replay last 20 messages by default so screen shows clear chat context immediately
+            let replay = render_resumed_scrollback(&st.transcript, Some(20));
+            if !replay.is_empty() {
+                println!("{replay}");
+            }
+        }
+    }
 
     let mut pending_attachment = String::new();
     let mut last_ctrl_c: Option<Instant> = None;
+    let mut last_failed_user_msg: Option<String> = None;
+    let mut backend_offline = false;
 
     loop {
         let prompt_label = if pending_attachment.is_empty() {
@@ -1758,10 +2184,191 @@ pub async fn run_chat(
                 if matches!(trimmed, "/exit" | "/quit") {
                     break;
                 }
+                if trimmed == "/history" || trimmed.starts_with("/history ") {
+                    let _ = rl.add_history_entry(trimmed);
+                    let arg = trimmed.strip_prefix("/history").unwrap_or("").trim();
+                    let limit = if arg.is_empty() {
+                        Some(20usize)
+                    } else if arg.eq_ignore_ascii_case("all") {
+                        None
+                    } else {
+                        match arg.parse::<usize>() {
+                            Ok(n) if n > 0 => Some(n),
+                            _ => {
+                                eprintln!("[colab] Usage: /history [count | all]");
+                                continue;
+                            }
+                        }
+                    };
+                    if let Ok(st) = shared_clip.lock() {
+                        let replay = render_resumed_scrollback(&st.transcript, limit);
+                        if replay.is_empty() {
+                            eprintln!("[colab] No conversation turns in RAM yet.");
+                        } else {
+                            println!("\n{replay}");
+                        }
+                    }
+                    continue;
+                }
+                if trimmed == "/transcript" || trimmed.starts_with("/transcript ") {
+                    let _ = rl.add_history_entry(trimmed);
+                    let arg = trimmed
+                        .strip_prefix("/transcript")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Ok(mut st) = shared_clip.lock() {
+                        match save_transcript_from_shared(&mut st, arg) {
+                            Ok((dst, turns, bytes)) => eprintln!(
+                                "[colab] Saved resumable transcript ({} msg(s), {} bytes) -> {}",
+                                turns,
+                                bytes,
+                                dst.display()
+                            ),
+                            Err(e) => eprintln!("[colab] {e}"),
+                        }
+                    }
+                    continue;
+                }
+                if trimmed == "/resume" || trimmed.starts_with("/resume ") {
+                    let _ = rl.add_history_entry(trimmed);
+                    let arg = trimmed
+                        .strip_prefix("/resume")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let tpath = resolve_transcript_path(workspace_root, arg);
+                    match fs::read_to_string(&tpath).and_then(|raw| {
+                        parse_resumable_transcript(&raw)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+                    }) {
+                        Ok(parsed) => {
+                            if parsed.user_system_override.is_some() {
+                                user_system_override = parsed.user_system_override;
+                            }
+                            history.clear();
+                            let combined = compose_system_message(
+                                &pinned_block,
+                                user_system_override.as_deref(),
+                            );
+                            if let Some(ref c) = combined {
+                                history.push(ChatMessage {
+                                    role: "system".to_string(),
+                                    content: c.clone(),
+                                });
+                            }
+                            let active_count = parsed.active_messages.len();
+                            let logged_count = parsed.transcript_turns.len();
+                            history.extend(parsed.active_messages);
+                            ctx_stats.last_exact_context_tokens = None;
+                            pending_attachment.clear();
+                            last_failed_user_msg = None;
+
+                            if let Ok(mut st) = shared_clip.lock() {
+                                st.user_system_override = user_system_override.clone();
+                                st.transcript.clear();
+                                if let Some(c) = combined {
+                                    st.transcript.push(TranscriptTurn {
+                                        role: "system".to_string(),
+                                        content: c,
+                                        removed_from_context: false,
+                                    });
+                                }
+                                st.last_user_prompt = parsed
+                                    .transcript_turns
+                                    .iter()
+                                    .rev()
+                                    .find(|t| t.role == "user")
+                                    .map(|t| t.content.clone());
+                                st.last_model_reply = parsed
+                                    .transcript_turns
+                                    .iter()
+                                    .rev()
+                                    .find(|t| t.role == "assistant")
+                                    .map(|t| t.content.clone());
+                                st.transcript.extend(parsed.transcript_turns);
+                                st.last_saved_transcript_len = st.transcript.len();
+                            }
+                            if let Ok(st) = shared_clip.lock() {
+                                for t in &st.transcript {
+                                    if t.role == "user" {
+                                        let (_f, clean_p) = split_attachments_from_user_prompt(&t.content);
+                                        if !clean_p.trim().is_empty() {
+                                            let _ = rl.add_history_entry(clean_p);
+                                        }
+                                    }
+                                }
+                                let replay = render_resumed_scrollback(&st.transcript, Some(20));
+                                if !replay.is_empty() {
+                                    println!("\n{replay}");
+                                }
+                            }
+                            eprintln!(
+                                "[colab] Resumed '{}' -> {} active message(s) ({} logged turns; pinned KV prefix preserved at index 0).",
+                                tpath.display(),
+                                active_count,
+                                logged_count
+                            );
+                        }
+                        Err(e) => eprintln!(
+                            "[colab] Could not resume transcript '{}': {e}",
+                            tpath.display()
+                        ),
+                    }
+                    continue;
+                }
+                if trimmed == "/endpoint" || trimmed.starts_with("/endpoint ") {
+                    let _ = rl.add_history_entry(trimmed);
+                    let arg = trimmed.strip_prefix("/endpoint").unwrap_or("").trim();
+                    if arg.is_empty() {
+                        let healthy = is_endpoint_healthy(&http, &active_base_url).await;
+                        eprintln!(
+                            "[colab] Active endpoint: {} ({}) | Max context: {}",
+                            active_base_url,
+                            if healthy { "healthy" } else { "unreachable" },
+                            server_max_ctx
+                                .map(|m| format!("{} tok", format_u64_commas(m)))
+                                .unwrap_or_else(|| "unknown".to_string())
+                        );
+                        eprintln!("[colab] Usage: /endpoint <host:port | http://host:port> (hot-swaps inference server while keeping all in-RAM history)");
+                        continue;
+                    }
+                    match normalize_endpoint_base_url(arg) {
+                        Ok(new_url) => {
+                            _tunnel_guard = None;
+                            using_custom_endpoint = true;
+                            active_base_url = new_url;
+                            let healthy = is_endpoint_healthy(&http, &active_base_url).await;
+                            server_max_ctx =
+                                fetch_server_max_context(&http, &active_base_url).await;
+                            ctx_stats.last_exact_context_tokens = None;
+                            if healthy {
+                                backend_offline = false;
+                                eprintln!(
+                                    "[colab] Hot-swapped endpoint -> {} (healthy | max window: {} | {} in-RAM message(s) carried over).",
+                                    active_base_url,
+                                    server_max_ctx
+                                        .map(|m| format!("{} tok", format_u64_commas(m)))
+                                        .unwrap_or_else(|| "auto".to_string()),
+                                    history.len()
+                                );
+                                if last_failed_user_msg.is_some() {
+                                    eprintln!("[colab] Tip: Type `/retry` to re-send your last interrupted prompt on this endpoint.");
+                                }
+                            } else {
+                                backend_offline = true;
+                                eprintln!(
+                                    "[colab] Switched endpoint -> {}, but /health and /v1/models did not respond yet.",
+                                    active_base_url
+                                );
+                            }
+                        }
+                        Err(e) => eprintln!("[colab] {e}"),
+                    }
+                    continue;
+                }
                 if matches!(trimmed, "/ctx" | "/context") {
                     let _ = rl.add_history_entry(trimmed);
                     if server_max_ctx.is_none() {
-                        server_max_ctx = fetch_server_max_context(&http, opts.port).await;
+                        server_max_ctx = fetch_server_max_context(&http, &active_base_url).await;
                     }
                     let report = render_ctx_report(
                         &history,
@@ -1795,7 +2402,7 @@ pub async fn run_chat(
                 if matches!(trimmed, "/clear" | "/reset") {
                     let _ = rl.add_history_entry(trimmed);
                     history.retain(|m| m.role == "system");
-                    pending_attachment.clear();
+                    pending_attachment.clear(); last_failed_user_msg = None;
                     if let Ok(mut st) = shared_clip.lock() {
                         st.transcript.retain(|t| t.role == "system");
                         st.last_model_reply = None;
@@ -1828,7 +2435,7 @@ pub async fn run_chat(
                     let combined =
                         compose_system_message(&pinned_block, user_system_override.as_deref());
                     if let Ok(mut st) = shared_clip.lock() {
-                        st.transcript.retain(|t| t.role != "system");
+                        st.user_system_override = user_system_override.clone(); st.transcript.retain(|t| t.role != "system");
                         if let Some(ref c) = combined {
                             st.transcript.insert(
                                 0,
@@ -1878,41 +2485,60 @@ pub async fn run_chat(
                     continue;
                 }
 
-                let user_body = if trimmed == "/paste" || trimmed.starts_with("/paste ") {
-                    let first = trimmed
-                        .strip_prefix("/paste")
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    match read_explicit_paste_block(&mut rl, first)? {
-                        Some(block) => block,
-                        None => continue,
+                let full_user_msg = if trimmed == "/retry" {
+                    let _ = rl.add_history_entry(trimmed);
+                    match last_failed_user_msg.take() {
+                        Some(prev_msg) => {
+                            eprintln!(
+                                "[colab] Retrying last interrupted prompt ({} bytes) on {} ...",
+                                prev_msg.len(),
+                                active_base_url
+                            );
+                            prev_msg
+                        }
+                        None => {
+                            eprintln!("[colab] No interrupted or failed prompt to retry.");
+                            continue;
+                        }
                     }
                 } else {
-                    line
+                    let user_body = if trimmed == "/paste" || trimmed.starts_with("/paste ") {
+                        let first = trimmed
+                            .strip_prefix("/paste")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        match read_explicit_paste_block(&mut rl, first)? {
+                            Some(block) => block,
+                            None => continue,
+                        }
+                    } else {
+                        line
+                    };
+
+                    let _ = rl.add_history_entry(&user_body);
+                    if let Ok(mut st) = shared_clip.lock() {
+                        st.last_user_prompt = Some(user_body.clone());
+                    }
+
+                    let (at_context, at_count, at_bytes) =
+                        expand_at_mentions(&user_body, workspace_root, attach_budget);
+                    if at_count > 0 {
+                        eprintln!(
+                            "[colab] Attached {} file(s) ({} bytes) from @mentions.",
+                            at_count, at_bytes
+                        );
+                    }
+
+                    let mut composed = String::new();
+                    if !pending_attachment.is_empty() {
+                        composed.push_str(&std::mem::take(&mut pending_attachment));
+                    }
+                    if !at_context.is_empty() {
+                        composed.push_str(&at_context);
+                    }
+                    composed.push_str(&user_body);
+                    composed
                 };
-
-                let _ = rl.add_history_entry(&user_body);
-                if let Ok(mut st) = shared_clip.lock() {
-                    st.last_user_prompt = Some(user_body.clone());
-                }
-
-                let (at_context, at_count, at_bytes) =
-                    expand_at_mentions(&user_body, workspace_root, attach_budget);
-                if at_count > 0 {
-                    eprintln!(
-                        "[colab] Attached {} file(s) ({} bytes) from @mentions.",
-                        at_count, at_bytes
-                    );
-                }
-
-                let mut full_user_msg = String::new();
-                if !pending_attachment.is_empty() {
-                    full_user_msg.push_str(&std::mem::take(&mut pending_attachment));
-                }
-                if !at_context.is_empty() {
-                    full_user_msg.push_str(&at_context);
-                }
-                full_user_msg.push_str(&user_body);
 
                 history.push(ChatMessage {
                     role: "user".to_string(),
@@ -1920,7 +2546,7 @@ pub async fn run_chat(
                 });
 
                 if server_max_ctx.is_none() {
-                    server_max_ctx = fetch_server_max_context(&http, opts.port).await;
+                    server_max_ctx = fetch_server_max_context(&http, &active_base_url).await;
                 }
                 if let Some(max_c) = server_max_ctx {
                     let (evicted, est_after, ceiling) = auto_trim_history_for_budget(
@@ -1942,33 +2568,35 @@ pub async fn run_chat(
                     }
                 }
 
-                if let Some(ref mut guard) = _tunnel_guard {
-                    if let Ok(Some(_)) = guard.try_wait() {
-                        if let Some(sname) = session_name {
-                            eprintln!("[colab] SSH tunnel dropped — reconnecting to '{sname}'...");
-                            if let Ok(proxy_cmd) = ssh::build_proxy_command_line(
-                                sname,
-                                opts.identity.as_deref(),
-                                "cmd",
-                                auth_provider,
-                                config_override,
-                            ) {
-                                if let Ok(mut new_guard) = ssh::spawn_port_forward_ssh(
-                                    &proxy_cmd,
+                if !using_custom_endpoint {
+                    if let Some(ref mut guard) = _tunnel_guard {
+                        if let Ok(Some(_)) = guard.try_wait() {
+                            if let Some(sname) = session_name {
+                                eprintln!("[colab] SSH tunnel dropped — reconnecting to '{sname}'...");
+                                if let Ok(proxy_cmd) = ssh::build_proxy_command_line(
+                                    sname,
                                     opts.identity.as_deref(),
-                                    opts.port,
-                                    opts.remote_port,
+                                    "cmd",
+                                    auth_provider,
+                                    config_override,
                                 ) {
-                                    for _ in 0..30 {
-                                        if new_guard.try_wait().ok().flatten().is_some() {
-                                            break;
+                                    if let Ok(mut new_guard) = ssh::spawn_port_forward_ssh(
+                                        &proxy_cmd,
+                                        opts.identity.as_deref(),
+                                        opts.port,
+                                        opts.remote_port,
+                                    ) {
+                                        for _ in 0..30 {
+                                            if new_guard.try_wait().ok().flatten().is_some() {
+                                                break;
+                                            }
+                                            if is_endpoint_healthy(&http, &active_base_url).await {
+                                                break;
+                                            }
+                                            tokio::time::sleep(Duration::from_millis(300)).await;
                                         }
-                                        if is_llm_healthy(&http, opts.port).await {
-                                            break;
-                                        }
-                                        tokio::time::sleep(Duration::from_millis(300)).await;
+                                        _tunnel_guard = Some(new_guard);
                                     }
-                                    _tunnel_guard = Some(new_guard);
                                 }
                             }
                         }
@@ -1980,16 +2608,16 @@ pub async fn run_chat(
 
                 match stream_completion(
                     &http,
-                    opts.port,
+                    &active_base_url,
                     &history,
                     opts.max_tokens,
                     opts.temperature,
                 )
                 .await
                 {
-                    Ok(StreamOutcome::Completed(reply, metrics)) => {
+                    Ok(StreamOutcome::Completed(reply, metrics)) => { backend_offline = false; last_failed_user_msg = None;
                         if server_max_ctx.is_none() {
-                            server_max_ctx = fetch_server_max_context(&http, opts.port).await;
+                            server_max_ctx = fetch_server_max_context(&http, &active_base_url).await;
                         }
                         history.push(ChatMessage {
                             role: "assistant".to_string(),
@@ -2034,9 +2662,42 @@ pub async fn run_chat(
                             });
                         }
                     }
-                    Err(e) => {
-                        eprintln!("\n[colab] Inference error: {e}\n");
+                    Ok(StreamOutcome::Disconnected(partial, reason)) => {
                         history.pop();
+                        backend_offline = true;
+                        last_failed_user_msg = Some(full_user_msg.clone());
+                        eprintln!(
+                            "\n\x1b[31m[colab] Stream interrupted ({reason}). Partial output preserved in transcript; active context rolled back cleanly.\x1b[0m"
+                        );
+                        eprintln!(
+                            "\x1b[33m[colab] Failover options: press Alt+S to save transcript, run `/endpoint <host:port>` to hot-swap to a local server, and type `/retry`.\x1b[0m\n"
+                        );
+                        if let Ok(mut st) = shared_clip.lock() {
+                            if !partial.trim().is_empty() {
+                                st.last_model_reply = Some(partial.clone());
+                            }
+                            st.transcript.push(TranscriptTurn {
+                                role: "user".to_string(),
+                                content: full_user_msg,
+                                removed_from_context: true,
+                            });
+                            if !partial.is_empty() {
+                                st.transcript.push(TranscriptTurn {
+                                    role: "assistant".to_string(),
+                                    content: format!("{partial}\n\n[stream interrupted: {reason}]"),
+                                    removed_from_context: true,
+                                });
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        history.pop();
+                        backend_offline = true;
+                        last_failed_user_msg = Some(full_user_msg);
+                        eprintln!("\n\x1b[31m[colab] Inference error on {active_base_url}: {e}\x1b[0m");
+                        eprintln!(
+                            "\x1b[33m[colab] Your in-RAM conversation is intact — press Alt+S to save, or run `/endpoint <host:port>` to hot-swap to a local server and `/retry`.\x1b[0m\n"
+                        );
                     }
                 }
             }
@@ -2060,6 +2721,33 @@ pub async fn run_chat(
         }
     }
 
+    if backend_offline && io::stdin().is_terminal() {
+        if let Ok(mut st) = shared_clip.lock() {
+            let has_unsaved = st.transcript.iter().any(|t| t.role != "system")
+                && st.transcript.len() > st.last_saved_transcript_len;
+            if has_unsaved {
+                eprint!(
+                    "[colab] Endpoint is offline and you have unsaved in-RAM turns. Save to .colab/transcripts/latest.md before exiting? [Y/n]: "
+                );
+                let _ = io::stderr().flush();
+                let mut ans = String::new();
+                if io::stdin().read_line(&mut ans).is_ok() {
+                    let t = ans.trim().to_ascii_lowercase();
+                    if t.is_empty() || t == "y" || t == "yes" {
+                        match save_transcript_from_shared(&mut st, None) {
+                            Ok((dst, turns, _)) => eprintln!(
+                                "[colab] Emergency transcript saved ({} msg(s)) -> {}",
+                                turns,
+                                dst.display()
+                            ),
+                            Err(e) => eprintln!("[colab] Failed saving transcript: {e}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     history.clear();
     if let Ok(mut st) = shared_clip.lock() {
         st.transcript.clear();
@@ -2071,12 +2759,12 @@ pub async fn run_chat(
 
 async fn stream_completion(
     http: &Client,
-    port: u16,
+    base_url: &str,
     messages: &[ChatMessage],
     max_tokens: i64,
     temperature: f64,
 ) -> Result<StreamOutcome> {
-    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let url = format!("{base_url}/v1/chat/completions");
     let body = json!({
         "messages": messages,
         "stream": true,
@@ -2125,7 +2813,7 @@ async fn stream_completion(
             break;
         };
 
-        let bytes = chunk.context("Stream read interrupted")?;
+        let bytes = match chunk { Ok(b) => b, Err(e) => return Ok(StreamOutcome::Disconnected(assistant_reply, e.to_string())) };
         sse_buf.push_str(&String::from_utf8_lossy(&bytes));
 
         while let Some(nl_pos) = sse_buf.find('\n') {
@@ -2466,5 +3154,110 @@ mod tests {
         assert!(report.contains("Auto-trim:   95.0% ceiling (950 tok)"));
         assert!(report.contains("Pinned KV:"));
         assert!(report.contains("Chat turns:"));
+    }
+
+    #[test]
+    fn transcript_round_trips_active_and_removed_turns_including_nested_markdown_headings() {
+        let turns = vec![
+            TranscriptTurn {
+                role: "system".to_string(),
+                content: "PINNED_KV_THAT_SHOULD_NOT_DUPLICATE\n\nCustom Rust system rule".to_string(),
+                removed_from_context: false,
+            },
+            TranscriptTurn {
+                role: "user".to_string(),
+                content: "Explain @src/ssh.rs".to_string(),
+                removed_from_context: false,
+            },
+            TranscriptTurn {
+                role: "assistant".to_string(),
+                content: "## Architecture Notes\nHere is a nested heading and fence:\n```rust\nfn demo() {}\n```".to_string(),
+                removed_from_context: false,
+            },
+            TranscriptTurn {
+                role: "user".to_string(),
+                content: "Aborted essay prompt".to_string(),
+                removed_from_context: true,
+            },
+            TranscriptTurn {
+                role: "assistant".to_string(),
+                content: "Partial output before Ctrl+C...".to_string(),
+                removed_from_context: true,
+            },
+        ];
+
+        let serialized =
+            serialize_resumable_transcript(&turns, Some("Custom Rust system rule"));
+        assert!(!serialized.contains("PINNED_KV_THAT_SHOULD_NOT_DUPLICATE"));
+
+        let parsed = parse_resumable_transcript(&serialized).unwrap();
+        assert_eq!(
+            parsed.user_system_override.as_deref(),
+            Some("Custom Rust system rule")
+        );
+        assert_eq!(
+            parsed.active_messages.len(),
+            2,
+            "only active user/assistant turns should re-enter model context"
+        );
+        assert!(parsed.active_messages[1]
+            .content
+            .contains("## Architecture Notes"));
+        assert_eq!(
+            parsed.transcript_turns.len(),
+            4,
+            "both active and removed turns must be preserved in visual transcript"
+        );
+        assert!(parsed.transcript_turns[2].removed_from_context);
+        assert!(parsed.transcript_turns[3].removed_from_context);
+    }
+
+    #[test]
+    fn normalize_endpoint_handles_ports_hosts_and_strips_v1_suffixes() {
+        assert_eq!(
+            normalize_endpoint_base_url("8080").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            normalize_endpoint_base_url("127.0.0.1:9931/").unwrap(),
+            "http://127.0.0.1:9931"
+        );
+        assert_eq!(
+            normalize_endpoint_base_url("http://localhost:11434/v1").unwrap(),
+            "http://localhost:11434"
+        );
+        assert_eq!(
+            normalize_endpoint_base_url("https://llm.example.com/v1/chat/completions").unwrap(),
+            "https://llm.example.com"
+        );
+        assert!(normalize_endpoint_base_url("   ").is_err());
+    }
+
+    #[test]
+    fn resumed_scrollback_replays_turns_and_collapses_expanded_file_attachments() {
+        let turns = vec![
+            TranscriptTurn {
+                role: "user".to_string(),
+                content: "--- BEGIN FILE: src/ssh.rs ---\nfn huge_dump() {}\n--- END FILE ---\n\nAudit @src/ssh.rs".to_string(),
+                removed_from_context: false,
+            },
+            TranscriptTurn {
+                role: "assistant".to_string(),
+                content: "Looks clean and isolated.".to_string(),
+                removed_from_context: false,
+            },
+            TranscriptTurn {
+                role: "user".to_string(),
+                content: "Draft aborted query".to_string(),
+                removed_from_context: true,
+            },
+        ];
+
+        let rendered = render_resumed_scrollback(&turns, Some(20));
+        assert!(rendered.contains("you> Audit @src/ssh.rs"));
+        assert!(rendered.contains("(1 attached file(s) restored in model context)"));
+        assert!(!rendered.contains("fn huge_dump()"), "raw file dump must not flood terminal scrollback");
+        assert!(rendered.contains("model> Looks clean and isolated."));
+        assert!(rendered.contains("Draft aborted query [removed from model context]"));
     }
 }

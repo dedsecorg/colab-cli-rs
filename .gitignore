@@ -27,3 +27,4 @@ history/
 *_output.ipynb
 /colab-coder-lab/
 /colab-coder-lab/driver-rs/target/
+.colab/

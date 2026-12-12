@@ -95,6 +95,10 @@ colab chat
 # Connect to a specific Colab session and custom remote loopback port
 colab chat -s my-gpu --remote-port 8080 --temperature 0.2
 
+# Resume a saved transcript or connect directly to a custom/local endpoint
+colab chat --resume
+colab chat --endpoint 127.0.0.1:8080 --resume
+
 # Single-shot streamed query with inline @file context expansion
 colab chat -p "Review error handling in @src/ssh.rs and suggest improvements"
 ```
@@ -112,10 +116,13 @@ colab chat -p "Review error handling in @src/ssh.rs and suggest improvements"
 | Tab | Autocomplete @file / @folder paths and /slash commands |
 | Ctrl+Shift+Delete (or Alt+Delete) | Clear the entire multi-line prompt draft |
 | Ctrl+A (single / double tap) | Single tap copies current prompt draft (or last sent prompt when empty); double tap copies the full Markdown session transcript |
+| Alt+S | Save a resumable Markdown session checkpoint to .colab/transcripts/latest.md (zero disk writes unless triggered) |
 | Alt+C (single / double tap) | Single tap copies the last fenced code block (or full reply); double tap copies the full last reply |
 | Ctrl+C (during streaming) | Abort generation immediately; keeps partial text visible in transcript marked [removed from model context] while dropping it from active model context |
 | 2x Ctrl+C (at prompt, <= 1.5s) | Exit chat, wipe in-RAM history, and close the background SSH tunnel |
 | /save [--full] <path> | Write the last fenced code block (or --full reply) to <path> |
 | /copy [code\|reply\|prompt\|all] | Copy last code block, last reply, last prompt, or full transcript to clipboard |
 | /ctx | Show live context window bar, token breakdown (Pinned KV vs System vs Chat turns), and auto-trim stats |
+| /transcript [name] / /resume [name] / /history [n\|all] | Save or reload a structured Markdown transcript in .colab/transcripts/ (preserves active vs removed turns) |
+| /endpoint [host:port] / /retry | Hot-swap to a local or external OpenAI-compatible server mid-chat (carrying all in-RAM turns over) and retry an interrupted prompt |
 | /pinned / /system <text> / /clear | Inspect pinned KV-prefix stats, update system prompt (preserving token-0 prefix), or reset conversation turns |

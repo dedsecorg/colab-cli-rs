@@ -213,6 +213,12 @@ enum Commands {
         /// Max bytes per turn for @file / @folder expansion
         #[arg(long, default_value_t = 65536)]
         max_attach_bytes: usize,
+        /// Resume from a saved Markdown transcript (defaults to .colab/transcripts/latest.md if flag is passed without a value)
+        #[arg(long, num_args = 0..=1, default_missing_value = "latest")]
+        resume: Option<String>,
+        /// Connect directly to a custom OpenAI-compatible base URL or host:port (skips Colab SSH tunneling)
+        #[arg(long)]
+        endpoint: Option<String>,
     },
     /// Connect to a Colab runtime via SSH (or run as OpenSSH ProxyCommand)
     #[command(trailing_var_arg = true)]
@@ -2100,29 +2106,37 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
             preset_dir,
             no_preset,
             max_attach_bytes,
+            resume,
+            endpoint,
         } => {
-            let mut active: Vec<SessionState> = ctx.store.list().into_values().collect();
-            active.sort_by(|a, b| a.name.cmp(&b.name));
-
-            let mut refreshed = Vec::new();
-            for s in active {
-                if let Ok(Some(fresh)) = ctx.get_fresh_session(&s.name, false).await {
-                    refreshed.push(fresh);
-                }
-            }
-
             let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let chosen = chat::pick_or_bootstrap_session(
-                &refreshed,
-                session.as_deref(),
-                &workspace_root,
-            )?;
 
-            if let Some(ref sname) = chosen {
-                if let Ok(Some(fresh)) = ctx.get_fresh_session(sname, false).await {
-                    ssh::kill_stale_sshd(ctx.http.clone(), &fresh).await;
+            let chosen = if endpoint.is_some() {
+                None
+            } else {
+                let mut active: Vec<SessionState> = ctx.store.list().into_values().collect();
+                active.sort_by(|a, b| a.name.cmp(&b.name));
+
+                let mut refreshed = Vec::new();
+                for s in active {
+                    if let Ok(Some(fresh)) = ctx.get_fresh_session(&s.name, false).await {
+                        refreshed.push(fresh);
+                    }
                 }
-            }
+
+                let picked = chat::pick_or_bootstrap_session(
+                    &refreshed,
+                    session.as_deref(),
+                    &workspace_root,
+                )?;
+
+                if let Some(ref sname) = picked {
+                    if let Ok(Some(fresh)) = ctx.get_fresh_session(sname, false).await {
+                        ssh::kill_stale_sshd(ctx.http.clone(), &fresh).await;
+                    }
+                }
+                picked
+            };
 
             chat::run_chat(
                 chat::ChatOptions {
@@ -2136,6 +2150,8 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                     preset_dir,
                     no_preset,
                     max_attach_bytes,
+                    resume,
+                    endpoint,
                 },
                 chosen.as_deref(),
                 ctx.auth_provider,
@@ -2279,6 +2295,9 @@ mod flag_tests {
             ".colab/context",
             "--max-attach-bytes",
             "65536",
+            "--resume",
+            "--endpoint",
+            "127.0.0.1:8080",
             "-p",
             "Review @src/main.rs",
         ])
@@ -2294,6 +2313,8 @@ mod flag_tests {
                 preset_dir,
                 no_preset,
                 max_attach_bytes,
+                resume,
+                endpoint,
                 prompt,
                 ..
             } => {
@@ -2304,7 +2325,7 @@ mod flag_tests {
                 assert!((temperature - 0.15).abs() < f64::EPSILON);
                 assert_eq!(preset_dir, Some(PathBuf::from(".colab/context")));
                 assert!(!no_preset);
-                assert_eq!(max_attach_bytes, 65536);
+                assert_eq!(max_attach_bytes, 65536); assert_eq!(resume.as_deref(), Some("latest")); assert_eq!(endpoint.as_deref(), Some("127.0.0.1:8080"));
                 assert_eq!(prompt.as_deref(), Some("Review @src/main.rs"));
             }
             _ => panic!("expected Commands::Chat variant"),
