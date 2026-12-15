@@ -627,16 +627,41 @@ pub fn validate_autonomous_url(url: &Url) -> Result<()> {
     Ok(())
 }
 
+fn find_tag_close_gt(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut quote_opened_at = 0usize;
+    let mut first_gt_fallback: Option<usize> = None;
+
+    for (idx, &b) in bytes.iter().enumerate().skip(1) {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            } else if b == b'>' && first_gt_fallback.is_none() {
+                first_gt_fallback = Some(idx);
+            } else if idx.saturating_sub(quote_opened_at) > 512 {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            quote_opened_at = idx;
+        } else if b == b'>' {
+            return Some(idx);
+        }
+    }
+    first_gt_fallback
+}
+
 pub fn strip_html_preserving_code(html: &str) -> String {
     let lower = html.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let mut out = String::with_capacity(html.len() / 2);
     let mut i = 0usize;
-    let mut in_pre = false;
+    let mut pre_depth = 0usize;
 
     while i < bytes.len() {
         if bytes[i] == b'<' {
-            let Some(rel_gt) = lower[i..].find('>') else {
+            let Some(rel_gt) = find_tag_close_gt(&html[i..]) else {
                 break;
             };
             let tag_end = i + rel_gt;
@@ -659,18 +684,31 @@ pub fn strip_html_preserving_code(html: &str) -> String {
                 let close_pat = format!("</{tag_name}");
                 if let Some(close_rel) = lower[tag_end + 1..].find(&close_pat) {
                     let close_start = tag_end + 1 + close_rel;
-                    if let Some(close_gt) = lower[close_start..].find('>') {
+                    if let Some(close_gt) = find_tag_close_gt(&html[close_start..]) {
                         i = close_start + close_gt + 1;
                         continue;
                     }
                 }
-                break;
+                // Unclosed script/style tag: skip opening tag only rather than dropping remainder
+                i = tag_end + 1;
+                continue;
             }
 
             if tag_name == "pre" {
-                out.push_str("\n```\n");
-                in_pre = !is_closing;
-            } else if tag_name == "code" && !in_pre {
+                if is_closing {
+                    if pre_depth > 0 {
+                        pre_depth -= 1;
+                        if pre_depth == 0 {
+                            out.push_str("\n```\n");
+                        }
+                    }
+                } else if !is_self_closing {
+                    if pre_depth == 0 {
+                        out.push_str("\n```\n");
+                    }
+                    pre_depth += 1;
+                }
+            } else if tag_name == "code" && pre_depth == 0 && !is_self_closing {
                 out.push('`');
             } else if !is_closing && matches!(tag_name, "h1" | "h2" | "h3") {
                 out.push_str("\n## ");
@@ -698,7 +736,7 @@ pub fn strip_html_preserving_code(html: &str) -> String {
 
         let next_lt = lower[i..].find('<').map(|o| i + o).unwrap_or(html.len());
         let decoded = decode_html_entities(&html[i..next_lt]);
-        if in_pre {
+        if pre_depth > 0 {
             out.push_str(&decoded);
         } else {
             let mut prev_space = out.ends_with([' ', '\n']);
@@ -717,10 +755,19 @@ pub fn strip_html_preserving_code(html: &str) -> String {
         i = next_lt;
     }
 
+    if pre_depth > 0 {
+        out.push_str("\n```\n");
+    }
+
     let mut cleaned = String::with_capacity(out.len());
     let mut blank_run = 0usize;
+    let mut inside_fence = false;
     for line in out.lines() {
-        let t = if cleaned.matches("```").count() % 2 == 1 {
+        let trimmed_start = line.trim_start();
+        if trimmed_start.starts_with("```") {
+            inside_fence = !inside_fence;
+        }
+        let t = if inside_fence {
             line.trim_end()
         } else {
             line.trim()
@@ -739,19 +786,113 @@ pub fn strip_html_preserving_code(html: &str) -> String {
     cleaned.trim().to_string()
 }
 
-fn decode_html_entities(s: &str) -> String {
+fn decode_numeric_codepoint(digits: &str) -> Option<char> {
+    let (radix, raw) = if let Some(h) = digits
+        .strip_prefix('x')
+        .or_else(|| digits.strip_prefix('X'))
+    {
+        (16, h)
+    } else {
+        (10, digits)
+    };
+    if raw.is_empty() || raw.len() > 7 {
+        return None;
+    }
+    let cp = u32::from_str_radix(raw, radix).ok()?;
+    if cp == 0 {
+        return Some('\u{FFFD}');
+    }
+    char::from_u32(cp)
+}
+
+fn decode_entity_token(entity: &str) -> Option<String> {
+    if let Some(digits) = entity.strip_prefix('#') {
+        return decode_numeric_codepoint(digits).map(|c| c.to_string());
+    }
+    let mapped = match entity {
+        "lt" | "LT" => "<",
+        "gt" | "GT" => ">",
+        "quot" | "QUOT" => "\"",
+        "apos" => "'",
+        "nbsp" | "NBSP" => " ",
+        "amp" | "AMP" => "&",
+        "ndash" => "–",
+        "mdash" => "—",
+        "hellip" => "...",
+        "copy" | "COPY" => "(c)",
+        _ => return None,
+    };
+    Some(mapped.to_string())
+}
+
+fn decode_unterminated_numeric_entity(after_amp: &str) -> Option<(String, usize)> {
+    let after_hash = after_amp.strip_prefix('#')?;
+    if after_hash.starts_with('x') || after_hash.starts_with('X') {
+        let hex_part = &after_hash[1..];
+        let len = hex_part
+            .bytes()
+            .take(7)
+            .take_while(|b| b.is_ascii_hexdigit())
+            .count();
+        if len == 0 {
+            return None;
+        }
+        let ch = decode_numeric_codepoint(&after_hash[..1 + len])?;
+        Some((ch.to_string(), 2 + len))
+    } else {
+        let len = after_hash
+            .bytes()
+            .take(7)
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if len == 0 {
+            return None;
+        }
+        let ch = decode_numeric_codepoint(&after_hash[..len])?;
+        Some((ch.to_string(), 1 + len))
+    }
+}
+
+pub fn decode_html_entities(s: &str) -> String {
     if !s.contains('&') {
         return s.to_string();
     }
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-}
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
 
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+
+        let semi_opt = after
+            .as_bytes()
+            .iter()
+            .take(33)
+            .position(|&b| b == b';');
+
+        if let Some(semi) = semi_opt {
+            if semi > 0 {
+                if let Some(decoded) = decode_entity_token(&after[..semi]) {
+                    out.push_str(&decoded);
+                    rest = &after[semi + 1..];
+                    continue;
+                }
+            }
+        }
+
+        if let Some((decoded_num, consumed)) = decode_unterminated_numeric_entity(after) {
+            out.push_str(&decoded_num);
+            rest = &after[consumed..];
+            continue;
+        }
+
+        out.push('&');
+        rest = after;
+    }
+
+    out.push_str(rest);
+    out
+}
 #[derive(Debug, Clone)]
 pub struct FetchedSource {
     pub entry: SourceEntry,
@@ -1829,5 +1970,22 @@ mod tests {
             let (lo_out, _) = execute_web_tool(&http, "web_read", &lo_args, &mut ledger).await;
             assert!(lo_out.contains("blocked private/loopback IP"));
         });
+    }
+
+    #[test]
+    fn html_stripper_handles_numeric_entities_quoted_gt_and_pre_nesting() {
+        let html = r#"
+            <pre data-expr="a>b"><code>let q = &#x27;a&#x27;;
+let s = &#34;ok&#34;; // &amp;lt;stay-escaped&amp;gt; and &#39no-semi</code></pre>
+            <pre/>
+            <p> Dash &#8212; clean   spacing </p>
+        "#;
+        let out = strip_html_preserving_code(html);
+        assert!(out.contains("let q = 'a';"), "hex entity &#x27; should decode: {out}");
+        assert!(out.contains("let s = \"ok\";"), "decimal entity &#34; should decode: {out}");
+        assert!(out.contains("&lt;stay-escaped&gt;"), "single-pass must not double-decode &amp;lt;: {out}");
+        assert!(out.contains("'no-semi"), "unterminated numeric &#39 should decode: {out}");
+        assert!(!out.contains("b\">"), "quoted '>' inside attribute must not split tag: {out}");
+        assert!(out.contains("Dash \u{2014} clean spacing"), "self-closing <pre/> must not leave pre_depth stuck: {out}");
     }
 }

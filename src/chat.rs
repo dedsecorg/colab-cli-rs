@@ -1464,6 +1464,7 @@ struct TurnMetrics {
     total_tokens_override: Option<u64>,
     elapsed_secs: f64,
     emitted_chunks: u64,
+    tool_hops_used: usize,
 }
 
 impl TurnMetrics {
@@ -1511,6 +1512,13 @@ impl TurnMetrics {
                 }
             }
         }
+    }
+
+    fn prompt_tokens_only(&self) -> Option<u64> {
+        if let (Some(c), Some(p)) = (self.cache_tokens, self.prompt_eval_tokens) {
+            return Some(c + p);
+        }
+        self.prompt_total_override
     }
 
     fn current_context_tokens(&self, history_chars_fallback: usize) -> u64 {
@@ -1720,16 +1728,36 @@ impl ContextStats {
         history.iter().map(|m| self.estimate_message_tokens(m)).sum()
     }
 
-    fn observe_turn(&mut self, history: &[ChatMessage], metrics: &TurnMetrics) {
-        let exact = metrics.current_context_tokens(0);
-        if exact > 0 {
-            self.last_exact_context_tokens = Some(exact);
-            let total_bytes: usize = history.iter().map(|m| m.content.len() + 16).sum();
-            if total_bytes > 64 {
-                let measured = (exact as f64) / (total_bytes as f64);
-                // Clamp to sane tokenizer bounds (0.15 ..= 0.65 tok/byte) and blend smoothly
-                let clamped = measured.clamp(0.15, 0.65);
-                self.tokens_per_byte = (self.tokens_per_byte * 0.3) + (clamped * 0.7);
+    fn observe_turn(
+        &mut self,
+        history_after_reply: &[ChatMessage],
+        reply_bytes: usize,
+        metrics: &TurnMetrics,
+        web_enabled: bool,
+    ) {
+        // Multi-hop tool turns carry transient `role: "tool"` payloads in server timings that
+        // are not stored in `history_after_reply`; skip ratio calibration on those turns.
+        if metrics.tool_hops_used > 0 {
+            self.last_exact_context_tokens = None;
+            return;
+        }
+
+        if let Some(prompt_tok) = metrics.prompt_tokens_only().filter(|&p| p > 0) {
+            let reply_est = self.estimate_tokens(reply_bytes) + 6;
+            self.last_exact_context_tokens = Some(prompt_tok + reply_est);
+
+            let prompt_slice_len = history_after_reply.len().saturating_sub(1);
+            let prompt_bytes: usize = history_after_reply[..prompt_slice_len]
+                .iter()
+                .map(|m| m.content.len() + 16)
+                .sum();
+            let schema_overhead = if web_enabled { 420u64 } else { 0u64 };
+            let net_prompt_tok = prompt_tok.saturating_sub(schema_overhead);
+
+            if prompt_bytes >= 512 && net_prompt_tok > 0 {
+                let measured = (net_prompt_tok as f64) / (prompt_bytes as f64);
+                let clamped = measured.clamp(0.18, 0.42);
+                self.tokens_per_byte = (self.tokens_per_byte * 0.4) + (clamped * 0.6);
             }
         }
     }
@@ -2208,6 +2236,8 @@ pub async fn run_chat(
 ) -> Result<()> {
     let http = Client::builder()
         .no_proxy()
+        .pool_max_idle_per_host(0)
+        .tcp_nodelay(true)
         .connect_timeout(Duration::from_secs(10))
         .build()?;
 
@@ -3193,11 +3223,12 @@ pub async fn run_chat(
                         if server_max_ctx.is_none() {
                             server_max_ctx = fetch_server_max_context(&http, &active_base_url).await;
                         }
+                        let reply_bytes = reply.len();
                         history.push(ChatMessage {
                             role: "assistant".to_string(),
                             content: reply.clone(),
                         });
-                        ctx_stats.observe_turn(&history, &metrics);
+                        ctx_stats.observe_turn(&history, reply_bytes, &metrics, web_enabled);
                         let total_chars: usize = history.iter().map(|m| m.content.len()).sum();
                         println!();
                         eprintln!("{}\n", metrics.format_footer(server_max_ctx, total_chars));
@@ -3332,7 +3363,7 @@ pub async fn run_chat(
     Ok(())
 }
 
-const MAX_WEB_TOOL_HOPS: usize = 4;
+const MAX_WEB_TOOL_HOPS: usize = 6;
 
 #[derive(Default, Clone, Debug)]
 struct PendingToolCall {
@@ -3366,7 +3397,7 @@ async fn stream_completion(
         {
             if let Some(orig) = last_user.get("content").and_then(Value::as_str) {
                 let hinted = format!(
-                    "{orig}\n\n[Browser tools enabled: use gh_view, web_read, or web_search when external repository files or docs are needed. Cite source IDs (e.g. [S1]) with SPDX license details when adapting code, and optionally tag salience inline as [S1: 3 | key note] or [S2: 0 | unused].]"
+                    "{orig}\n\n[Browser tools active (gh_view, web_read, web_search): call tools ONLY when the prompt references external repos/URLs or requires verifying unfamiliar APIs — answer self-contained coding tasks directly without extra lookups. When reading files, prefer wider line spans (e.g. 120-250 lines) over many tiny slices. Cite [S#] + SPDX license when using fetched sources, and optionally tag salience inline as [S1: 3 | key note] or [S2: 0 | unused].]"
                 );
                 last_user["content"] = Value::String(hinted);
             }
@@ -3400,8 +3431,10 @@ async fn stream_completion(
         }
     };
 
-    for hop in 0..=MAX_WEB_TOOL_HOPS {
-        let allow_tools = tools_supported_on_backend && hop < MAX_WEB_TOOL_HOPS;
+    for hop in 0..=(MAX_WEB_TOOL_HOPS + 1) {
+        // Keep `tools` present across every hop so `llama-server --jinja` never invalidates its
+        // token-0 KV prefix cache or disables its `<tool_call>` parser on the final synthesis pass.
+        let allow_tools = tools_supported_on_backend;
         let body = build_completion_wire_body(
             &wire_messages,
             max_tokens,
@@ -3423,7 +3456,10 @@ async fn stream_completion(
         if !resp.status().is_success() {
             let status = resp.status();
             let err_text = resp.text().await.unwrap_or_default();
-            if allow_tools && hop == 0 && (status.as_u16() == 400 || status.as_u16() == 422 || status.as_u16() == 500 || status.as_u16() == 501) {
+            if allow_tools
+                && hop == 0
+                && matches!(status.as_u16(), 400 | 422 | 500 | 501)
+            {
                 eprintln!(
                     "\x1b[33m[colab] Backend rejected tool definitions (HTTP {status}; launch llama-server with `--jinja` for `/web` tool calls) — retrying without tools.\x1b[0m"
                 );
@@ -3620,7 +3656,25 @@ async fn stream_completion(
             return Ok(StreamOutcome::Completed(hop_reply, metrics));
         }
 
-        // Execute autonomous tool calls for this hop
+        if hop > MAX_WEB_TOOL_HOPS {
+            let fallback = if hop_reply.trim().is_empty() {
+                format!(
+                    "[Reached {MAX_WEB_TOOL_HOPS}/{MAX_WEB_TOOL_HOPS} browser tool hops without final text synthesis. Narrow the query or attach a specific file via @gh:owner/repo/path.]"
+                )
+            } else {
+                hop_reply
+            };
+            if print_model_prefix && !printed_answer_prefix {
+                print!("model> ");
+            }
+            if !fallback.is_empty() && !printed_answer_prefix {
+                print!("{fallback}");
+            }
+            io::stdout().flush()?;
+            metrics.elapsed_secs = first_token_at.unwrap_or(started).elapsed().as_secs_f64();
+            return Ok(StreamOutcome::Completed(fallback, metrics));
+        }
+
         if !hop_reply.is_empty() {
             println!();
             let _ = io::stdout().flush();
@@ -3628,6 +3682,8 @@ async fn stream_completion(
                 let _ = st.source_ledger.ingest_inline_markers(&hop_reply);
             }
         }
+
+        metrics.tool_hops_used += 1;
 
         let mut tc_wire = Vec::new();
         let mut resolved_calls = Vec::new();
@@ -3652,6 +3708,25 @@ async fn stream_completion(
             "tool_calls": tc_wire,
         }));
 
+        if hop == MAX_WEB_TOOL_HOPS {
+            eprintln!(
+                "\x1b[2m[web] (tool hop limit {MAX_WEB_TOOL_HOPS}/{MAX_WEB_TOOL_HOPS} reached — requesting final synthesis without network fetch)\x1b[0m"
+            );
+            for call in resolved_calls {
+                wire_messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "name": call.name,
+                    "content": format!(
+                        "[colab: Tool budget ({MAX_WEB_TOOL_HOPS}/{MAX_WEB_TOOL_HOPS} hops) exhausted for this turn; '{}' skipped. Write your complete final answer in plain text/Markdown now using the context already gathered.]",
+                        call.name
+                    ),
+                }));
+            }
+            continue;
+        }
+
+        let is_last_fetch_hop = hop + 1 == MAX_WEB_TOOL_HOPS;
         for call in resolved_calls {
             eprintln!(
                 "\x1b[2m[web] {}({})\x1b[0m",
@@ -3663,7 +3738,7 @@ async fn stream_completion(
                 .map(|st| st.source_ledger.clone())
                 .unwrap_or_default();
 
-            let (tool_out, summary) = tokio::select! {
+            let (mut tool_out, summary) = tokio::select! {
                 res = crate::browse::execute_web_tool(http, &call.name, &call.arguments, &mut ledger_snap) => res,
                 _ = tokio::signal::ctrl_c() => {
                     metrics.elapsed_secs = first_token_at.unwrap_or(started).elapsed().as_secs_f64();
@@ -3674,6 +3749,12 @@ async fn stream_completion(
             eprintln!("\x1b[2m[web]   -> {summary}\x1b[0m");
             if let Ok(mut st) = shared_state.lock() {
                 st.source_ledger = ledger_snap;
+            }
+
+            if is_last_fetch_hop {
+                tool_out.push_str(&format!(
+                    "\n\n[colab: Tool hop limit ({MAX_WEB_TOOL_HOPS}/{MAX_WEB_TOOL_HOPS}) reached for this turn. Synthesize your final answer now without calling additional tools.]"
+                ));
             }
 
             wire_messages.push(json!({
@@ -4198,5 +4279,57 @@ mod tests {
 
         let body_with_web = build_completion_wire_body(&wire, -1, 0.2, ThinkingMode::On, true);
         assert_eq!(body_with_web["tools"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn calibration_ignores_thinking_and_tool_hops_preventing_false_trim() {
+        let mut stats = ContextStats::default();
+        let big_code = "pub fn sample_line(x: usize) -> usize { x + 1 }\n".repeat(1300); // ~62.4 KB
+
+        // 1. Multi-hop tool turn with huge transient server tokens must NOT skew tokens_per_byte
+        let small_hist = vec![
+            ChatMessage { role: "user".into(), content: "Use gh_view".into() },
+            ChatMessage { role: "assistant".into(), content: "Short summary.".into() },
+        ];
+        let tool_metrics = TurnMetrics {
+            cache_tokens: Some(800),
+            prompt_eval_tokens: Some(9500),
+            gen_tokens: Some(1200),
+            tool_hops_used: 2,
+            ..Default::default()
+        };
+        let baseline_ratio = stats.tokens_per_byte;
+        stats.observe_turn(&small_hist, 14, &tool_metrics, true);
+        assert_eq!(stats.tokens_per_byte, baseline_ratio, "tool hops must not corrupt tokens_per_byte");
+        assert!(stats.last_exact_context_tokens.is_none());
+
+        // 2. Non-tool turn with 62 KB @file + 3,115 gen tokens (mostly <think>) calibrates strictly on prompt tokens
+        let mut heavy_hist = vec![
+            ChatMessage { role: "user".into(), content: "Turn 1 question".into() },
+            ChatMessage { role: "assistant".into(), content: "Turn 1 reply".into() },
+            ChatMessage { role: "user".into(), content: big_code },
+            ChatMessage { role: "assistant".into(), content: "Concise audit.".into() },
+        ];
+        let think_metrics = TurnMetrics {
+            cache_tokens: Some(17_612),
+            prompt_eval_tokens: Some(1_005),
+            gen_tokens: Some(3_115),
+            tool_hops_used: 0,
+            ..Default::default()
+        };
+        stats.observe_turn(&heavy_hist, 14, &think_metrics, true);
+        assert!(
+            stats.tokens_per_byte > 0.24 && stats.tokens_per_byte < 0.34,
+            "expected ~0.29 tok/byte, got {}",
+            stats.tokens_per_byte
+        );
+
+        // Next turn on a 32,768-token window must NOT falsely auto-trim Turn 1
+        heavy_hist.push(ChatMessage {
+            role: "user".into(),
+            content: "Follow-up question".into(),
+        });
+        let (evicted, est_tok, _) = auto_trim_history_for_budget(&mut heavy_hist, 32_768, -1, &mut stats);
+        assert!(evicted.is_empty(), "19k tokens on a 32k window must not auto-trim (est={est_tok})");
     }
 }
