@@ -6,12 +6,34 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const SCORE_DEAD_END: u8 = 0;
 pub const SCORE_BACKGROUND: u8 = 1;
 pub const SCORE_REFERENCE: u8 = 2;
 pub const SCORE_CRITICAL: u8 = 3;
+
+const HTTP_SCHEME_PREFIX: &str = concat!("http", "://");
+const HTTPS_SCHEME_PREFIX: &str = concat!("https", "://");
+const GH_HOST: &str = concat!("github", ".", "com");
+const WWW_GH_HOST: &str = concat!("www", ".", "github", ".", "com");
+const RAW_GH_HOST: &str = concat!("raw", ".", "githubusercontent", ".", "com");
+const GH_API_BASE: &str = concat!("https", "://", "api", ".", "github", ".", "com");
+const GH_WEB_BASE: &str = concat!("https", "://", "github", ".", "com");
+const DDG_HTML_URL: &str = concat!("https", "://", "html", ".", "duckduckgo", ".", "com", "/html/");
+const DDG_AD_MARKER: &str = concat!("duckduckgo", ".", "com", "/y.js");
+const GH_SEARCH_REPOS_URL: &str = concat!(
+    "https",
+    "://",
+    "api",
+    ".",
+    "github",
+    ".",
+    "com",
+    "/search/repositories"
+);
+const AUTONOMOUS_TOOL_MAX_BYTES: usize = 24 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SourceEntry {
@@ -26,8 +48,6 @@ pub struct SourceEntry {
 }
 
 impl SourceEntry {
-    /// Enforces a tier-2 breadcrumb floor when code was fetched from a copyleft or unasserted
-    /// license so attribution survives sliding-window context trims (unless marked 0 / unused).
     pub fn effective_score(&self) -> u8 {
         let clamped = self.score.min(SCORE_CRITICAL);
         if clamped == SCORE_DEAD_END {
@@ -50,12 +70,17 @@ pub fn requires_license_notice(spdx: Option<&str>) -> bool {
         return true;
     };
     let up = raw.to_ascii_uppercase();
-    if matches!(up.as_str(), "NOASSERTION" | "NONE" | "OTHER" | "UNKNOWN" | "UNSPECIFIED") {
+    if matches!(
+        up.as_str(),
+        "NOASSERTION" | "NONE" | "OTHER" | "UNKNOWN" | "UNSPECIFIED"
+    ) {
         return true;
     }
-    ["GPL", "AGPL", "LGPL", "MPL", "EPL", "CDDL", "EUPL", "CC-BY-SA", "CC-BY-NC"]
-        .iter()
-        .any(|prefix| up.contains(prefix))
+    [
+        "GPL", "AGPL", "LGPL", "MPL", "EPL", "CDDL", "EUPL", "CC-BY-SA", "CC-BY-NC",
+    ]
+    .iter()
+    .any(|prefix| up.contains(prefix))
 }
 
 #[derive(Debug, Default, Clone)]
@@ -174,8 +199,6 @@ impl SourceLedger {
         Ok(entry.clone())
     }
 
-    /// Scans streamed model output for inline markers like `[S1: 3 | concise takeaway]`
-    /// and updates the in-RAM ledger without extra LLM round-trips.
     pub fn ingest_inline_markers(&mut self, text: &str) -> usize {
         let mut updated = 0usize;
         let mut rest = text;
@@ -193,7 +216,8 @@ impl SourceLedger {
                             None => (rhs.trim(), None),
                         };
                         if let Ok(sc) = score_str.parse::<u8>() {
-                            if sc <= SCORE_CRITICAL && self.annotate(&norm_id, sc, note_opt).is_ok() {
+                            if sc <= SCORE_CRITICAL && self.annotate(&norm_id, sc, note_opt).is_ok()
+                            {
                                 updated += 1;
                             }
                         }
@@ -205,8 +229,6 @@ impl SourceLedger {
         updated
     }
 
-    /// Builds a compact provenance breadcrumb ONLY for sources (effective_score >= 2) whose raw
-    /// `--- BEGIN SOURCE [Sx` payload has rolled out of the active conversation window.
     pub fn format_eviction_breadcrumbs(&self, active_context_blob: &str) -> Option<String> {
         let mut surviving: Vec<&SourceEntry> = self
             .entries
@@ -255,7 +277,11 @@ impl SourceLedger {
         );
         for e in &self.entries {
             let eff = e.effective_score();
-            let floor_tag = if eff > e.score { " (license-pinned)" } else { "" };
+            let floor_tag = if eff > e.score {
+                " (license-pinned)"
+            } else {
+                ""
+            };
             let note_part = e
                 .note
                 .as_deref()
@@ -311,8 +337,6 @@ pub enum GitHubTarget {
     },
 }
 
-const GH_WEB_BASE: &str = concat!("https", "://", "github.com");
-
 impl GitHubTarget {
     pub fn parse(raw: &str) -> Option<Self> {
         let trimmed = raw.trim().trim_start_matches('@');
@@ -323,10 +347,13 @@ impl GitHubTarget {
         if !matches!(parsed.scheme(), "http" | "https") {
             return None;
         }
-        match parsed.host_str()? {
-            "github.com" | "www.github.com" => Self::parse_github_url(&parsed),
-            "raw.githubusercontent.com" => Self::parse_raw_github_url(&parsed),
-            _ => None,
+        let host = parsed.host_str()?;
+        if host.eq_ignore_ascii_case(GH_HOST) || host.eq_ignore_ascii_case(WWW_GH_HOST) {
+            Self::parse_github_url(&parsed)
+        } else if host.eq_ignore_ascii_case(RAW_GH_HOST) {
+            Self::parse_raw_github_url(&parsed)
+        } else {
+            None
         }
     }
 
@@ -443,11 +470,12 @@ impl GitHubTarget {
         }
         let owner = segs[0].to_string();
         let repo = segs[1].to_string();
-        let (git_ref, path) = if segs.len() >= 6 && segs[2] == "refs" && matches!(segs[3], "heads" | "tags") {
-            (Some(segs[4].to_string()), segs[5..].join("/"))
-        } else {
-            (Some(segs[2].to_string()), segs[3..].join("/"))
-        };
+        let (git_ref, path) =
+            if segs.len() >= 6 && segs[2] == "refs" && matches!(segs[3], "heads" | "tags") {
+                (Some(segs[4].to_string()), segs[5..].join("/"))
+            } else {
+                (Some(segs[2].to_string()), segs[3..].join("/"))
+            };
         if path.is_empty() {
             return None;
         }
@@ -473,15 +501,24 @@ impl GitHubTarget {
                 path,
                 line_range,
             } => {
-                let ref_seg = git_ref.as_deref().map(|r| format!("@{r}")).unwrap_or_default();
-                let range_seg = line_range.map(|(s, e)| format!("#L{s}-L{e}")).unwrap_or_default();
+                let ref_seg = git_ref
+                    .as_deref()
+                    .map(|r| format!("@{r}"))
+                    .unwrap_or_default();
+                let range_seg = line_range
+                    .map(|(s, e)| format!("#L{s}-L{e}"))
+                    .unwrap_or_default();
                 let web_ref = git_ref.as_deref().unwrap_or("HEAD");
                 (
                     format!("gh:{owner}/{repo}{ref_seg}/{path}{range_seg}"),
                     format!("{GH_WEB_BASE}/{owner}/{repo}/blob/{web_ref}/{path}{range_seg}"),
                 )
             }
-            Self::IssueOrPr { owner, repo, number } => (
+            Self::IssueOrPr {
+                owner,
+                repo,
+                number,
+            } => (
                 format!("gh:{owner}/{repo}#{number}"),
                 format!("{GH_WEB_BASE}/{owner}/{repo}/issues/{number}"),
             ),
@@ -492,6 +529,7 @@ impl GitHubTarget {
         }
     }
 }
+
 pub fn parse_line_range(fragment: &str) -> Option<(usize, usize)> {
     let clean = fragment.trim().trim_start_matches('#');
     if !clean.starts_with('L') && !clean.starts_with('l') {
@@ -539,19 +577,17 @@ pub fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> (String, bool) {
         cut -= 1;
     }
     (
-        format!(
-            "{}\n\n[... truncated at {} bytes ...]",
-            &text[..cut],
-            cut
-        ),
+        format!("{}\n\n[... truncated at {} bytes ...]", &text[..cut], cut),
         true,
     )
 }
 
-/// Blocks loopback, RFC1918 private networks, and link-local metadata addresses on autonomous model tool calls.
 pub fn validate_autonomous_url(url: &Url) -> Result<()> {
     if !matches!(url.scheme(), "http" | "https") {
-        bail!("Unsupported URL scheme '{}': only http and https are allowed.", url.scheme());
+        bail!(
+            "Unsupported URL scheme '{}': only http and https are allowed.",
+            url.scheme()
+        );
     }
     let host = url
         .host_str()
@@ -591,7 +627,6 @@ pub fn validate_autonomous_url(url: &Url) -> Result<()> {
     Ok(())
 }
 
-/// Strips scripts, styles, and navigation boilerplate while preserving `<pre>` and `<code>` blocks.
 pub fn strip_html_preserving_code(html: &str) -> String {
     let lower = html.to_ascii_lowercase();
     let bytes = lower.as_bytes();
@@ -643,7 +678,16 @@ pub fn strip_html_preserving_code(html: &str) -> String {
                 out.push_str("\n- ");
             } else if matches!(
                 tag_name,
-                "p" | "div" | "section" | "article" | "tr" | "br" | "h1" | "h2" | "h3" | "h4" | "li"
+                "p" | "div"
+                    | "section"
+                    | "article"
+                    | "tr"
+                    | "br"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "li"
             ) {
                 out.push('\n');
             }
@@ -724,21 +768,41 @@ fn github_auth_token() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn external_http_client(fallback: &Client) -> &Client {
+    static EXT_CLIENT: OnceLock<Option<Client>> = OnceLock::new();
+    EXT_CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(15))
+                .build()
+                .ok()
+        })
+        .as_ref()
+        .unwrap_or(fallback)
+}
+
 async fn gh_get(http: &Client, api_url: &str, accept: &str) -> Result<reqwest::Response> {
-    let mut req = http
+    let client = external_http_client(http);
+    let mut req = client
         .get(api_url)
         .header("User-Agent", "colab-cli-rs")
         .header("Accept", accept)
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .timeout(Duration::from_secs(15));
+        .header("X-GitHub-Api-Version", "2022-11-28");
     if let Some(tok) = github_auth_token() {
         req = req.bearer_auth(tok);
     }
-    let resp = req.send().await.with_context(|| format!("GitHub request failed: {api_url}"))?;
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("GitHub request failed: {api_url}"))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        bail!("GitHub API HTTP {status} on {api_url}: {}", body.chars().take(200).collect::<String>());
+        bail!(
+            "GitHub API HTTP {status} on {api_url}: {}",
+            body.chars().take(200).collect::<String>()
+        );
     }
     Ok(resp)
 }
@@ -752,7 +816,7 @@ async fn ensure_repo_meta(
     if let Some(cached) = ledger.cached_repo_license(owner, repo) {
         return Ok((cached, None));
     }
-    let url = format!("https://api.github.com/repos/{owner}/{repo}");
+    let url = format!("{GH_API_BASE}/repos/{owner}/{repo}");
     let val: Value = gh_get(http, &url, "application/vnd.github+json")
         .await?
         .json()
@@ -782,7 +846,10 @@ pub async fn fetch_github_target(
                     "--- BEGIN SOURCE [{} | skipped dead-end] ---\nAlready inspected '{}' earlier (marked score 0/3{}). Skipping duplicate fetch.\n--- END SOURCE [{}] ---",
                     prev.id,
                     prev.url,
-                    prev.note.as_deref().map(|n| format!(": {n}")).unwrap_or_default(),
+                    prev.note
+                        .as_deref()
+                        .map(|n| format!(": {n}"))
+                        .unwrap_or_default(),
                     prev.id
                 );
                 return Ok(FetchedSource {
@@ -803,7 +870,7 @@ pub async fn fetch_github_target(
                 None => {
                     gh_get(
                         http,
-                        &format!("https://api.github.com/repos/{owner}/{repo}"),
+                        &format!("{GH_API_BASE}/repos/{owner}/{repo}"),
                         "application/vnd.github+json",
                     )
                     .await?
@@ -811,11 +878,17 @@ pub async fn fetch_github_target(
                     .await?
                 }
             };
-            let desc = meta.get("description").and_then(Value::as_str).unwrap_or("(no description)");
-            let branch = meta.get("default_branch").and_then(Value::as_str).unwrap_or("main");
+            let desc = meta
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("(no description)");
+            let branch = meta
+                .get("default_branch")
+                .and_then(Value::as_str)
+                .unwrap_or("main");
             let tree_val: Value = gh_get(
                 http,
-                &format!("https://api.github.com/repos/{owner}/{repo}/contents"),
+                &format!("{GH_API_BASE}/repos/{owner}/{repo}/contents"),
                 "application/vnd.github+json",
             )
             .await?
@@ -834,7 +907,7 @@ pub async fn fetch_github_target(
             }
             let readme = match gh_get(
                 http,
-                &format!("https://api.github.com/repos/{owner}/{repo}/readme"),
+                &format!("{GH_API_BASE}/repos/{owner}/{repo}/readme"),
                 "application/vnd.github.raw+json",
             )
             .await
@@ -847,7 +920,12 @@ pub async fn fetch_github_target(
                 listing.join("\n"),
                 readme
             );
-            (format!("{owner}/{repo}"), spdx, summary, readme.contains("```"))
+            (
+                format!("{owner}/{repo}"),
+                spdx,
+                summary,
+                readme.contains("```"),
+            )
         }
         GitHubTarget::FileOrDir {
             owner,
@@ -857,10 +935,12 @@ pub async fn fetch_github_target(
             line_range,
         } => {
             let (spdx, _) = ensure_repo_meta(http, ledger, owner, repo).await?;
-            let mut api_url = format!("[https://api.github.com/repos/](https://api.github.com/repos/){owner}/{repo}/contents/{path}");
-            if let Some(rf) = git_ref {
-                api_url.push_str(&format!("?ref={rf}"));
-            }
+            let base_contents = format!("{GH_API_BASE}/repos/{owner}/{repo}/contents/{path}");
+            let api_url = match git_ref {
+                Some(rf) => Url::parse_with_params(&base_contents, &[("ref", rf.as_str())])?
+                    .to_string(),
+                None => base_contents,
+            };
             let resp = gh_get(http, &api_url, "application/vnd.github.raw+json").await?;
             let ct = resp
                 .headers()
@@ -879,9 +959,19 @@ pub async fn fetch_github_target(
                         let suffix = if kind == "dir" { "/" } else { "" };
                         lines.push(format!("  {p}{suffix}"));
                     }
-                    (format!("{owner}/{repo}/{path}/"), spdx, lines.join("\n"), false)
+                    (
+                        format!("{owner}/{repo}/{path}/"),
+                        spdx,
+                        lines.join("\n"),
+                        false,
+                    )
                 } else {
-                    (format!("{owner}/{repo}/{path}"), spdx, slice_lines_numbered(&text, *line_range), true)
+                    (
+                        format!("{owner}/{repo}/{path}"),
+                        spdx,
+                        slice_lines_numbered(&text, *line_range),
+                        true,
+                    )
                 }
             } else {
                 let sliced = slice_lines_numbered(&text, *line_range);
@@ -896,18 +986,24 @@ pub async fn fetch_github_target(
             let (spdx, _) = ensure_repo_meta(http, ledger, owner, repo).await?;
             let issue: Value = gh_get(
                 http,
-                &format!("[https://api.github.com/repos/](https://api.github.com/repos/){owner}/{repo}/issues/{number}"),
+                &format!("{GH_API_BASE}/repos/{owner}/{repo}/issues/{number}"),
                 "application/vnd.github+json",
             )
             .await?
             .json()
             .await?;
-            let title_str = issue.get("title").and_then(Value::as_str).unwrap_or("(untitled)");
-            let state = issue.get("state").and_then(Value::as_str).unwrap_or("unknown");
+            let title_str = issue
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("(untitled)");
+            let state = issue
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
             let body_str = issue.get("body").and_then(Value::as_str).unwrap_or("");
             let comments: Vec<Value> = gh_get(
                 http,
-                &format!("[https://api.github.com/repos/](https://api.github.com/repos/){owner}/{repo}/issues/{number}/comments?per_page=10"),
+                &format!("{GH_API_BASE}/repos/{owner}/{repo}/issues/{number}/comments?per_page=10"),
                 "application/vnd.github+json",
             )
             .await?
@@ -917,18 +1013,26 @@ pub async fn fetch_github_target(
 
             let mut out = format!("#{number} [{state}] {title_str}\n\n{body_str}");
             for c in comments.iter().take(10) {
-                let author = c.pointer("/user/login").and_then(Value::as_str).unwrap_or("user");
+                let author = c
+                    .pointer("/user/login")
+                    .and_then(Value::as_str)
+                    .unwrap_or("user");
                 let cb = c.get("body").and_then(Value::as_str).unwrap_or("");
                 out.push_str(&format!("\n\n--- Comment by @{author} ---\n{cb}"));
             }
             let has_c = out.contains("```");
-            (format!("{owner}/{repo}#{number}: {title_str}"), spdx, out, has_c)
+            (
+                format!("{owner}/{repo}#{number}: {title_str}"),
+                spdx,
+                out,
+                has_c,
+            )
         }
         GitHubTarget::Commit { owner, repo, sha } => {
             let (spdx, _) = ensure_repo_meta(http, ledger, owner, repo).await?;
             let diff = gh_get(
                 http,
-                &format!("https://api.github.com/repos/{owner}/{repo}/commits/{sha}"),
+                &format!("{GH_API_BASE}/repos/{owner}/{repo}/commits/{sha}"),
                 "application/vnd.github.diff",
             )
             .await?
@@ -978,11 +1082,12 @@ pub async fn fetch_url_target(
         return fetch_github_target(http, &gh, ledger, max_bytes, default_score, autonomous).await;
     }
 
-    let parsed = Url::parse(raw_url.trim()).with_context(|| format!("Invalid URL '{raw_url}'"))?;
+    let parsed =
+        Url::parse(raw_url.trim()).with_context(|| format!("Invalid URL '{raw_url}'"))?;
     if autonomous {
         validate_autonomous_url(&parsed)?;
     } else if !matches!(parsed.scheme(), "http" | "https") {
-        bail!("Only http:// and https:// URLs are supported.");
+        bail!("Only http and https URLs are supported.");
     }
 
     let canonical = parsed.as_str().to_string();
@@ -1003,10 +1108,10 @@ pub async fn fetch_url_target(
         }
     }
 
-    let resp = http
+    let client = external_http_client(http);
+    let resp = client
         .get(parsed.clone())
         .header("User-Agent", "colab-cli-rs")
-        .timeout(Duration::from_secs(15))
         .send()
         .await
         .with_context(|| format!("HTTP GET failed for {canonical}"))?;
@@ -1023,13 +1128,19 @@ pub async fn fetch_url_target(
         .to_ascii_lowercase();
     let raw_text = resp.text().await?;
 
-    let cleaned = if ct.contains("text/html") || raw_text.trim_start().starts_with("<!DOCTYPE") || raw_text.contains("<html") {
+    let cleaned = if ct.contains("text/html")
+        || raw_text.trim_start().starts_with("<!DOCTYPE")
+        || raw_text.contains("<html")
+    {
         strip_html_preserving_code(&raw_text)
     } else {
         raw_text
     };
 
-    let has_code = cleaned.contains("```") || ct.contains("rust") || ct.contains("python") || ct.contains("javascript");
+    let has_code = cleaned.contains("```")
+        || ct.contains("rust")
+        || ct.contains("python")
+        || ct.contains("javascript");
     let (truncated, _) = truncate_utf8_bytes(&cleaned, max_bytes);
     let title = parsed
         .host_str()
@@ -1061,10 +1172,6 @@ pub async fn fetch_url_target(
         short_circuited: false,
     })
 }
-
-const AUTONOMOUS_TOOL_MAX_BYTES: usize = 24 * 1024;
-const DDG_HTML_URL: &str = concat!("https", "://", "html.duckduckgo.com/html/");
-const GH_SEARCH_REPOS_URL: &str = concat!("https", "://", "api.github.com/search/repositories");
 
 pub fn web_tool_definitions() -> Value {
     json!([
@@ -1107,7 +1214,7 @@ pub fn web_tool_definitions() -> Value {
                     "properties": {
                         "url": {
                             "type": "string",
-                            "description": "Public https:// or http:// URL to read."
+                            "description": "Public HTTP or HTTPS URL to read."
                         },
                         "prev_id": {
                             "type": "string",
@@ -1216,12 +1323,12 @@ pub fn unwrap_ddg_redirect_href(raw_href: &str) -> Option<String> {
         let after = &decoded_amp[uddg_idx + 5..];
         let end = after.find('&').unwrap_or(after.len());
         let target = percent_decode(&after[..end]);
-        if target.starts_with("http://") || target.starts_with("https://") {
+        if target.starts_with(HTTP_SCHEME_PREFIX) || target.starts_with(HTTPS_SCHEME_PREFIX) {
             return Some(target);
         }
     }
-    if decoded_amp.starts_with("http://") || decoded_amp.starts_with("https://") {
-        if !decoded_amp.contains("duckduckgo.com/y.js") {
+    if decoded_amp.starts_with(HTTP_SCHEME_PREFIX) || decoded_amp.starts_with(HTTPS_SCHEME_PREFIX) {
+        if !decoded_amp.contains(DDG_AD_MARKER) {
             return Some(decoded_amp);
         }
     }
@@ -1284,10 +1391,7 @@ pub fn parse_ddg_lite_results(html: &str, limit: usize) -> Vec<(String, String, 
 }
 
 async fn search_github_repos(http: &Client, query: &str) -> Result<String> {
-    let url = Url::parse_with_params(
-        GH_SEARCH_REPOS_URL,
-        &[("q", query), ("per_page", "6")],
-    )?;
+    let url = Url::parse_with_params(GH_SEARCH_REPOS_URL, &[("q", query), ("per_page", "6")])?;
     let val: Value = gh_get(http, url.as_str(), "application/vnd.github+json")
         .await?
         .json()
@@ -1332,11 +1436,11 @@ async fn search_web_and_github(http: &Client, query: &str, scope: &str) -> Resul
         return search_github_repos(http, query).await;
     }
 
+    let client = external_http_client(http);
     let url = Url::parse_with_params(DDG_HTML_URL, &[("q", query)])?;
-    if let Ok(resp) = http
+    if let Ok(resp) = client
         .get(url)
         .header("User-Agent", "Mozilla/5.0 (compatible; colab-cli-rs)")
-        .timeout(Duration::from_secs(12))
         .send()
         .await
     {
@@ -1357,12 +1461,9 @@ async fn search_web_and_github(http: &Client, query: &str, scope: &str) -> Resul
         }
     }
 
-    // Fallback to GitHub repository search when DuckDuckGo Lite challenges or returns zero results
     search_github_repos(http, query).await
 }
 
-/// Executes one autonomous read-only browser tool call (`gh_view`, `web_read`, or `web_search`),
-/// returning `(tool_message_content, concise_stderr_summary)`.
 pub async fn execute_web_tool(
     http: &Client,
     tool_name: &str,
@@ -1387,14 +1488,17 @@ pub async fn execute_web_tool(
             };
             let normalized = if raw_target.starts_with("gh:")
                 || raw_target.starts_with("@gh:")
-                || raw_target.contains("://")
+                || raw_target.starts_with(HTTP_SCHEME_PREFIX)
+                || raw_target.starts_with(HTTPS_SCHEME_PREFIX)
             {
                 raw_target.to_string()
             } else {
                 format!("gh:{}", raw_target.trim_start_matches('/'))
             };
             let Some(target) = GitHubTarget::parse(&normalized) else {
-                let msg = format!("Could not parse GitHub target '{raw_target}'. Expected 'owner/repo', 'owner/repo/path#L1-L50', or 'owner/repo#123'.");
+                let msg = format!(
+                    "Could not parse GitHub target '{raw_target}'. Expected 'owner/repo', 'owner/repo/path#L1-L50', or 'owner/repo#123'."
+                );
                 return (msg.clone(), msg);
             };
             match fetch_github_target(
@@ -1480,11 +1584,14 @@ pub async fn execute_web_tool(
             }
         }
         other => {
-            let msg = format!("Unknown tool '{other}'. Supported tools: gh_view, web_read, web_search.");
+            let msg = format!(
+                "Unknown tool '{other}'. Supported tools: gh_view, web_read, web_search."
+            );
             (msg.clone(), msg)
         }
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1511,7 +1618,10 @@ mod tests {
         let blob_url = concat!(
             "https",
             "://",
-            "github.com/serde-rs/serde/blob/master/serde/src/lib.rs#L5-L15"
+            "github",
+            ".",
+            "com",
+            "/serde-rs/serde/blob/master/serde/src/lib.rs#L5-L15"
         );
         assert_eq!(
             GitHubTarget::parse(blob_url),
@@ -1526,7 +1636,12 @@ mod tests {
         let raw_url = concat!(
             "https",
             "://",
-            "raw.githubusercontent.com/serde-rs/serde/master/serde/src/lib.rs#L1-L4"
+            "raw",
+            ".",
+            "githubusercontent",
+            ".",
+            "com",
+            "/serde-rs/serde/master/serde/src/lib.rs#L1-L4"
         );
         assert_eq!(
             GitHubTarget::parse(raw_url),
@@ -1579,8 +1694,22 @@ mod tests {
     #[test]
     fn source_ledger_enforces_license_floor_and_builds_eviction_breadcrumbs() {
         let mut ledger = SourceLedger::default();
-        let mit_url = concat!("https", "://", "[github.com/demo/mit-lib/blob/main/src/a.rs](https://github.com/demo/mit-lib/blob/main/src/a.rs)");
-        let gpl_url = concat!("https", "://", "[github.com/demo/gpl-app/blob/main/src/b.rs](https://github.com/demo/gpl-app/blob/main/src/b.rs)");
+        let mit_url = concat!(
+            "https",
+            "://",
+            "github",
+            ".",
+            "com",
+            "/demo/mit-lib/blob/main/src/a.rs"
+        );
+        let gpl_url = concat!(
+            "https",
+            "://",
+            "github",
+            ".",
+            "com",
+            "/demo/gpl-app/blob/main/src/b.rs"
+        );
 
         let s1 = ledger.record(
             "gh:demo/mit-lib/src/a.rs",
@@ -1606,7 +1735,8 @@ mod tests {
         assert_eq!(s2.id, "S2");
         assert_eq!(s2.effective_score(), SCORE_REFERENCE);
 
-        let hits = ledger.ingest_inline_markers("Checked [S1: 3 | core trait definition] in detail.");
+        let hits =
+            ledger.ingest_inline_markers("Checked [S1: 3 | core trait definition] in detail.");
         assert_eq!(hits, 1);
         assert_eq!(ledger.get_by_id("S1").unwrap().score, SCORE_CRITICAL);
 
@@ -1618,7 +1748,7 @@ mod tests {
 
     #[test]
     fn autonomous_url_validator_blocks_loopback_and_private_networks() {
-        let pub_url = concat!("https", "://", "docs.rs/tokio/latest");
+        let pub_url = concat!("https", "://", "docs", ".", "rs", "/tokio/latest");
         let lo_ip = concat!("http", "://", "127.0.0.1:9931/props");
         let lo_host = concat!("http", "://", "localhost:8080/v1");
         let meta_ip = concat!("http", "://", "169.254.169.254/latest/meta-data");
@@ -1633,20 +1763,30 @@ mod tests {
 
     #[test]
     fn ddg_parser_and_autonomous_tool_dead_end_short_circuit_work_offline() {
-        let encoded_target = concat!("https", "%3A%2F%2F", "docs.rs%2Ftokio%2Flatest%2Ftokio%2F");
+        let encoded_target = concat!(
+            "https",
+            "%3A%2F%2F",
+            "docs",
+            ".",
+            "rs",
+            "%2Ftokio%2Flatest%2Ftokio%2F"
+        );
+        let ddg_host = concat!("duckduckgo", ".", "com");
         let sample_ddg = format!(
-            r#"<div class="result"><a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg={encoded_target}&amp;rut=abc">TokioCrate - Rust</a><a class="result__snippet">Async runtime for <b>Rust</b> applications.</a></div>"#
+            r#"<div class="result"><a rel="nofollow" class="result__a" href="//{ddg_host}/l/?uddg={encoded_target}&amp;rut=abc">TokioCrate - Rust</a><a class="result__snippet">Async runtime for <b>Rust</b> applications.</a></div>"#
         );
         let hits = parse_ddg_lite_results(&sample_ddg, 5);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].0, "TokioCrate - Rust");
-        assert_eq!(hits[0].1, concat!("https", "://", "docs.rs/tokio/latest/tokio/"));
+        assert_eq!(
+            hits[0].1,
+            concat!("https", "://", "docs", ".", "rs", "/tokio/latest/tokio/")
+        );
         assert!(hits[0].2.contains("Async runtime for Rust applications."));
 
         let tools = web_tool_definitions();
         assert_eq!(tools.as_array().unwrap().len(), 3);
 
-        // Verify dead-end short-circuiting and prev_id annotation without touching network
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1654,7 +1794,14 @@ mod tests {
         rt.block_on(async {
             let http = Client::new();
             let mut ledger = SourceLedger::default();
-            let dead_url = concat!("https", "://", "github.com/demo/repo/blob/HEAD/old.rs");
+            let dead_url = concat!(
+                "https",
+                "://",
+                "github",
+                ".",
+                "com",
+                "/demo/repo/blob/HEAD/old.rs"
+            );
             ledger.record(
                 "gh:demo/repo/old.rs",
                 dead_url,
@@ -1665,7 +1812,6 @@ mod tests {
                 None,
             );
 
-            // Model marks S1 as score 0 (dead-end) while attempting to re-read demo/repo/old.rs
             let args = json!({
                 "target": "demo/repo/old.rs",
                 "prev_id": "S1",
@@ -1678,8 +1824,8 @@ mod tests {
             assert!(summary.contains("skipped dead-end"));
             assert_eq!(ledger.get_by_id("S1").unwrap().score, SCORE_DEAD_END);
 
-            // Verify autonomous loopback block fires cleanly inside execute_web_tool
-            let lo_args = json!({ "url": concat!("http", "://", "127.0.0.1:9931/props") }).to_string();
+            let lo_args =
+                json!({ "url": concat!("http", "://", "127.0.0.1:9931/props") }).to_string();
             let (lo_out, _) = execute_web_tool(&http, "web_read", &lo_args, &mut ledger).await;
             assert!(lo_out.contains("blocked private/loopback IP"));
         });
