@@ -98,6 +98,7 @@ colab chat -s my-gpu --remote-port 8080 --temperature 0.2
 # Resume a saved transcript or connect directly to a custom/local endpoint
 colab chat --resume
 colab chat --endpoint 127.0.0.1:8080 --resume
+colab chat --think hide
 
 # Single-shot streamed query with inline @file context expansion
 colab chat -p "Review error handling in @src/ssh.rs and suggest improvements"
@@ -123,6 +124,7 @@ colab chat -p "Review error handling in @src/ssh.rs and suggest improvements"
 | /save [--full] <path> | Write the last fenced code block (or --full reply) to <path> |
 | /copy [code\|reply\|prompt\|all] | Copy last code block, last reply, last prompt, or full transcript to clipboard |
 | /ctx | Show live context window bar, token breakdown (Pinned KV vs System vs Chat turns), and auto-trim stats |
+| /think [on\|hide\|off] [--save] | Stream live dim `[thinking]` reasoning (`on`), collapse to a compact counter (`hide`), or disable model thinking (`off`); `--save` persists in `~/.config/colab-cli/settings.json` |
 | /transcript [name] / /resume [name] / /history [n\|all] | Save or reload a structured Markdown transcript in .colab/transcripts/ (preserves active vs removed turns) |
 | /endpoint [host:port] / /retry | Hot-swap to a local or external OpenAI-compatible server mid-chat (carrying all in-RAM turns over) and retry an interrupted prompt |
 | /pinned / /system <text> / /clear | Inspect pinned KV-prefix stats, update system prompt (preserving token-0 prefix), or reset conversation turns |

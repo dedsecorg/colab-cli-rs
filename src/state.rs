@@ -68,6 +68,8 @@ pub struct Settings {
     pub public_api_supported: Option<bool>,
     #[serde(default)]
     pub tunnel_api_supported: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_thinking: Option<String>,
 }
 
 fn default_update_url() -> String {
@@ -93,6 +95,7 @@ impl Default for Settings {
             use_public_api: false,
             public_api_supported: None,
             tunnel_api_supported: None,
+            chat_thinking: None,
         }
     }
 }

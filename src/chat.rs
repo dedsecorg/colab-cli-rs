@@ -508,6 +508,10 @@ impl Completer for ChatHelper {
                 "/resume ",
                 "/retry",
                 "/save ",
+                "/think",
+                "/think hide",
+                "/think off",
+                "/think on",
                 "/transcript",
                 "/transcript ",
                 "/system ",
@@ -1038,11 +1042,27 @@ fn split_attachments_from_user_prompt(raw: &str) -> (usize, &str) {
     let mut rest = raw;
     let mut files = 0usize;
     while let Some(after_begin) = rest.strip_prefix("--- BEGIN FILE: ") {
-        let Some(end_marker_pos) = after_begin.find("--- END FILE ---") else {
+        let Some(header_nl) = after_begin.find('\n') else {
             break;
         };
-        files += 1;
-        rest = after_begin[end_marker_pos + "--- END FILE ---".len()..].trim_start_matches(['\r', '\n']);
+        let label_end = after_begin[..header_nl].trim_end_matches('\r');
+        let end_with_label = label_end
+            .strip_suffix(" ---")
+            .map(|lbl| format!("--- END FILE: {lbl} ---"));
+
+        if let Some(ref exact_end) = end_with_label {
+            if let Some(pos) = after_begin.find(exact_end.as_str()) {
+                files += 1;
+                rest = after_begin[pos + exact_end.len()..].trim_start_matches(['\r', '\n']);
+                continue;
+            }
+        }
+        if let Some(pos) = after_begin.find("--- END FILE ---") {
+            files += 1;
+            rest = after_begin[pos + "--- END FILE ---".len()..].trim_start_matches(['\r', '\n']);
+            continue;
+        }
+        break;
     }
     (files, rest)
 }
@@ -1104,6 +1124,68 @@ fn render_resumed_scrollback(turns: &[TranscriptTurn], max_turns: Option<usize>)
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThinkingMode {
+    On,
+    Hide,
+    Off,
+}
+
+impl ThinkingMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "show" | "1" => Some(Self::On),
+            "hide" | "hidden" | "collapse" | "quiet" => Some(Self::Hide),
+            "off" | "false" | "disable" | "none" | "0" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Hide => "hide",
+            Self::Off => "off",
+        }
+    }
+}
+
+fn load_saved_thinking_mode() -> Option<ThinkingMode> {
+    let store = crate::state::SettingsStore::new().ok()?;
+    let settings = store.load();
+    settings.chat_thinking.as_deref().and_then(ThinkingMode::parse)
+}
+
+fn save_thinking_mode_to_profile(mode: ThinkingMode) -> Result<PathBuf> {
+    let store = crate::state::SettingsStore::new()?;
+    let mut settings = store.load();
+    settings.chat_thinking = Some(mode.as_str().to_string());
+    store.save(&settings)?;
+    Ok(crate::state::default_colab_dir()?.join("settings.json"))
+}
+
+fn build_completion_request_body(
+    messages: &[ChatMessage],
+    max_tokens: i64,
+    temperature: f64,
+    thinking_mode: ThinkingMode,
+) -> Value {
+    let mut body = json!({
+        "messages": messages,
+        "stream": true,
+        "cache_prompt": true,
+        "timings_per_token": true,
+        "stream_options": { "include_usage": true },
+        "n_predict": max_tokens,
+        "temperature": temperature,
+    });
+    if thinking_mode == ThinkingMode::Off {
+        body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+        body["reasoning_budget"] = json!(0);
+    }
+    body
+}
+
 pub struct ChatOptions {
     pub identity: Option<String>,
     pub port: u16,
@@ -1117,6 +1199,7 @@ pub struct ChatOptions {
     pub max_attach_bytes: usize,
     pub resume: Option<String>,
     pub endpoint: Option<String>,
+    pub think: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1958,6 +2041,12 @@ pub async fn run_chat(
     }
 
     let mut server_max_ctx = fetch_server_max_context(&http, &active_base_url).await;
+    let mut thinking_mode = opts
+        .think
+        .as_deref()
+        .and_then(ThinkingMode::parse)
+        .or_else(load_saved_thinking_mode)
+        .unwrap_or(ThinkingMode::On);
 
     // Load pinned preset directory (token-0 KV prefix cache)
     let active_preset_dir = if opts.no_preset {
@@ -2066,6 +2155,8 @@ pub async fn run_chat(
             &history,
             opts.max_tokens,
             opts.temperature,
+            thinking_mode,
+            false,
         )
         .await?;
         println!();
@@ -2077,12 +2168,13 @@ pub async fn run_chat(
     }
 
     eprintln!(
-        "[colab] Interactive LLM Chat (100% in-RAM history).\n\
+        "[colab] Interactive LLM Chat (100% in-RAM history | thinking: {}).\n\
          [colab] Context:  Max window: {} | Pinned prefix dir: {}\n\
          [colab] Mentions: Type @file or @folder anywhere (+ Tab to autocomplete)\n\
          [colab] Keys:     Enter=send | Shift+Enter / Alt+Enter / Ctrl+J / '\\'=newline | Ctrl+V=smart multi-line paste\n\
          [colab]           Alt+S=save transcript | Ctrl+A=copy draft | 2x Ctrl+A=copy all | Alt+C=copy code/reply | Ctrl+Shift+Del=clear | 2x Ctrl+C=exit\n\
-         [colab] Commands: /ctx, /history [n|all], /transcript [name], /resume [name], /endpoint [host:port], /retry, /save [--full] <path>, /pinned, /copy, /paste, /attach, /system, /clear, /exit\n",
+         [colab] Commands: /ctx, /think [on|hide|off] [--save], /history [n|all], /transcript [name], /resume [name], /endpoint [host:port], /retry, /save [--full] <path>, /pinned, /copy, /paste, /attach, /system, /clear, /exit\n",
+        thinking_mode.as_str(),
         server_max_ctx
             .map(|m| format!("{} tokens", format_u64_commas(m)))
             .unwrap_or_else(|| "auto (probing on turn 1)".to_string()),
@@ -2183,6 +2275,67 @@ pub async fn run_chat(
 
                 if matches!(trimmed, "/exit" | "/quit") {
                     break;
+                }
+                if trimmed == "/think" || trimmed.starts_with("/think ") {
+                    let _ = rl.add_history_entry(trimmed);
+                    let rest = trimmed.strip_prefix("/think").unwrap_or("").trim();
+                    if rest.is_empty() {
+                        let saved_note = load_saved_thinking_mode()
+                            .map(|m| format!("saved in settings.json: {}", m.as_str()))
+                            .unwrap_or_else(|| "not saved in settings.json (default: on)".to_string());
+                        eprintln!(
+                            "[colab] Active thinking mode: {} ({})",
+                            thinking_mode.as_str(),
+                            saved_note
+                        );
+                        eprintln!(
+                            "[colab] Usage: /think <on|hide|off> [--save]  (on = dim live reasoning, hide = compact counter, off = skip model thinking)"
+                        );
+                        continue;
+                    }
+                    let mut save_flag = false;
+                    let mut mode_token: Option<&str> = None;
+                    for tok in rest.split_whitespace() {
+                        if matches!(tok, "--save" | "-s" | "save") {
+                            save_flag = true;
+                        } else if mode_token.is_none() {
+                            mode_token = Some(tok);
+                        } else {
+                            mode_token = Some("");
+                            break;
+                        }
+                    }
+                    let target_mode = match mode_token {
+                        None => Some(thinking_mode),
+                        Some(m) => ThinkingMode::parse(m),
+                    };
+                    match target_mode {
+                        Some(new_mode) => {
+                            thinking_mode = new_mode;
+                            if save_flag {
+                                match save_thinking_mode_to_profile(thinking_mode) {
+                                    Ok(p) => eprintln!(
+                                        "[colab] Thinking mode -> '{}' (saved persistently to '{}').",
+                                        thinking_mode.as_str(),
+                                        p.display()
+                                    ),
+                                    Err(e) => eprintln!(
+                                        "[colab] Thinking mode -> '{}' for this session, failed saving to settings.json: {e}",
+                                        thinking_mode.as_str()
+                                    ),
+                                }
+                            } else {
+                                eprintln!(
+                                    "[colab] Thinking mode -> '{}' for this session (append `--save` to persist in ~/.config/colab-cli/settings.json).",
+                                    thinking_mode.as_str()
+                                );
+                            }
+                        }
+                        None => eprintln!(
+                            "[colab] Invalid thinking mode. Usage: /think <on|hide|off> [--save]"
+                        ),
+                    }
+                    continue;
                 }
                 if trimmed == "/history" || trimmed.starts_with("/history ") {
                     let _ = rl.add_history_entry(trimmed);
@@ -2603,7 +2756,7 @@ pub async fn run_chat(
                     }
                 }
 
-                print!("\nmodel> ");
+                println!();
                 io::stdout().flush()?;
 
                 match stream_completion(
@@ -2612,6 +2765,8 @@ pub async fn run_chat(
                     &history,
                     opts.max_tokens,
                     opts.temperature,
+                    thinking_mode,
+                    true,
                 )
                 .await
                 {
@@ -2763,17 +2918,11 @@ async fn stream_completion(
     messages: &[ChatMessage],
     max_tokens: i64,
     temperature: f64,
+    thinking_mode: ThinkingMode,
+    print_model_prefix: bool,
 ) -> Result<StreamOutcome> {
     let url = format!("{base_url}/v1/chat/completions");
-    let body = json!({
-        "messages": messages,
-        "stream": true,
-        "cache_prompt": true,
-        "timings_per_token": true,
-        "stream_options": { "include_usage": true },
-        "n_predict": max_tokens,
-        "temperature": temperature,
-    });
+    let body = build_completion_request_body(messages, max_tokens, temperature, thinking_mode);
 
     let started = Instant::now();
     let mut metrics = TurnMetrics::default();
@@ -2798,11 +2947,36 @@ async fn stream_completion(
     let mut sse_buf = String::new();
     let mut assistant_reply = String::new();
     let mut first_token_at: Option<Instant> = None;
+    let mut in_reasoning = false;
+    let mut hidden_reasoning_chunks: u64 = 0;
+    let mut printed_answer_prefix = false;
+
+    let close_reasoning_ui = |active: &mut bool, mode: ThinkingMode, newline_after_on: bool| {
+        if *active {
+            *active = false;
+            match mode {
+                ThinkingMode::On => {
+                    if newline_after_on {
+                        eprint!("\x1b[0m\n\n");
+                    } else {
+                        eprint!("\x1b[0m");
+                    }
+                    let _ = io::stderr().flush();
+                }
+                ThinkingMode::Hide => {
+                    eprint!("\r\x1b[2K\x1b[0m");
+                    let _ = io::stderr().flush();
+                }
+                ThinkingMode::Off => {}
+            }
+        }
+    };
 
     loop {
         let maybe_chunk = tokio::select! {
             biased;
             _ = tokio::signal::ctrl_c() => {
+                close_reasoning_ui(&mut in_reasoning, thinking_mode, false);
                 metrics.elapsed_secs = first_token_at.unwrap_or(started).elapsed().as_secs_f64();
                 return Ok(StreamOutcome::Aborted(assistant_reply, metrics));
             }
@@ -2813,7 +2987,13 @@ async fn stream_completion(
             break;
         };
 
-        let bytes = match chunk { Ok(b) => b, Err(e) => return Ok(StreamOutcome::Disconnected(assistant_reply, e.to_string())) };
+        let bytes = match chunk {
+            Ok(b) => b,
+            Err(e) => {
+                close_reasoning_ui(&mut in_reasoning, thinking_mode, false);
+                return Ok(StreamOutcome::Disconnected(assistant_reply, e.to_string()));
+            }
+        };
         sse_buf.push_str(&String::from_utf8_lossy(&bytes));
 
         while let Some(nl_pos) = sse_buf.find('\n') {
@@ -2826,12 +3006,54 @@ async fn stream_completion(
             if let Some(data) = line.strip_prefix("data:") {
                 let payload = data.trim();
                 if payload == "[DONE]" {
+                    close_reasoning_ui(&mut in_reasoning, thinking_mode, true);
+                    if print_model_prefix && !printed_answer_prefix {
+                        print!("model> ");
+                        io::stdout().flush()?;
+                    }
                     metrics.elapsed_secs = first_token_at.unwrap_or(started).elapsed().as_secs_f64();
                     return Ok(StreamOutcome::Completed(assistant_reply, metrics));
                 }
                 if let Ok(val) = serde_json::from_str::<Value>(payload) {
                     metrics.ingest_sse_json(&val);
-                    if let Some(tok) = val
+                    if let Some(rtok) = val
+                        .pointer("/choices/0/delta/reasoning_content")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| {
+                            val.pointer("/choices/0/delta/reasoning")
+                                .and_then(|v| v.as_str())
+                        })
+                    {
+                        if !rtok.is_empty() {
+                            if first_token_at.is_none() {
+                                first_token_at = Some(Instant::now());
+                            }
+                            metrics.emitted_chunks += 1;
+                            match thinking_mode {
+                                ThinkingMode::On => {
+                                    if !in_reasoning {
+                                        in_reasoning = true;
+                                        eprint!("\x1b[2m[thinking] ");
+                                    }
+                                    eprint!("{rtok}");
+                                    let _ = io::stderr().flush();
+                                }
+                                ThinkingMode::Hide => {
+                                    in_reasoning = true;
+                                    hidden_reasoning_chunks += 1;
+                                    if hidden_reasoning_chunks == 1 || hidden_reasoning_chunks % 8 == 0 {
+                                        eprint!(
+                                            "\r\x1b[2m[thinking... {} tok]\x1b[0m",
+                                            hidden_reasoning_chunks
+                                        );
+                                        let _ = io::stderr().flush();
+                                    }
+                                }
+                                ThinkingMode::Off => {}
+                            }
+                        }
+                    }
+                    if let Some(raw_tok) = val
                         .pointer("/choices/0/delta/content")
                         .and_then(|v| v.as_str())
                         .or_else(|| {
@@ -2839,7 +3061,17 @@ async fn stream_completion(
                                 .and_then(|v| v.as_str())
                         })
                     {
+                        let tok = if assistant_reply.is_empty() {
+                            raw_tok.trim_start_matches(['\r', '\n'])
+                        } else {
+                            raw_tok
+                        };
                         if !tok.is_empty() {
+                            close_reasoning_ui(&mut in_reasoning, thinking_mode, true);
+                            if print_model_prefix && !printed_answer_prefix {
+                                printed_answer_prefix = true;
+                                print!("model> ");
+                            }
                             if first_token_at.is_none() {
                                 first_token_at = Some(Instant::now());
                             }
@@ -2854,6 +3086,11 @@ async fn stream_completion(
         }
     }
 
+    close_reasoning_ui(&mut in_reasoning, thinking_mode, true);
+    if print_model_prefix && !printed_answer_prefix {
+        print!("model> ");
+        io::stdout().flush()?;
+    }
     metrics.elapsed_secs = first_token_at.unwrap_or(started).elapsed().as_secs_f64();
     Ok(StreamOutcome::Completed(assistant_reply, metrics))
 }
@@ -3259,5 +3496,39 @@ mod tests {
         assert!(!rendered.contains("fn huge_dump()"), "raw file dump must not flood terminal scrollback");
         assert!(rendered.contains("model> Looks clean and isolated."));
         assert!(rendered.contains("Draft aborted query [removed from model context]"));
+    }
+
+    #[test]
+    fn thinking_mode_preserves_llama_cache_fields_and_injects_disable_kwargs_when_off() {
+        assert_eq!(ThinkingMode::parse("on"), Some(ThinkingMode::On));
+        assert_eq!(ThinkingMode::parse("HIDE"), Some(ThinkingMode::Hide));
+        assert_eq!(ThinkingMode::parse("off"), Some(ThinkingMode::Off));
+        assert_eq!(ThinkingMode::parse("bogus"), None);
+
+        let msgs = vec![ChatMessage {
+            role: "user".to_string(),
+            content: "hi".to_string(),
+        }];
+
+        let body_on = build_completion_request_body(&msgs, -1, 0.2, ThinkingMode::On);
+        assert_eq!(body_on["cache_prompt"], json!(true));
+        assert_eq!(body_on["timings_per_token"], json!(true));
+        assert_eq!(body_on["n_predict"], json!(-1));
+        assert!(body_on.get("chat_template_kwargs").is_none());
+        assert!(body_on.get("reasoning_budget").is_none());
+
+        let body_off = build_completion_request_body(&msgs, 512, 0.2, ThinkingMode::Off);
+        assert_eq!(body_off["cache_prompt"], json!(true));
+        assert_eq!(body_off["n_predict"], json!(512));
+        assert_eq!(
+            body_off.pointer("/chat_template_kwargs/enable_thinking"),
+            Some(&json!(false))
+        );
+        assert_eq!(body_off.get("reasoning_budget"), Some(&json!(0)));
+
+        let real_expanded = "--- BEGIN FILE: src/chat.rs ---\nfn body() {}\n--- END FILE: src/chat.rs ---\n\nCheck @src/chat.rs";
+        let (count, clean) = split_attachments_from_user_prompt(real_expanded);
+        assert_eq!(count, 1);
+        assert_eq!(clean, "Check @src/chat.rs");
     }
 }
