@@ -71,6 +71,7 @@ struct SharedClipboardState {
     workspace_root: PathBuf,
     user_system_override: Option<String>,
     last_saved_transcript_len: usize,
+    source_ledger: crate::browse::SourceLedger,
 }
 
 impl SharedClipboardState {
@@ -309,6 +310,162 @@ fn compose_system_message(pinned_block: &str, user_system: Option<&str>) -> Opti
     }
 }
 
+const RETAINED_LEDGER_BEGIN: &str = "--- BEGIN RETAINED SOURCE LEDGER ---\n";
+const RETAINED_LEDGER_END: &str = "\n--- END RETAINED SOURCE LEDGER ---\n\n";
+
+fn is_remote_mention_target(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.starts_with("gh:")
+        || lower.starts_with(concat!("https", "://"))
+        || lower.starts_with(concat!("http", "://"))
+}
+
+fn extract_remote_mention_targets(prompt: &str) -> Vec<String> {
+    let mut targets: BTreeSet<String> = BTreeSet::new();
+    let bytes = prompt.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let valid_boundary = i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'\t' | b'\r' | b'\n' | b'(' | b'[' | b'{'
+                );
+            if valid_boundary && i + 1 < bytes.len() {
+                let mut end = i + 1;
+                if bytes[end] == b'"' {
+                    end += 1;
+                    let start_q = end;
+                    while end < bytes.len() && bytes[end] != b'"' && bytes[end] != b'\n' {
+                        end += 1;
+                    }
+                    let raw = &prompt[start_q..end];
+                    if is_remote_mention_target(raw) {
+                        targets.insert(raw.to_string());
+                    }
+                    i = (end + 1).min(bytes.len());
+                    continue;
+                } else {
+                    while end < bytes.len()
+                        && !matches!(
+                            bytes[end],
+                            b' ' | b'\t' | b'\r' | b'\n' | b')' | b']' | b'}' | b',' | b';'
+                        )
+                    {
+                        end += 1;
+                    }
+                    let token = &prompt[i + 1..end];
+                    let stripped = token
+                        .trim_end_matches(|c: char| matches!(c, ':' | '?' | '!'))
+                        .trim_end_matches('.');
+                    if is_remote_mention_target(stripped) {
+                        targets.insert(stripped.to_string());
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    targets.into_iter().collect()
+}
+
+async fn expand_remote_mentions(
+    prompt: &str,
+    http: &Client,
+    ledger: &mut crate::browse::SourceLedger,
+    budget_bytes: usize,
+) -> (String, usize, usize) {
+    let targets = extract_remote_mention_targets(prompt);
+    if targets.is_empty() || budget_bytes == 0 {
+        return (String::new(), 0, 0);
+    }
+
+    let mut remaining = budget_bytes;
+    let mut count = 0usize;
+    let mut total_bytes = 0usize;
+    let mut sections = Vec::new();
+
+    for raw in targets {
+        if remaining == 0 {
+            break;
+        }
+        let per_item_cap = remaining.min(32 * 1024);
+        match crate::browse::fetch_url_target(
+            http,
+            &raw,
+            ledger,
+            per_item_cap,
+            crate::browse::SCORE_CRITICAL,
+            false,
+        )
+        .await
+        {
+            Ok(fetched) => {
+                remaining = remaining.saturating_sub(fetched.raw_bytes);
+                count += 1;
+                total_bytes += fetched.raw_bytes;
+                eprintln!(
+                    "[colab] Fetched [{}] {} (license: {}, {} bytes).",
+                    fetched.entry.id,
+                    fetched.entry.title,
+                    fetched.entry.license_label(),
+                    fetched.raw_bytes
+                );
+                sections.push(fetched.formatted_block);
+            }
+            Err(e) => {
+                eprintln!("[colab] Could not fetch '@{raw}': {e}");
+            }
+        }
+    }
+
+    if sections.is_empty() {
+        (String::new(), 0, 0)
+    } else {
+        (format!("{}\n\n", sections.join("\n\n")), count, total_bytes)
+    }
+}
+
+/// Updates the retained provenance summary on the first non-system turn ONLY after context eviction,
+/// leaving index-0 system prompt and active KV prefix undisturbed during normal turns.
+fn refresh_eviction_breadcrumbs(
+    history: &mut [ChatMessage],
+    ledger: &crate::browse::SourceLedger,
+) {
+    if ledger.is_empty() {
+        return;
+    }
+    for msg in history.iter_mut() {
+        if msg.role != "system" {
+            if let Some(after_b) = msg.content.strip_prefix(RETAINED_LEDGER_BEGIN) {
+                if let Some(end_idx) = after_b.find(RETAINED_LEDGER_END) {
+                    msg.content = after_b[end_idx + RETAINED_LEDGER_END.len()..].to_string();
+                }
+            }
+        }
+    }
+    let first_conv_idx = if history.first().map(|m| m.role.as_str()) == Some("system") {
+        1usize
+    } else {
+        0usize
+    };
+    if first_conv_idx >= history.len() {
+        return;
+    }
+    let mut active_blob = String::new();
+    for msg in &history[first_conv_idx..] {
+        active_blob.push_str(&msg.content);
+        active_blob.push('\n');
+    }
+    if let Some(crumbs) = ledger.format_eviction_breadcrumbs(&active_blob) {
+        let existing = &history[first_conv_idx].content;
+        history[first_conv_idx].content =
+            format!("{RETAINED_LEDGER_BEGIN}{crumbs}{RETAINED_LEDGER_END}{existing}");
+    }
+}
+
 /// Scans `prompt` for inline `@path` tokens and expands matching local files or folders.
 fn expand_at_mentions(
     prompt: &str,
@@ -389,6 +546,9 @@ fn expand_at_mentions(
     });
 
     for raw in ordered_targets {
+        if is_remote_mention_target(&raw) {
+            continue;
+        }
         let candidate = {
             let p = PathBuf::from(&raw);
             if p.is_absolute() {
@@ -503,11 +663,13 @@ impl Completer for ChatHelper {
                 "/endpoint ",
                 "/exit",
                 "/history",
+                "/note ",
                 "/paste",
                 "/pinned",
                 "/resume ",
                 "/retry",
                 "/save ",
+                "/sources",
                 "/think",
                 "/think hide",
                 "/think off",
@@ -515,6 +677,9 @@ impl Completer for ChatHelper {
                 "/transcript",
                 "/transcript ",
                 "/system ",
+                "/web",
+                "/web off",
+                "/web on",
             ];
             let matches: Vec<Pair> = cmds
                 .iter()
@@ -846,15 +1011,30 @@ struct LoadedTranscript {
     user_system_override: Option<String>,
     active_messages: Vec<ChatMessage>,
     transcript_turns: Vec<TranscriptTurn>,
+    sources: Vec<crate::browse::SourceEntry>,
 }
 
-/// Serializes the session into human-readable, losslessly resumable Markdown.
-/// Stores only the user's custom `/system` override (never duplicating `.colab/context`, which reloads fresh at index 0).
+#[cfg(test)]
 fn serialize_resumable_transcript(
     turns: &[TranscriptTurn],
     user_system_override: Option<&str>,
 ) -> String {
+    serialize_resumable_transcript_with_sources(turns, user_system_override, &[])
+}
+
+/// Serializes the session into human-readable, losslessly resumable Markdown (including in-RAM SourceLedger metadata).
+/// Stores only the user's custom `/system` override (never duplicating `.colab/context`, which reloads fresh at index 0).
+fn serialize_resumable_transcript_with_sources(
+    turns: &[TranscriptTurn],
+    user_system_override: Option<&str>,
+    sources: &[crate::browse::SourceEntry],
+) -> String {
     let mut out = String::from("# colab chat transcript\n\n");
+    if !sources.is_empty() {
+        if let Ok(json_line) = serde_json::to_string(sources) {
+            out.push_str(&format!("<!-- colab-sources: {json_line} -->\n\n"));
+        }
+    }
 
     if let Some(sys) = user_system_override.map(str::trim).filter(|s| !s.is_empty()) {
         out.push_str("<!-- colab-turn: role=system active=true -->\n");
@@ -927,6 +1107,17 @@ fn parse_resumable_transcript(markdown: &str) -> Result<LoadedTranscript> {
 
     for raw_line in markdown.lines() {
         let trimmed = raw_line.trim();
+        if let Some(src_json) = trimmed
+            .strip_prefix("<!-- colab-sources:")
+            .and_then(|s| s.strip_suffix("-->"))
+        {
+            if let Ok(entries) =
+                serde_json::from_str::<Vec<crate::browse::SourceEntry>>(src_json.trim())
+            {
+                loaded.sources = entries;
+            }
+            continue;
+        }
         if let Some(meta) = trimmed
             .strip_prefix("<!-- colab-turn:")
             .and_then(|s| s.strip_suffix("-->"))
@@ -996,8 +1187,11 @@ fn save_transcript_from_shared(
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
-    let payload =
-        serialize_resumable_transcript(&st.transcript, st.user_system_override.as_deref());
+    let payload = serialize_resumable_transcript_with_sources(
+        &st.transcript,
+        st.user_system_override.as_deref(),
+        st.source_ledger.entries(),
+    );
     fs::write(&dst, &payload)?;
 
     let latest = resolve_transcript_path(&st.workspace_root, None);
@@ -1041,32 +1235,49 @@ impl ConditionalEventHandler for SmartAltSHandler {
 fn split_attachments_from_user_prompt(raw: &str) -> (usize, &str) {
     let mut rest = raw;
     let mut files = 0usize;
-    while let Some(after_begin) = rest.strip_prefix("--- BEGIN FILE: ") {
-        let Some(header_nl) = after_begin.find('\n') else {
-            break;
-        };
-        let label_end = after_begin[..header_nl].trim_end_matches('\r');
-        let end_with_label = label_end
-            .strip_suffix(" ---")
-            .map(|lbl| format!("--- END FILE: {lbl} ---"));
-
-        if let Some(ref exact_end) = end_with_label {
-            if let Some(pos) = after_begin.find(exact_end.as_str()) {
-                files += 1;
-                rest = after_begin[pos + exact_end.len()..].trim_start_matches(['\r', '\n']);
+    loop {
+        if let Some(after_ledger) = rest.strip_prefix(RETAINED_LEDGER_BEGIN) {
+            if let Some(end_idx) = after_ledger.find(RETAINED_LEDGER_END) {
+                rest = after_ledger[end_idx + RETAINED_LEDGER_END.len()..].trim_start_matches(['\r', '\n']);
                 continue;
             }
         }
-        if let Some(pos) = after_begin.find("--- END FILE ---") {
-            files += 1;
-            rest = after_begin[pos + "--- END FILE ---".len()..].trim_start_matches(['\r', '\n']);
-            continue;
+        if let Some(after_src) = rest.strip_prefix("--- BEGIN SOURCE [") {
+            if let Some(end_pos) = after_src.find("\n--- END SOURCE [") {
+                let after_end = &after_src[end_pos + 1..];
+                if let Some(close_pos) = after_end.find(" ---") {
+                    files += 1;
+                    rest = after_end[close_pos + 4..].trim_start_matches(['\r', '\n']);
+                    continue;
+                }
+            }
+        }
+        if let Some(after_begin) = rest.strip_prefix("--- BEGIN FILE: ") {
+            let Some(header_nl) = after_begin.find('\n') else {
+                break;
+            };
+            let label_end = after_begin[..header_nl].trim_end_matches('\r');
+            let end_with_label = label_end
+                .strip_suffix(" ---")
+                .map(|lbl| format!("--- END FILE: {lbl} ---"));
+
+            if let Some(ref exact_end) = end_with_label {
+                if let Some(pos) = after_begin.find(exact_end.as_str()) {
+                    files += 1;
+                    rest = after_begin[pos + exact_end.len()..].trim_start_matches(['\r', '\n']);
+                    continue;
+                }
+            }
+            if let Some(pos) = after_begin.find("--- END FILE ---") {
+                files += 1;
+                rest = after_begin[pos + "--- END FILE ---".len()..].trim_start_matches(['\r', '\n']);
+                continue;
+            }
         }
         break;
     }
     (files, rest)
 }
-
 /// Formats resumed/in-RAM turns for clean terminal scrollback display.
 fn render_resumed_scrollback(turns: &[TranscriptTurn], max_turns: Option<usize>) -> String {
     let non_sys: Vec<&TranscriptTurn> = turns.iter().filter(|t| t.role != "system").collect();
@@ -1164,14 +1375,36 @@ fn save_thinking_mode_to_profile(mode: ThinkingMode) -> Result<PathBuf> {
     Ok(crate::state::default_colab_dir()?.join("settings.json"))
 }
 
-fn build_completion_request_body(
-    messages: &[ChatMessage],
+fn parse_web_mode_flag(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "enable" | "enabled" => Some(true),
+        "off" | "false" | "0" | "disable" | "disabled" => Some(false),
+        _ => None,
+    }
+}
+
+fn load_saved_web_mode() -> Option<bool> {
+    let store = crate::state::SettingsStore::new().ok()?;
+    store.load().chat_web
+}
+
+fn save_web_mode_to_profile(enabled: bool) -> Result<PathBuf> {
+    let store = crate::state::SettingsStore::new()?;
+    let mut settings = store.load();
+    settings.chat_web = Some(enabled);
+    store.save(&settings)?;
+    Ok(crate::state::default_colab_dir()?.join("settings.json"))
+}
+
+fn build_completion_wire_body(
+    wire_messages: &[Value],
     max_tokens: i64,
     temperature: f64,
     thinking_mode: ThinkingMode,
+    include_web_tools: bool,
 ) -> Value {
     let mut body = json!({
-        "messages": messages,
+        "messages": wire_messages,
         "stream": true,
         "cache_prompt": true,
         "timings_per_token": true,
@@ -1183,7 +1416,24 @@ fn build_completion_request_body(
         body["chat_template_kwargs"] = json!({ "enable_thinking": false });
         body["reasoning_budget"] = json!(0);
     }
+    if include_web_tools {
+        body["tools"] = crate::browse::web_tool_definitions();
+    }
     body
+}
+
+#[cfg(test)]
+fn build_completion_request_body(
+    messages: &[ChatMessage],
+    max_tokens: i64,
+    temperature: f64,
+    thinking_mode: ThinkingMode,
+) -> Value {
+    let wire: Vec<Value> = messages
+        .iter()
+        .map(|m| json!({ "role": m.role, "content": m.content }))
+        .collect();
+    build_completion_wire_body(&wire, max_tokens, temperature, thinking_mode, false)
 }
 
 pub struct ChatOptions {
@@ -1200,6 +1450,7 @@ pub struct ChatOptions {
     pub resume: Option<String>,
     pub endpoint: Option<String>,
     pub think: Option<String>,
+    pub web: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2047,6 +2298,12 @@ pub async fn run_chat(
         .and_then(ThinkingMode::parse)
         .or_else(load_saved_thinking_mode)
         .unwrap_or(ThinkingMode::On);
+    let mut web_enabled = opts
+        .web
+        .as_deref()
+        .and_then(parse_web_mode_flag)
+        .or_else(load_saved_web_mode)
+        .unwrap_or(false);
 
     // Load pinned preset directory (token-0 KV prefix cache)
     let active_preset_dir = if opts.no_preset {
@@ -2078,6 +2335,7 @@ pub async fn run_chat(
     let mut user_system_override = opts.system.clone();
     let mut resumed_turns: Vec<TranscriptTurn> = Vec::new();
     let mut resumed_messages: Vec<ChatMessage> = Vec::new();
+    let mut resumed_sources: Vec<crate::browse::SourceEntry> = Vec::new();
 
     if let Some(ref resume_arg) = opts.resume {
         let tpath = resolve_transcript_path(workspace_root, Some(resume_arg));
@@ -2093,6 +2351,7 @@ pub async fn run_chat(
         }
         resumed_turns = parsed.transcript_turns;
         resumed_messages = parsed.active_messages;
+        resumed_sources = parsed.sources;
         eprintln!(
             "[colab] Resumed transcript '{}': {} active context message(s) ({} total logged turns).",
             tpath.display(),
@@ -2138,6 +2397,10 @@ pub async fn run_chat(
                 .map(|t| t.content.clone());
             st.transcript.extend(resumed_turns);
             st.last_saved_transcript_len = st.transcript.len();
+            if !resumed_sources.is_empty() {
+                st.source_ledger.restore_entries(resumed_sources);
+                refresh_eviction_breadcrumbs(&mut history, &st.source_ledger);
+            }
         }
     }
     if let Some(one_shot) = opts.prompt {
@@ -2145,9 +2408,28 @@ pub async fn run_chat(
         if count > 0 {
             eprintln!("[colab] Attached {count} file(s) ({bytes} bytes) via @mentions.");
         }
+        let rem_ctx = {
+            let mut snap = shared_clip
+                .lock()
+                .map(|st| st.source_ledger.clone())
+                .unwrap_or_default();
+            let (rc_text, rc_cnt, _) = expand_remote_mentions(
+                &one_shot,
+                &http,
+                &mut snap,
+                attach_budget.saturating_sub(bytes),
+            )
+            .await;
+            if rc_cnt > 0 {
+                if let Ok(mut st) = shared_clip.lock() {
+                    st.source_ledger = snap;
+                }
+            }
+            rc_text
+        };
         history.push(ChatMessage {
             role: "user".to_string(),
-            content: format!("{at_ctx}{one_shot}"),
+            content: format!("{at_ctx}{rem_ctx}{one_shot}"),
         });
         let outcome = stream_completion(
             &http,
@@ -2156,6 +2438,8 @@ pub async fn run_chat(
             opts.max_tokens,
             opts.temperature,
             thinking_mode,
+            web_enabled,
+            &shared_clip,
             false,
         )
         .await?;
@@ -2168,13 +2452,14 @@ pub async fn run_chat(
     }
 
     eprintln!(
-        "[colab] Interactive LLM Chat (100% in-RAM history | thinking: {}).\n\
+        "[colab] Interactive LLM Chat (100% in-RAM history | thinking: {} | web: {}).\n\
          [colab] Context:  Max window: {} | Pinned prefix dir: {}\n\
-         [colab] Mentions: Type @file or @folder anywhere (+ Tab to autocomplete)\n\
+         [colab] Mentions: Type @file, @folder, @gh:owner/repo[/path#L1-L50], or @http(s) URL\n\
          [colab] Keys:     Enter=send | Shift+Enter / Alt+Enter / Ctrl+J / '\\'=newline | Ctrl+V=smart multi-line paste\n\
          [colab]           Alt+S=save transcript | Ctrl+A=copy draft | 2x Ctrl+A=copy all | Alt+C=copy code/reply | Ctrl+Shift+Del=clear | 2x Ctrl+C=exit\n\
-         [colab] Commands: /ctx, /think [on|hide|off] [--save], /history [n|all], /transcript [name], /resume [name], /endpoint [host:port], /retry, /save [--full] <path>, /pinned, /copy, /paste, /attach, /system, /clear, /exit\n",
+         [colab] Commands: /ctx, /web [on|off] [--save], /sources, /note <S#> <0-3> [note], /think [on|hide|off] [--save], /history [n|all], /transcript [name], /resume [name], /endpoint [host:port], /retry, /save [--full] <path>, /pinned, /copy, /paste, /attach, /system, /clear, /exit\n",
         thinking_mode.as_str(),
+        if web_enabled { "on" } else { "off" },
         server_max_ctx
             .map(|m| format!("{} tokens", format_u64_commas(m)))
             .unwrap_or_else(|| "auto (probing on turn 1)".to_string()),
@@ -2275,6 +2560,110 @@ pub async fn run_chat(
 
                 if matches!(trimmed, "/exit" | "/quit") {
                     break;
+                }
+                if trimmed == "/web" || trimmed.starts_with("/web ") {
+                    let _ = rl.add_history_entry(trimmed);
+                    let rest = trimmed.strip_prefix("/web").unwrap_or("").trim();
+                    if rest.is_empty() {
+                        let saved_note = load_saved_web_mode()
+                            .map(|b| format!("saved in settings.json: {}", if b { "on" } else { "off" }))
+                            .unwrap_or_else(|| "not saved in settings.json (default: off)".to_string());
+                        eprintln!(
+                            "[colab] Autonomous web/GitHub tools: {} ({})",
+                            if web_enabled { "on" } else { "off" },
+                            saved_note
+                        );
+                        eprintln!(
+                            "[colab] Usage: /web <on|off> [--save]  (exposes gh_view, web_read, and web_search to --jinja / tool-capable endpoints)"
+                        );
+                        continue;
+                    }
+                    let mut save_flag = false;
+                    let mut mode_token: Option<&str> = None;
+                    for tok in rest.split_whitespace() {
+                        if matches!(tok, "--save" | "-s" | "save") {
+                            save_flag = true;
+                        } else if mode_token.is_none() {
+                            mode_token = Some(tok);
+                        } else {
+                            mode_token = Some("");
+                            break;
+                        }
+                    }
+                    let target = match mode_token {
+                        None => Some(web_enabled),
+                        Some(m) => parse_web_mode_flag(m),
+                    };
+                    match target {
+                        Some(enabled) => {
+                            web_enabled = enabled;
+                            let label = if web_enabled { "on" } else { "off" };
+                            if save_flag {
+                                match save_web_mode_to_profile(web_enabled) {
+                                    Ok(p) => eprintln!(
+                                        "[colab] Autonomous /web tools -> '{label}' (saved persistently to '{}').",
+                                        p.display()
+                                    ),
+                                    Err(e) => eprintln!(
+                                        "[colab] Autonomous /web tools -> '{label}' for this session, failed saving to settings.json: {e}"
+                                    ),
+                                }
+                            } else {
+                                eprintln!(
+                                    "[colab] Autonomous /web tools -> '{label}' for this session (append `--save` to persist in ~/.config/colab-cli/settings.json)."
+                                );
+                            }
+                        }
+                        None => eprintln!("[colab] Usage: /web <on|off> [--save]"),
+                    }
+                    continue;
+                }
+                if trimmed == "/sources" {
+                    let _ = rl.add_history_entry(trimmed);
+                    if let Ok(st) = shared_clip.lock() {
+                        eprintln!("{}", st.source_ledger.format_sources_report());
+                    }
+                    continue;
+                }
+                if trimmed == "/note" || trimmed.starts_with("/note ") {
+                    let _ = rl.add_history_entry(trimmed);
+                    let rest = trimmed.strip_prefix("/note").unwrap_or("").trim();
+                    let mut parts = rest.splitn(3, char::is_whitespace);
+                    let id_opt = parts.next().filter(|s| !s.is_empty());
+                    let score_opt = parts
+                        .next()
+                        .and_then(|s| s.trim().parse::<u8>().ok())
+                        .filter(|&sc| sc <= 3);
+                    let note_opt = parts
+                        .next()
+                        .map(|s| s.trim().trim_matches('"').to_string())
+                        .filter(|s| !s.is_empty());
+
+                    match (id_opt, score_opt) {
+                        (Some(id), Some(sc)) => {
+                            if let Ok(mut st) = shared_clip.lock() {
+                                match st.source_ledger.annotate(id, sc, note_opt) {
+                                    Ok(entry) => eprintln!(
+                                        "[colab] Updated [{}] -> score={}/3 | license={} | {}{}",
+                                        entry.id,
+                                        entry.effective_score(),
+                                        entry.license_label(),
+                                        entry.title,
+                                        entry
+                                            .note
+                                            .as_deref()
+                                            .map(|n| format!(" — \"{n}\""))
+                                            .unwrap_or_default()
+                                    ),
+                                    Err(e) => eprintln!("[colab] {e}"),
+                                }
+                            }
+                        }
+                        _ => eprintln!(
+                            "[colab] Usage: /note <S1> <0..3> [note]  (0=dead-end, 1=background, 2=retain breadcrumb, 3=critical)"
+                        ),
+                    }
+                    continue;
                 }
                 if trimmed == "/think" || trimmed.starts_with("/think ") {
                     let _ = rl.add_history_entry(trimmed);
@@ -2439,6 +2828,8 @@ pub async fn run_chat(
                                     .map(|t| t.content.clone());
                                 st.transcript.extend(parsed.transcript_turns);
                                 st.last_saved_transcript_len = st.transcript.len();
+                                st.source_ledger.restore_entries(parsed.sources);
+                                refresh_eviction_breadcrumbs(&mut history, &st.source_ledger);
                             }
                             if let Ok(st) = shared_clip.lock() {
                                 for t in &st.transcript {
@@ -2560,6 +2951,7 @@ pub async fn run_chat(
                         st.transcript.retain(|t| t.role == "system");
                         st.last_model_reply = None;
                         st.last_user_prompt = None;
+                        st.source_ledger.clear();
                     }
                     ctx_stats.last_exact_context_tokens = None; eprintln!("[colab] Cleared in-RAM conversation turns (pinned KV prefix preserved).");
                     continue;
@@ -2682,12 +3074,36 @@ pub async fn run_chat(
                         );
                     }
 
+                    let rem_budget = attach_budget.saturating_sub(at_bytes);
+                    let remote_context = {
+                        let mut ledger_snapshot = shared_clip
+                            .lock()
+                            .map(|st| st.source_ledger.clone())
+                            .unwrap_or_default();
+                        let (r_ctx, r_count, _r_bytes) = expand_remote_mentions(
+                            &user_body,
+                            &http,
+                            &mut ledger_snapshot,
+                            rem_budget,
+                        )
+                        .await;
+                        if r_count > 0 {
+                            if let Ok(mut st) = shared_clip.lock() {
+                                st.source_ledger = ledger_snapshot;
+                            }
+                        }
+                        r_ctx
+                    };
+
                     let mut composed = String::new();
                     if !pending_attachment.is_empty() {
                         composed.push_str(&std::mem::take(&mut pending_attachment));
                     }
                     if !at_context.is_empty() {
                         composed.push_str(&at_context);
+                    }
+                    if !remote_context.is_empty() {
+                        composed.push_str(&remote_context);
                     }
                     composed.push_str(&user_body);
                     composed
@@ -2711,6 +3127,7 @@ pub async fn run_chat(
                     if !evicted.is_empty() {
                         if let Ok(mut st) = shared_clip.lock() {
                             mark_trimmed_in_transcript(&mut st.transcript, &evicted);
+                            refresh_eviction_breadcrumbs(&mut history, &st.source_ledger);
                         }
                         eprintln!(
                             "\x1b[33m[colab] Context exceeded 95% ceiling ({} tok) — auto-trimmed {} oldest message(s) (pinned KV prefix preserved; now ~{} tok).\x1b[0m",
@@ -2766,6 +3183,8 @@ pub async fn run_chat(
                     opts.max_tokens,
                     opts.temperature,
                     thinking_mode,
+                    web_enabled,
+                    &shared_clip,
                     true,
                 )
                 .await
@@ -2783,6 +3202,7 @@ pub async fn run_chat(
                         println!();
                         eprintln!("{}\n", metrics.format_footer(server_max_ctx, total_chars));
                         if let Ok(mut st) = shared_clip.lock() {
+                            let _ = st.source_ledger.ingest_inline_markers(&reply);
                             st.last_model_reply = Some(reply.clone());
                             st.transcript.push(TranscriptTurn {
                                 role: "user".to_string(),
@@ -2912,6 +3332,15 @@ pub async fn run_chat(
     Ok(())
 }
 
+const MAX_WEB_TOOL_HOPS: usize = 4;
+
+#[derive(Default, Clone, Debug)]
+struct PendingToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
 async fn stream_completion(
     http: &Client,
     base_url: &str,
@@ -2919,37 +3348,36 @@ async fn stream_completion(
     max_tokens: i64,
     temperature: f64,
     thinking_mode: ThinkingMode,
+    web_enabled: bool,
+    shared_state: &Arc<Mutex<SharedClipboardState>>,
     print_model_prefix: bool,
 ) -> Result<StreamOutcome> {
     let url = format!("{base_url}/v1/chat/completions");
-    let body = build_completion_request_body(messages, max_tokens, temperature, thinking_mode);
+    let mut wire_messages: Vec<Value> = messages
+        .iter()
+        .map(|m| json!({ "role": m.role, "content": m.content }))
+        .collect();
+
+    if web_enabled {
+        if let Some(last_user) = wire_messages
+            .iter_mut()
+            .rev()
+            .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        {
+            if let Some(orig) = last_user.get("content").and_then(Value::as_str) {
+                let hinted = format!(
+                    "{orig}\n\n[Browser tools enabled: use gh_view, web_read, or web_search when external repository files or docs are needed. Cite source IDs (e.g. [S1]) with SPDX license details when adapting code, and optionally tag salience inline as [S1: 3 | key note] or [S2: 0 | unused].]"
+                );
+                last_user["content"] = Value::String(hinted);
+            }
+        }
+    }
 
     let started = Instant::now();
     let mut metrics = TurnMetrics::default();
-
-    let resp = tokio::select! {
-        res = http.post(&url).json(&body).send() => {
-            res.context("Failed sending request to local inference tunnel")?
-        }
-        _ = tokio::signal::ctrl_c() => {
-            metrics.elapsed_secs = started.elapsed().as_secs_f64();
-            return Ok(StreamOutcome::Aborted(String::new(), metrics));
-        }
-    };
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let err_text = resp.text().await.unwrap_or_default();
-        bail!("Inference server HTTP {status}: {err_text}");
-    }
-
-    let mut stream = resp.bytes_stream();
-    let mut sse_buf = String::new();
-    let mut assistant_reply = String::new();
     let mut first_token_at: Option<Instant> = None;
-    let mut in_reasoning = false;
-    let mut hidden_reasoning_chunks: u64 = 0;
     let mut printed_answer_prefix = false;
+    let mut tools_supported_on_backend = web_enabled;
 
     let close_reasoning_ui = |active: &mut bool, mode: ThinkingMode, newline_after_on: bool| {
         if *active {
@@ -2972,127 +3400,297 @@ async fn stream_completion(
         }
     };
 
-    loop {
-        let maybe_chunk = tokio::select! {
-            biased;
+    for hop in 0..=MAX_WEB_TOOL_HOPS {
+        let allow_tools = tools_supported_on_backend && hop < MAX_WEB_TOOL_HOPS;
+        let body = build_completion_wire_body(
+            &wire_messages,
+            max_tokens,
+            temperature,
+            thinking_mode,
+            allow_tools,
+        );
+
+        let mut resp = tokio::select! {
+            res = http.post(&url).json(&body).send() => {
+                res.context("Failed sending request to local inference tunnel")?
+            }
             _ = tokio::signal::ctrl_c() => {
-                close_reasoning_ui(&mut in_reasoning, thinking_mode, false);
-                metrics.elapsed_secs = first_token_at.unwrap_or(started).elapsed().as_secs_f64();
-                return Ok(StreamOutcome::Aborted(assistant_reply, metrics));
-            }
-            chunk = stream.next() => chunk,
-        };
-
-        let Some(chunk) = maybe_chunk else {
-            break;
-        };
-
-        let bytes = match chunk {
-            Ok(b) => b,
-            Err(e) => {
-                close_reasoning_ui(&mut in_reasoning, thinking_mode, false);
-                return Ok(StreamOutcome::Disconnected(assistant_reply, e.to_string()));
+                metrics.elapsed_secs = started.elapsed().as_secs_f64();
+                return Ok(StreamOutcome::Aborted(String::new(), metrics));
             }
         };
-        sse_buf.push_str(&String::from_utf8_lossy(&bytes));
 
-        while let Some(nl_pos) = sse_buf.find('\n') {
-            let line = sse_buf[..nl_pos].trim().to_string();
-            sse_buf.drain(..=nl_pos);
-
-            if line.is_empty() {
-                continue;
-            }
-            if let Some(data) = line.strip_prefix("data:") {
-                let payload = data.trim();
-                if payload == "[DONE]" {
-                    close_reasoning_ui(&mut in_reasoning, thinking_mode, true);
-                    if print_model_prefix && !printed_answer_prefix {
-                        print!("model> ");
-                        io::stdout().flush()?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_text = resp.text().await.unwrap_or_default();
+            if allow_tools && hop == 0 && (status.as_u16() == 400 || status.as_u16() == 422 || status.as_u16() == 500 || status.as_u16() == 501) {
+                eprintln!(
+                    "\x1b[33m[colab] Backend rejected tool definitions (HTTP {status}; launch llama-server with `--jinja` for `/web` tool calls) — retrying without tools.\x1b[0m"
+                );
+                tools_supported_on_backend = false;
+                let fallback_body = build_completion_wire_body(
+                    &wire_messages,
+                    max_tokens,
+                    temperature,
+                    thinking_mode,
+                    false,
+                );
+                resp = tokio::select! {
+                    res = http.post(&url).json(&fallback_body).send() => {
+                        res.context("Failed sending fallback request to local inference tunnel")?
                     }
-                    metrics.elapsed_secs = first_token_at.unwrap_or(started).elapsed().as_secs_f64();
-                    return Ok(StreamOutcome::Completed(assistant_reply, metrics));
+                    _ = tokio::signal::ctrl_c() => {
+                        metrics.elapsed_secs = started.elapsed().as_secs_f64();
+                        return Ok(StreamOutcome::Aborted(String::new(), metrics));
+                    }
+                };
+                if !resp.status().is_success() {
+                    let st2 = resp.status();
+                    let err2 = resp.text().await.unwrap_or_default();
+                    bail!("Inference server HTTP {st2}: {err2}");
                 }
-                if let Ok(val) = serde_json::from_str::<Value>(payload) {
-                    metrics.ingest_sse_json(&val);
-                    if let Some(rtok) = val
-                        .pointer("/choices/0/delta/reasoning_content")
-                        .and_then(|v| v.as_str())
-                        .or_else(|| {
-                            val.pointer("/choices/0/delta/reasoning")
-                                .and_then(|v| v.as_str())
-                        })
-                    {
-                        if !rtok.is_empty() {
-                            if first_token_at.is_none() {
-                                first_token_at = Some(Instant::now());
-                            }
-                            metrics.emitted_chunks += 1;
-                            match thinking_mode {
-                                ThinkingMode::On => {
-                                    if !in_reasoning {
-                                        in_reasoning = true;
-                                        eprint!("\x1b[2m[thinking] ");
-                                    }
-                                    eprint!("{rtok}");
-                                    let _ = io::stderr().flush();
+            } else {
+                bail!("Inference server HTTP {status}: {err_text}");
+            }
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut sse_buf = String::new();
+        let mut hop_reply = String::new();
+        let mut in_reasoning = false;
+        let mut hidden_reasoning_chunks: u64 = 0;
+        let mut pending_calls: std::collections::BTreeMap<usize, PendingToolCall> =
+            std::collections::BTreeMap::new();
+
+        loop {
+            let maybe_chunk = tokio::select! {
+                biased;
+                _ = tokio::signal::ctrl_c() => {
+                    close_reasoning_ui(&mut in_reasoning, thinking_mode, false);
+                    metrics.elapsed_secs = first_token_at.unwrap_or(started).elapsed().as_secs_f64();
+                    return Ok(StreamOutcome::Aborted(hop_reply, metrics));
+                }
+                chunk = stream.next() => chunk,
+            };
+
+            let Some(chunk) = maybe_chunk else {
+                break;
+            };
+
+            let bytes = match chunk {
+                Ok(b) => b,
+                Err(e) => {
+                    close_reasoning_ui(&mut in_reasoning, thinking_mode, false);
+                    return Ok(StreamOutcome::Disconnected(hop_reply, e.to_string()));
+                }
+            };
+            sse_buf.push_str(&String::from_utf8_lossy(&bytes));
+
+            let mut saw_done = false;
+            while let Some(nl_pos) = sse_buf.find('\n') {
+                let line = sse_buf[..nl_pos].trim().to_string();
+                sse_buf.drain(..=nl_pos);
+
+                if line.is_empty() {
+                    continue;
+                }
+                if let Some(data) = line.strip_prefix("data:") {
+                    let payload = data.trim();
+                    if payload == "[DONE]" {
+                        saw_done = true;
+                        break;
+                    }
+                    if let Ok(val) = serde_json::from_str::<Value>(payload) {
+                        metrics.ingest_sse_json(&val);
+                        if let Some(rtok) = val
+                            .pointer("/choices/0/delta/reasoning_content")
+                            .and_then(|v| v.as_str())
+                            .or_else(|| {
+                                val.pointer("/choices/0/delta/reasoning")
+                                    .and_then(|v| v.as_str())
+                            })
+                        {
+                            if !rtok.is_empty() {
+                                if first_token_at.is_none() {
+                                    first_token_at = Some(Instant::now());
                                 }
-                                ThinkingMode::Hide => {
-                                    in_reasoning = true;
-                                    hidden_reasoning_chunks += 1;
-                                    if hidden_reasoning_chunks == 1 || hidden_reasoning_chunks % 8 == 0 {
-                                        eprint!(
-                                            "\r\x1b[2m[thinking... {} tok]\x1b[0m",
-                                            hidden_reasoning_chunks
-                                        );
+                                metrics.emitted_chunks += 1;
+                                match thinking_mode {
+                                    ThinkingMode::On => {
+                                        if !in_reasoning {
+                                            in_reasoning = true;
+                                            eprint!("\x1b[2m[thinking] ");
+                                        }
+                                        eprint!("{rtok}");
                                         let _ = io::stderr().flush();
                                     }
+                                    ThinkingMode::Hide => {
+                                        in_reasoning = true;
+                                        hidden_reasoning_chunks += 1;
+                                        if hidden_reasoning_chunks == 1
+                                            || hidden_reasoning_chunks % 8 == 0
+                                        {
+                                            eprint!(
+                                                "\r\x1b[2m[thinking... {} tok]\x1b[0m",
+                                                hidden_reasoning_chunks
+                                            );
+                                            let _ = io::stderr().flush();
+                                        }
+                                    }
+                                    ThinkingMode::Off => {}
                                 }
-                                ThinkingMode::Off => {}
                             }
                         }
-                    }
-                    if let Some(raw_tok) = val
-                        .pointer("/choices/0/delta/content")
-                        .and_then(|v| v.as_str())
-                        .or_else(|| {
-                            val.pointer("/choices/0/message/content")
-                                .and_then(|v| v.as_str())
-                        })
-                    {
-                        let tok = if assistant_reply.is_empty() {
-                            raw_tok.trim_start_matches(['\r', '\n'])
-                        } else {
-                            raw_tok
-                        };
-                        if !tok.is_empty() {
-                            close_reasoning_ui(&mut in_reasoning, thinking_mode, true);
-                            if print_model_prefix && !printed_answer_prefix {
-                                printed_answer_prefix = true;
-                                print!("model> ");
+
+                        if let Some(tc_arr) = val
+                            .pointer("/choices/0/delta/tool_calls")
+                            .or_else(|| val.pointer("/choices/0/message/tool_calls"))
+                            .and_then(Value::as_array)
+                        {
+                            for tc in tc_arr {
+                                let idx =
+                                    tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                                let entry = pending_calls.entry(idx).or_default();
+                                if let Some(id) = tc
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    entry.id = id.to_string();
+                                }
+                                if let Some(name) = tc
+                                    .pointer("/function/name")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    entry.name = name.to_string();
+                                }
+                                if let Some(args) =
+                                    tc.pointer("/function/arguments").and_then(Value::as_str)
+                                {
+                                    entry.arguments.push_str(args);
+                                }
                             }
-                            if first_token_at.is_none() {
-                                first_token_at = Some(Instant::now());
+                        }
+
+                        if let Some(raw_tok) = val
+                            .pointer("/choices/0/delta/content")
+                            .and_then(|v| v.as_str())
+                            .or_else(|| {
+                                val.pointer("/choices/0/message/content")
+                                    .and_then(|v| v.as_str())
+                            })
+                        {
+                            let tok = if hop_reply.is_empty() {
+                                raw_tok.trim_start_matches(['\r', '\n'])
+                            } else {
+                                raw_tok
+                            };
+                            if !tok.is_empty() {
+                                close_reasoning_ui(&mut in_reasoning, thinking_mode, true);
+                                if print_model_prefix && !printed_answer_prefix {
+                                    printed_answer_prefix = true;
+                                    print!("model> ");
+                                }
+                                if first_token_at.is_none() {
+                                    first_token_at = Some(Instant::now());
+                                }
+                                metrics.emitted_chunks += 1;
+                                print!("{tok}");
+                                io::stdout().flush()?;
+                                hop_reply.push_str(tok);
                             }
-                            metrics.emitted_chunks += 1;
-                            print!("{tok}");
-                            io::stdout().flush()?;
-                            assistant_reply.push_str(tok);
                         }
                     }
                 }
             }
+            if saw_done {
+                break;
+            }
+        }
+
+        close_reasoning_ui(&mut in_reasoning, thinking_mode, true);
+
+        if pending_calls.is_empty() || !tools_supported_on_backend {
+            if print_model_prefix && !printed_answer_prefix {
+                print!("model> ");
+                io::stdout().flush()?;
+            }
+            metrics.elapsed_secs = first_token_at.unwrap_or(started).elapsed().as_secs_f64();
+            return Ok(StreamOutcome::Completed(hop_reply, metrics));
+        }
+
+        // Execute autonomous tool calls for this hop
+        if !hop_reply.is_empty() {
+            println!();
+            let _ = io::stdout().flush();
+            if let Ok(mut st) = shared_state.lock() {
+                let _ = st.source_ledger.ingest_inline_markers(&hop_reply);
+            }
+        }
+
+        let mut tc_wire = Vec::new();
+        let mut resolved_calls = Vec::new();
+        for (idx, mut call) in pending_calls {
+            if call.id.is_empty() {
+                call.id = format!("call_{hop}_{idx}");
+            }
+            tc_wire.push(json!({
+                "id": call.id,
+                "type": "function",
+                "function": {
+                    "name": call.name,
+                    "arguments": call.arguments,
+                }
+            }));
+            resolved_calls.push(call);
+        }
+
+        wire_messages.push(json!({
+            "role": "assistant",
+            "content": if hop_reply.is_empty() { Value::Null } else { Value::String(hop_reply) },
+            "tool_calls": tc_wire,
+        }));
+
+        for call in resolved_calls {
+            eprintln!(
+                "\x1b[2m[web] {}({})\x1b[0m",
+                call.name,
+                crate::browse::summarize_tool_args(&call.arguments)
+            );
+            let mut ledger_snap = shared_state
+                .lock()
+                .map(|st| st.source_ledger.clone())
+                .unwrap_or_default();
+
+            let (tool_out, summary) = tokio::select! {
+                res = crate::browse::execute_web_tool(http, &call.name, &call.arguments, &mut ledger_snap) => res,
+                _ = tokio::signal::ctrl_c() => {
+                    metrics.elapsed_secs = first_token_at.unwrap_or(started).elapsed().as_secs_f64();
+                    return Ok(StreamOutcome::Aborted(String::new(), metrics));
+                }
+            };
+
+            eprintln!("\x1b[2m[web]   -> {summary}\x1b[0m");
+            if let Ok(mut st) = shared_state.lock() {
+                st.source_ledger = ledger_snap;
+            }
+
+            wire_messages.push(json!({
+                "role": "tool",
+                "tool_call_id": call.id,
+                "name": call.name,
+                "content": tool_out,
+            }));
         }
     }
 
-    close_reasoning_ui(&mut in_reasoning, thinking_mode, true);
     if print_model_prefix && !printed_answer_prefix {
         print!("model> ");
         io::stdout().flush()?;
     }
     metrics.elapsed_secs = first_token_at.unwrap_or(started).elapsed().as_secs_f64();
-    Ok(StreamOutcome::Completed(assistant_reply, metrics))
+    Ok(StreamOutcome::Completed(String::new(), metrics))
 }
 
 #[cfg(test)]
@@ -3530,5 +4128,75 @@ mod tests {
         let (count, clean) = split_attachments_from_user_prompt(real_expanded);
         assert_eq!(count, 1);
         assert_eq!(clean, "Check @src/chat.rs");
+    }
+
+    #[test]
+    fn remote_mentions_source_collapse_and_kv_safe_eviction_breadcrumbs_round_trip() {
+        let doc_url = concat!("https", "://", "docs.rs/tokio/latest/tokio/");
+        let prompt = format!("Compare @src/main.rs with @gh:ggml-org/llama.cpp/README.md#L1-L20 and @{doc_url}.");
+        let rem = extract_remote_mention_targets(&prompt);
+        assert_eq!(rem.len(), 2);
+        assert!(rem.contains(&"gh:ggml-org/llama.cpp/README.md#L1-L20".to_string()));
+        assert!(rem.contains(&doc_url.to_string()));
+
+        // Local expand_at_mentions skips remote @gh: and @http(s) targets cleanly
+        let dir = tempdir().unwrap();
+        let (_local, count, _bytes) = expand_at_mentions(&prompt, dir.path(), 16 * 1024);
+        assert_eq!(count, 0);
+
+        // Scrollback splitter collapses `--- BEGIN SOURCE [...] ---` blocks
+        let gh_url = concat!("https", "://", "[github.com/demo/gpl/blob/main/lib.rs](https://github.com/demo/gpl/blob/main/lib.rs)");
+        let expanded_turn = format!(
+            "--- BEGIN SOURCE [S1 | {gh_url} | license: GPL-3.0] ---\nfn gpl_fn() {{}}\n--- END SOURCE [S1] ---\n\nInspect @gh:demo/gpl/lib.rs"
+        );
+        let (src_count, clean_p) = split_attachments_from_user_prompt(&expanded_turn);
+        assert_eq!(src_count, 1);
+        assert_eq!(clean_p, "Inspect @gh:demo/gpl/lib.rs");
+
+        // KV-safe eviction breadcrumbs leave index-0 system prompt untouched and attach to surviving turn
+        let mut ledger = crate::browse::SourceLedger::default();
+        ledger.record(
+            "gh:demo/gpl/lib.rs",
+            gh_url,
+            "demo/gpl/lib.rs",
+            Some("GPL-3.0".into()),
+            true,
+            crate::browse::SCORE_CRITICAL,
+            Some("Copyleft reference implementation".into()),
+        );
+        let mut history = vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: "PINNED_INDEX_ZERO".to_string(),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: "Follow-up after Turn 1 was evicted".to_string(),
+            },
+        ];
+        refresh_eviction_breadcrumbs(&mut history, &ledger);
+        assert_eq!(history[0].content, "PINNED_INDEX_ZERO");
+        assert!(history[1].content.contains("[S1 | score 3/3 | license: GPL-3.0]"));
+        assert!(history[1].content.contains("Copyleft reference implementation"));
+
+        // Transcript serialization round-trips SourceLedger entries
+        let md = serialize_resumable_transcript_with_sources(&[], None, ledger.entries());
+        let parsed = parse_resumable_transcript(&md).unwrap();
+        assert_eq!(parsed.sources.len(), 1);
+        assert_eq!(parsed.sources[0].license.as_deref(), Some("GPL-3.0"));
+    }
+
+    #[test]
+    fn web_mode_wire_body_includes_tools_only_when_enabled() {
+        assert_eq!(parse_web_mode_flag("on"), Some(true));
+        assert_eq!(parse_web_mode_flag("OFF"), Some(false));
+        assert_eq!(parse_web_mode_flag("invalid"), None);
+
+        let wire = vec![json!({ "role": "user", "content": "check docs" })];
+        let body_no_web = build_completion_wire_body(&wire, -1, 0.2, ThinkingMode::On, false);
+        assert!(body_no_web.get("tools").is_none());
+
+        let body_with_web = build_completion_wire_body(&wire, -1, 0.2, ThinkingMode::On, true);
+        assert_eq!(body_with_web["tools"].as_array().unwrap().len(), 3);
     }
 }

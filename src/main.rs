@@ -1,4 +1,5 @@
 mod auth;
+pub mod browse;
 mod chat;
 mod client;
 mod runtime;
@@ -222,6 +223,14 @@ enum Commands {
         /// Reasoning / thinking display & budget mode: on, hide, or off (defaults to settings.json `chat_thinking` or `on`)
         #[arg(long, value_parser = ["on", "hide", "off"])]
         think: Option<String>,
+        /// Enable autonomous read-only GitHub & web lookup tools (gh_view, web_read, web_search)
+        #[arg(
+            long,
+            value_parser = ["on", "off"],
+            num_args = 0..=1,
+            default_missing_value = "on"
+        )]
+        web: Option<String>,
     },
     /// Connect to a Colab runtime via SSH (or run as OpenSSH ProxyCommand)
     #[command(trailing_var_arg = true)]
@@ -2112,6 +2121,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
             resume,
             endpoint,
             think,
+            web,
         } => {
             let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
@@ -2157,6 +2167,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                     resume,
                     endpoint,
                     think,
+                    web,
                 },
                 chosen.as_deref(),
                 ctx.auth_provider,
@@ -2302,7 +2313,7 @@ mod flag_tests {
             "65536",
             "--resume",
             "--endpoint",
-            "127.0.0.1:8080", "--think", "hide",
+            "127.0.0.1:8080", "--think", "hide", "--web",
             "-p",
             "Review @src/main.rs",
         ])
@@ -2319,7 +2330,7 @@ mod flag_tests {
                 no_preset,
                 max_attach_bytes,
                 resume,
-                endpoint, think,
+                endpoint, think, web,
                 prompt,
                 ..
             } => {
@@ -2330,7 +2341,7 @@ mod flag_tests {
                 assert!((temperature - 0.15).abs() < f64::EPSILON);
                 assert_eq!(preset_dir, Some(PathBuf::from(".colab/context")));
                 assert!(!no_preset);
-                assert_eq!(max_attach_bytes, 65536); assert_eq!(think.as_deref(), Some("hide")); assert_eq!(resume.as_deref(), Some("latest")); assert_eq!(endpoint.as_deref(), Some("127.0.0.1:8080"));
+                assert_eq!(max_attach_bytes, 65536); assert_eq!(think.as_deref(), Some("hide")); assert_eq!(web.as_deref(), Some("on")); assert_eq!(resume.as_deref(), Some("latest")); assert_eq!(endpoint.as_deref(), Some("127.0.0.1:8080"));
                 assert_eq!(prompt.as_deref(), Some("Review @src/main.rs"));
             }
             _ => panic!("expected Commands::Chat variant"),
