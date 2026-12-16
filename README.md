@@ -1,16 +1,17 @@
 # Colab CLI for Windows
 
-Run Python on Google Colab, move files, and connect over SSH from PowerShell. The Windows x64 release is a single `colab.exe` that runs without WSL or a local Python environment.
+Run Python on Google Colab, move files, and connect over SSH from PowerShell. Native Windows **x64** (`colab.exe`) and **ARM64** (`colab-arm64.exe`) releases ship as standalone single-file binaries that run without WSL or a local Python environment.
 
 [![Latest release](https://img.shields.io/github/v/release/dedsecorg/colab-cli-rs?label=release)](https://github.com/dedsecorg/colab-cli-rs/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/dedsecorg/colab-cli-rs/ci.yml?branch=main&label=CI)](https://github.com/dedsecorg/colab-cli-rs/actions/workflows/ci.yml)
 [![Apache 2.0 license](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 [![GitHub Sponsors](https://img.shields.io/github/sponsors/dedsecorg?style=flat&logo=githubsponsors&color=ea4aaa)](https://github.com/sponsors/dedsecorg)
 
-**[Download `colab.exe` for Windows x64](https://github.com/dedsecorg/colab-cli-rs/releases/latest/download/colab.exe)** · [ZIP and SHA-256 checksum](https://github.com/dedsecorg/colab-cli-rs/releases/latest)
+**[Download `colab.exe` (Windows x64)](https://github.com/dedsecorg/colab-cli-rs/releases/latest/download/colab.exe)** · **[Download `colab-arm64.exe` (Windows ARM64)](https://github.com/dedsecorg/colab-cli-rs/releases/latest/download/colab-arm64.exe)** · [ZIP archives & SHA-256 checksums](https://github.com/dedsecorg/colab-cli-rs/releases/latest)
 
 ## Get started
 
-Install via **WinGet** (recommended — places `colab` on your `PATH` automatically), or download `colab.exe` and place it in a folder on your `PATH` such as `$env:USERPROFILE\.local\bin`:
+Install via **WinGet** (recommended — selects `x64` or `arm64` and places `colab` on your `PATH` automatically), or download the binary for your architecture and save it as `colab.exe` in a folder on your `PATH` such as `$env:USERPROFILE\.local\bin`:
 
 ```powershell
 winget install dedsecorg.ColabCli
@@ -91,7 +92,7 @@ cargo build --release --locked
 .\target\release\colab.exe version
 ```
 
-The release workflow targets Windows x64.
+The CI and release workflows build and test natively on Windows **x64** (`x86_64-pc-windows-msvc`) and **ARM64** (`aarch64-pc-windows-msvc`).
 
 ## License
 
@@ -182,7 +183,7 @@ Inside `colab chat`, run `/dev [status|on|off]` (`--save` or `$env:COLAB_DEV='1'
 
 ### Self-Update & Persistent Auto-Update (`colab update` & `/update`)
 
-Keep `colab.exe` current directly from GitHub Releases without reinstalling manually. Every download streams into a staged temporary file, validates the Windows `MZ` PE header and 64-character `colab.exe.sha256` digest before activation, resolves WinGet `Links\colab.exe` symlinks to their real binary target, and swaps atomically via `.exe.old` backup rollback:
+Keep `colab.exe` current directly from GitHub Releases without reinstalling manually. Every download selects the matching host-architecture asset (`colab.exe` on `x86_64`, `colab-arm64.exe` on `arm64`), streams into a staged temporary file, validates the Windows `MZ` PE header and 64-character `.sha256` digest before activation, resolves WinGet `Links\colab.exe` symlinks to their real binary target, and swaps atomically via `.exe.old` rollback with automatic `.old.<pid>` backup cleanup:
 
 ```powershell
 # Check or install the latest verified release in place
@@ -199,5 +200,18 @@ colab update check off
 ```
 
 - **Environment overrides:** `COLAB_AUTO_UPDATE=0|1` overrides `auto_update`, `COLAB_UPDATE_CHECK=0|1` overrides periodic 6-hour release checks, and `COLAB_UPDATE_URL` overrides the release metadata endpoint.
-- **Stream-safe background hook:** Periodic 6-hour checks and background auto-updates automatically skip `ssh --proxy-mode`, one-shot `ssh -- <cmd>`, and `dev --json` invocations so stdio tunnels and machine-parsed JSON outputs stay clean.
+- **Stream-safe background hook:** Periodic 6-hour checks and background auto-updates automatically skip `ssh --proxy-mode`, one-shot `ssh -- <cmd>`, `dev --json`, and `completions` invocations so stdio tunnels, shell scripts, and machine-parsed JSON outputs stay clean.
 - **In-chat control:** Run `/update`, `/update check`, `/update now [--force]`, `/update auto <on|off|toggle>`, or `/update winget` inside `colab chat`.
+
+### PowerShell Shell Completions (`colab completions`)
+
+Generate tab-completion scripts for PowerShell (`powershell`), `bash`, `zsh`, `fish`, or `elvish`:
+
+```powershell
+# Enable completions in the current PowerShell session
+colab completions powershell | Out-String | Invoke-Expression
+
+# Persist completions across sessions in your PowerShell $PROFILE
+if (!(Test-Path $PROFILE)) { New-Item -ItemType File -Path $PROFILE -Force | Out-Null }
+Add-Content -Path $PROFILE -Value "`nif (Get-Command colab -ErrorAction SilentlyContinue) { colab completions powershell | Out-String | Invoke-Expression }"
+```
