@@ -248,6 +248,7 @@ pub struct UpdateOutcome {
     pub verified_sha256: Option<String>,
     pub executable_path: Option<String>,
     pub backup_path: Option<String>,
+    pub winget_managed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -264,15 +265,21 @@ pub struct UpdateStatusSnapshot {
     pub update_url: String,
     pub settings_path: String,
     pub executable_path: Option<String>,
+    pub winget_managed: bool,
 }
 
 pub fn snapshot_status(store: &SettingsStore) -> UpdateStatusSnapshot {
     let settings = store.load();
     let (auto_eff, auto_env) = effective_auto_update(&settings);
     let (check_eff, check_env) = effective_update_check(&settings);
-    let exe_path = std::env::current_exe()
+    let resolved_exe = std::env::current_exe()
         .ok()
-        .map(|p| resolve_install_exe_path(&p).display().to_string());
+        .map(|p| resolve_install_exe_path(&p));
+    let winget_managed = resolved_exe
+        .as_deref()
+        .map(is_winget_managed_path)
+        .unwrap_or(false);
+    let exe_path = resolved_exe.map(|p| p.display().to_string());
     UpdateStatusSnapshot {
         current_version: CURRENT_VERSION.to_string(),
         auto_update: auto_eff,
@@ -286,6 +293,7 @@ pub fn snapshot_status(store: &SettingsStore) -> UpdateStatusSnapshot {
         update_url: effective_update_url(&settings),
         settings_path: store.path().display().to_string(),
         executable_path: exe_path,
+        winget_managed,
     }
 }
 
@@ -323,7 +331,10 @@ fn is_safe_release_tag(tag: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
 }
 
-pub fn build_release_api_urls(base_update_url: &str, target_tag: Option<&str>) -> Result<Vec<String>> {
+pub fn build_release_api_urls(
+    base_update_url: &str,
+    target_tag: Option<&str>,
+) -> Result<Vec<String>> {
     let base = base_update_url.trim().trim_end_matches('/');
     if base.is_empty() {
         bail!("Update URL cannot be empty");
@@ -359,7 +370,27 @@ fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+pub fn release_candidate_asset_names_for_target(
+    target_os: &str,
+    target_arch: &str,
+) -> &'static [&'static str] {
+    match (target_os, target_arch) {
+        ("windows", "aarch64") => &["colab-arm64.exe", "colab-windows-arm64.exe"],
+        ("windows", _) => &["colab.exe", "colab-x86_64.exe"],
+        (_, "aarch64") => &["colab-arm64", "colab", "colab-arm64.exe"],
+        _ => &["colab", "colab.exe"],
+    }
+}
+
 pub fn parse_release_json(v: &Value) -> Result<ReleaseInfo> {
+    parse_release_json_for_target(v, std::env::consts::OS, std::env::consts::ARCH)
+}
+
+pub fn parse_release_json_for_target(
+    v: &Value,
+    target_os: &str,
+    target_arch: &str,
+) -> Result<ReleaseInfo> {
     let tag_name = v["tag_name"]
         .as_str()
         .map(str::trim)
@@ -380,11 +411,7 @@ pub fn parse_release_json(v: &Value) -> Result<ReleaseInfo> {
         .as_array()
         .ok_or_else(|| anyhow!("Release '{tag_name}' contains no downloadable assets"))?;
 
-    let candidate_names: &[&str] = if cfg!(windows) {
-        &["colab.exe"]
-    } else {
-        &["colab", "colab.exe"]
-    };
+    let candidate_names = release_candidate_asset_names_for_target(target_os, target_arch);
 
     let mut chosen_exe: Option<&Value> = None;
     let mut chosen_name = String::new();
@@ -401,8 +428,11 @@ pub fn parse_release_json(v: &Value) -> Result<ReleaseInfo> {
         }
     }
 
+    let primary_expected = candidate_names.first().copied().unwrap_or("colab.exe");
     let exe_asset = chosen_exe.ok_or_else(|| {
-        anyhow!("Release '{tag_name}' does not include a prebuilt 'colab.exe' binary asset")
+        anyhow!(
+            "Release '{tag_name}' does not include a prebuilt '{primary_expected}' binary asset for {target_os}/{target_arch}"
+        )
     })?;
 
     let exe_download_url = exe_asset["browser_download_url"]
@@ -522,7 +552,10 @@ async fn github_get(http: &Client, url: &str, accept_json: bool) -> Result<reqwe
 
     if let Some(tok) = ambient_github_token_for_url(url) {
         let resp = build_req(Some(&tok)).send().await?;
-        if !matches!(resp.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        if !matches!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) {
             return Ok(resp);
         }
     }
@@ -638,31 +671,37 @@ pub fn resolve_install_exe_path(exe: &Path) -> PathBuf {
     strip_windows_verbatim_prefix(exe.to_path_buf())
 }
 
+pub fn is_winget_managed_path(exe: &Path) -> bool {
+    let norm = exe
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    norm.contains("\\microsoft\\winget\\packages\\")
+        || norm.contains("\\microsoft\\winget\\links\\")
+}
+
 async fn download_verified_binary_to_stage(
     http: &Client,
     release: &ReleaseInfo,
     target_exe: &Path,
     expected_sha256: &str,
 ) -> Result<PathBuf> {
-    let parent = target_exe
-        .parent()
-        .ok_or_else(|| anyhow!("Cannot determine parent directory of '{}'", target_exe.display()))?;
+    let parent = target_exe.parent().ok_or_else(|| {
+        anyhow!(
+            "Cannot determine parent directory of '{}'",
+            target_exe.display()
+        )
+    })?;
     if !parent.exists() {
         fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "Cannot create executable directory '{}'",
-                parent.display()
-            )
+            format!("Cannot create executable directory '{}'", parent.display())
         })?;
     }
     let file_name = target_exe
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("colab.exe");
-    let stage_path = parent.join(format!(
-        ".{file_name}.update.{}.tmp",
-        std::process::id()
-    ));
+    let stage_path = parent.join(format!(".{file_name}.update.{}.tmp", std::process::id()));
     let _ = fs::remove_file(&stage_path);
 
     let result: Result<()> = async {
@@ -783,7 +822,10 @@ fn select_backup_exe_path(target_exe: &Path) -> PathBuf {
 
 pub fn swap_executable_file(target_exe: &Path, staged_exe: &Path) -> Result<PathBuf> {
     if !staged_exe.is_file() {
-        bail!("Staged update binary '{}' does not exist", staged_exe.display());
+        bail!(
+            "Staged update binary '{}' does not exist",
+            staged_exe.display()
+        );
     }
     if !target_exe.exists() {
         fs::rename(staged_exe, target_exe).with_context(|| {
@@ -816,15 +858,36 @@ pub fn swap_executable_file(target_exe: &Path, staged_exe: &Path) -> Result<Path
     Ok(backup_exe)
 }
 
+pub fn sweep_old_backups_next_to(exe: &Path) {
+    let Some(name) = exe.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let default_old = exe.with_file_name(format!("{name}.old"));
+    if default_old.is_file() {
+        let _ = fs::remove_file(&default_old);
+    }
+    if let Some(parent) = exe.parent() {
+        let prefix = format!("{name}.old.");
+        if let Ok(entries) = fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                if let Some(s) = fname.to_str() {
+                    if s.starts_with(&prefix)
+                        && s[prefix.len()..].chars().all(|c| c.is_ascii_digit())
+                        && entry.path().is_file()
+                    {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn cleanup_stale_old_binaries(store: &SettingsStore) {
     if let Ok(cur_exe) = std::env::current_exe() {
         let resolved = resolve_install_exe_path(&cur_exe);
-        if let Some(name) = resolved.file_name().and_then(|n| n.to_str()) {
-            let default_old = resolved.with_file_name(format!("{name}.old"));
-            if default_old.is_file() {
-                let _ = fs::remove_file(&default_old);
-            }
-        }
+        sweep_old_backups_next_to(&resolved);
     }
 
     let settings = store.load();
@@ -877,6 +940,7 @@ pub async fn perform_update(
         None => std::env::current_exe().context("Could not determine path to running colab.exe")?,
     };
     let target_exe = resolve_install_exe_path(&raw_exe);
+    let winget_managed = is_winget_managed_path(&raw_exe) || is_winget_managed_path(&target_exe);
 
     if opts.check_only || (!update_available && !opts.force) {
         return Ok(UpdateOutcome {
@@ -890,6 +954,7 @@ pub async fn perform_update(
             verified_sha256: None,
             executable_path: Some(target_exe.display().to_string()),
             backup_path: None,
+            winget_managed,
         });
     }
 
@@ -915,6 +980,7 @@ pub async fn perform_update(
         verified_sha256: Some(expected_sha256),
         executable_path: Some(target_exe.display().to_string()),
         backup_path: Some(backup_str),
+        winget_managed,
     })
 }
 
@@ -1045,7 +1111,11 @@ pub fn format_status_human(snap: &UpdateStatusSnapshot) -> String {
         ),
         None => format!(
             "{} (every {AUTO_CHECK_INTERVAL_HOURS}h)",
-            if snap.enable_update_check { "on" } else { "off" }
+            if snap.enable_update_check {
+                "on"
+            } else {
+                "off"
+            }
         ),
     };
     let latest_note = snap
@@ -1054,7 +1124,11 @@ pub fn format_status_human(snap: &UpdateStatusSnapshot) -> String {
         .map(|v| format!("v{}", normalize_version_str(v)))
         .unwrap_or_else(|| "<not checked yet>".to_string());
     let last_note = snap.last_check.as_deref().unwrap_or("<never>");
-    let exe_note = snap.executable_path.as_deref().unwrap_or("<unknown>");
+    let exe_note = match snap.executable_path.as_deref() {
+        Some(p) if snap.winget_managed => format!("{p} (WinGet-managed)"),
+        Some(p) => p.to_string(),
+        None => "<unknown>".to_string(),
+    };
 
     format!(
         "[colab] Update & Auto-Update Status:\n\
@@ -1087,10 +1161,15 @@ pub fn format_outcome_human(out: &UpdateOutcome) -> String {
             .as_deref()
             .map(|h| &h[..12.min(h.len())])
             .unwrap_or("ok");
+        let winget_line = if out.winget_managed {
+            "\n  WinGet: Managed under WinGet Packages (run `colab update --winget` anytime to sync WinGet catalog version)."
+        } else {
+            ""
+        };
         format!(
             "[colab] Updated colab v{} -> v{} (SHA-256 {}... verified).\n\
              \x20 Binary: {}\n\
-             \x20 Note:   Active immediately for your next `colab` command.",
+             \x20 Note:   Active immediately for your next `colab` command.{winget_line}",
             out.current_version,
             out.target_version,
             sha_short,
@@ -1109,9 +1188,16 @@ pub enum ChatUpdateCommand {
     Help,
     Status,
     CheckNow,
-    SetAuto { mode: Option<bool> },
-    SetCheck { mode: Option<bool> },
-    InstallNow { force: bool, target_tag: Option<String> },
+    SetAuto {
+        mode: Option<bool>,
+    },
+    SetCheck {
+        mode: Option<bool>,
+    },
+    InstallNow {
+        force: bool,
+        target_tag: Option<String>,
+    },
     Winget,
 }
 
@@ -1395,7 +1481,13 @@ mod tests {
 
     #[test]
     fn settings_migrate_legacy_pypi_url_and_persist_toggles() {
-        let legacy_pypi = concat!("https", "://", "pypi", ".", "org/pypi/google-colab-cli/json");
+        let legacy_pypi = concat!(
+            "https",
+            "://",
+            "pypi",
+            ".",
+            "org/pypi/google-colab-cli/json"
+        );
         let dir = tempfile::tempdir().unwrap();
         let settings_path = dir.path().join("settings.json");
         fs::write(
@@ -1522,9 +1614,11 @@ mod tests {
                         .and_then(|l| l.split_whitespace().nth(1))
                         .unwrap_or("/");
 
-                    let (status, content_type, body): (&str, &str, Vec<u8>) =
-                        if path == "/releases/latest" || path.starts_with("/releases/tags/") {
-                            let payload = json!({
+                    let (status, content_type, body): (&str, &str, Vec<u8>) = if path
+                        == "/releases/latest"
+                        || path.starts_with("/releases/tags/")
+                    {
+                        let payload = json!({
                                 "tag_name": tag_c,
                                 "html_url": format!("{base_c}/html/{tag_c}"),
                                 "published_at": "2026-12-16T10:00:00Z",
@@ -1538,22 +1632,38 @@ mod tests {
                                         "name": "colab.exe.sha256",
                                         "browser_download_url": format!("{base_c}/download/colab.exe.sha256"),
                                         "size": 77,
+                                    },
+                                    {
+                                        "name": "colab-arm64.exe",
+                                        "browser_download_url": format!("{base_c}/download/colab-arm64.exe"),
+                                        "size": exe_clone.len(),
+                                    },
+                                    {
+                                        "name": "colab-arm64.exe.sha256",
+                                        "browser_download_url": format!("{base_c}/download/colab-arm64.exe.sha256"),
+                                        "size": 83,
                                     }
                                 ]
                             })
                             .to_string();
-                            ("200 OK", "application/json", payload.into_bytes())
-                        } else if path == "/download/colab.exe.sha256" {
-                            (
-                                "200 OK",
-                                "text/plain",
-                                format!("{sha_clone}  colab.exe\n").into_bytes(),
-                            )
-                        } else if path == "/download/colab.exe" {
-                            ("200 OK", "application/octet-stream", exe_clone)
-                        } else {
-                            ("404 Not Found", "text/plain", b"not found".to_vec())
-                        };
+                        ("200 OK", "application/json", payload.into_bytes())
+                    } else if path == "/download/colab.exe.sha256" {
+                        (
+                            "200 OK",
+                            "text/plain",
+                            format!("{sha_clone}  colab.exe\n").into_bytes(),
+                        )
+                    } else if path == "/download/colab-arm64.exe.sha256" {
+                        (
+                            "200 OK",
+                            "text/plain",
+                            format!("{sha_clone}  colab-arm64.exe\n").into_bytes(),
+                        )
+                    } else if path == "/download/colab.exe" || path == "/download/colab-arm64.exe" {
+                        ("200 OK", "application/octet-stream", exe_clone)
+                    } else {
+                        ("404 Not Found", "text/plain", b"not found".to_vec())
+                    };
 
                     let header = format!(
                         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1627,7 +1737,8 @@ mod tests {
         fs::write(&exe_path, &original).unwrap();
 
         let (new_pe, _real_sha) = build_mock_pe_payload(b"TAMPERED");
-        let wrong_sha = "0000000000000000000000000000000000000000000000000000000000000000".to_string();
+        let wrong_sha =
+            "0000000000000000000000000000000000000000000000000000000000000000".to_string();
         let mock_url = spawn_mock_release_server("v0.5.4", new_pe, wrong_sha).await;
 
         let store = SettingsStore::with_path(dir.path().join("settings.json")).unwrap();
@@ -1688,5 +1799,93 @@ mod tests {
         assert_ne!(used_backup, locked_old);
         assert_eq!(fs::read(&target_exe).unwrap(), b"MZ-new-v2");
         assert_eq!(fs::read(&used_backup).unwrap(), b"MZ-active-v1");
+    }
+
+    #[test]
+    fn winget_path_detection_and_numbered_backup_sweep_work() {
+        assert!(is_winget_managed_path(Path::new(
+            r"C:\Users\wf\AppData\Local\Microsoft\WinGet\Packages\dedsecorg.ColabCli_Microsoft.Winget.Source_8wekyb3d8bbwe\colab.exe"
+        )));
+        assert!(is_winget_managed_path(Path::new(
+            r"C:\Users\wf\AppData\Local\Microsoft\WinGet\Links\colab.exe"
+        )));
+        assert!(!is_winget_managed_path(Path::new(
+            r"C:\Users\wf\.local\bin\colab.exe"
+        )));
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("colab.exe");
+        let old0 = dir.path().join("colab.exe.old");
+        let old1 = dir.path().join("colab.exe.old.4242");
+        let keep = dir.path().join("colab.exe.old.notes");
+        fs::write(&exe, b"MZ").unwrap();
+        fs::write(&old0, b"old0").unwrap();
+        fs::write(&old1, b"old1").unwrap();
+        fs::write(&keep, b"keep").unwrap();
+
+        sweep_old_backups_next_to(&exe);
+        assert!(!old0.exists());
+        assert!(!old1.exists());
+        assert!(keep.exists());
+    }
+
+    #[test]
+    fn release_json_selects_arch_specific_binary_and_rejects_wrong_arch_on_arm64() {
+        let base = format!("{HTTP_PREFIX}127.0.0.1:9999");
+        let dual_release = json!({
+            "tag_name": "v0.5.4",
+            "html_url": format!("{base}/releases/tag/v0.5.4"),
+            "published_at": "2026-12-16T12:00:00Z",
+            "assets": [
+                {
+                    "name": "colab.exe",
+                    "browser_download_url": format!("{base}/dl/colab.exe"),
+                    "size": 2_500_000,
+                },
+                {
+                    "name": "colab.exe.sha256",
+                    "browser_download_url": format!("{base}/dl/colab.exe.sha256"),
+                    "size": 77,
+                },
+                {
+                    "name": "colab-arm64.exe",
+                    "browser_download_url": format!("{base}/dl/colab-arm64.exe"),
+                    "size": 2_400_000,
+                },
+                {
+                    "name": "colab-arm64.exe.sha256",
+                    "browser_download_url": format!("{base}/dl/colab-arm64.exe.sha256"),
+                    "size": 83,
+                }
+            ]
+        });
+
+        let x64_info = parse_release_json_for_target(&dual_release, "windows", "x86_64").unwrap();
+        assert_eq!(x64_info.exe_asset_name, "colab.exe");
+        assert_eq!(
+            x64_info.sha256_download_url.as_deref(),
+            Some(format!("{base}/dl/colab.exe.sha256").as_str())
+        );
+
+        let arm64_info =
+            parse_release_json_for_target(&dual_release, "windows", "aarch64").unwrap();
+        assert_eq!(arm64_info.exe_asset_name, "colab-arm64.exe");
+        assert_eq!(
+            arm64_info.sha256_download_url.as_deref(),
+            Some(format!("{base}/dl/colab-arm64.exe.sha256").as_str())
+        );
+
+        let x64_only_release = json!({
+            "tag_name": "v0.5.3",
+            "assets": [
+                {
+                    "name": "colab.exe",
+                    "browser_download_url": format!("{base}/dl/colab.exe"),
+                }
+            ]
+        });
+        let arm64_err = parse_release_json_for_target(&x64_only_release, "windows", "aarch64")
+            .expect_err("arm64 updater must not silently install x86_64 colab.exe");
+        assert!(arm64_err.to_string().contains("colab-arm64.exe"));
     }
 }

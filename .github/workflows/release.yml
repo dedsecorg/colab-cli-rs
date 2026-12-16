@@ -11,10 +11,22 @@ permissions:
 
 jobs:
   build-windows:
-    name: Build colab.exe (Windows x64)
-    runs-on: windows-latest
+    name: Build colab.exe (Windows ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     permissions:
-      contents: write
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            standalone_exe: colab.exe
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            standalone_exe: colab-arm64.exe
     env:
       RELEASE_TAG: ${{ github.ref_name }}
     steps:
@@ -23,30 +35,36 @@ jobs:
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-${{ matrix.arch }}
 
-      - name: Run test suite
-        run: cargo test --locked
+      - name: Run test suite (${{ matrix.target }})
+        run: cargo test --target ${{ matrix.target }} --locked
 
-      - name: Build optimized release binary
-        run: cargo build --release --locked
+      - name: Build optimized release binary (${{ matrix.target }})
+        run: cargo build --release --target ${{ matrix.target }} --locked
 
-      - name: Verify bundled documentation and update CLI
+      - name: Verify bundled documentation, completions, and update CLI
         shell: pwsh
         run: |
-          $exe = 'target/release/colab.exe'
+          $exe = 'target/${{ matrix.target }}/release/colab.exe'
           & $exe version
           if ($LASTEXITCODE -ne 0) { throw 'Version command failed' }
           foreach ($command in @('readme', 'README', 'skill', 'SKILL')) {
             & $exe $command | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "Documentation command failed: $command" }
           }
+          & $exe completions powershell | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Shell completions command failed' }
           $statusJson = & $exe update status --json | ConvertFrom-Json
           if (-not $statusJson.current_version) { throw 'Update status JSON check failed' }
 
-      - name: Package release archive, SHA256 checksums, and WinGet manifests
+      - name: Package ${{ matrix.arch }} release archive and SHA256 checksum
         shell: pwsh
         run: |
           $cargoToml = Get-Content Cargo.toml -Raw
@@ -61,24 +79,94 @@ jobs:
               throw "Release tag '$archiveLabel' does not match Cargo.toml version '$cargoVersion'"
             }
           }
-          New-Item -ItemType Directory -Force dist/package, dist/winget | Out-Null
-          Copy-Item target/release/colab.exe, LICENSE, NOTICE, README.md, SKILL.md -Destination dist/package
-          $zipPath = "dist/colab-windows-x86_64-$archiveLabel.zip"
-          Compress-Archive -Path 'dist/package/*' -DestinationPath $zipPath -Force
-          $hash = (Get-FileHash 'dist/package/colab.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  colab.exe" | Set-Content -Encoding ascii dist/colab.exe.sha256
-          $pkgVersion = if ($archiveLabel.StartsWith('v')) { $archiveLabel.Substring(1) } else { $cargoVersion }
-          & ./packaging/update-manifests.ps1 -Version $pkgVersion -ZipPath $zipPath -OutDir dist/winget
 
-      - name: Upload build artifacts
+          $builtExe = 'target/${{ matrix.target }}/release/colab.exe'
+          $standaloneName = '${{ matrix.standalone_exe }}'
+          New-Item -ItemType Directory -Force dist/package, dist/release-assets | Out-Null
+
+          Copy-Item $builtExe, LICENSE, NOTICE, README.md, SKILL.md -Destination dist/package
+          $zipPath = "dist/release-assets/colab-windows-${{ matrix.arch }}-$archiveLabel.zip"
+          Compress-Archive -Path 'dist/package/*' -DestinationPath $zipPath -Force
+
+          $standalonePath = "dist/release-assets/$standaloneName"
+          Copy-Item $builtExe -Destination $standalonePath -Force
+          $hash = (Get-FileHash $standalonePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $standaloneName" | Set-Content -Encoding ascii "$standalonePath.sha256"
+
+      - name: Upload ${{ matrix.arch }} build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: colab-windows-x86_64
-          path: |
-            dist/package/colab.exe
-            dist/colab.exe.sha256
-            dist/*.zip
-            dist/winget/*.yaml
+          name: colab-windows-${{ matrix.arch }}
+          path: dist/release-assets/*
+          if-no-files-found: error
+
+  package-release:
+    name: Package WinGet Manifests & Publish Release
+    needs: build-windows
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download x86_64 and arm64 release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: colab-windows-*
+          path: dist/release-assets
+          merge-multiple: true
+
+      - name: Generate dual-architecture WinGet manifests
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content Cargo.toml -Raw
+          $verMatch = [regex]::Match($cargoToml, '(?m)^version\s*=\s*"([^"]+)"')
+          if (-not $verMatch.Success) { throw 'Could not parse version from Cargo.toml' }
+          $cargoVersion = $verMatch.Groups[1].Value
+          $archiveLabel = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:RELEASE_TAG } else { $env:GITHUB_SHA.Substring(0, 12) }
+
+          $x64Zip = "dist/release-assets/colab-windows-x86_64-$archiveLabel.zip"
+          $arm64Zip = "dist/release-assets/colab-windows-arm64-$archiveLabel.zip"
+          foreach ($req in @(
+            $x64Zip,
+            $arm64Zip,
+            'dist/release-assets/colab.exe',
+            'dist/release-assets/colab.exe.sha256',
+            'dist/release-assets/colab-arm64.exe',
+            'dist/release-assets/colab-arm64.exe.sha256'
+          )) {
+            if (-not (Test-Path $req)) { throw "Missing required release asset: $req" }
+          }
+
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $archiveLabel.StartsWith('v')) {
+            $pkgVersion = $archiveLabel.Substring(1)
+            & ./packaging/update-manifests.ps1 -Version $pkgVersion -ZipPath $x64Zip -Arm64ZipPath $arm64Zip -OutDir dist/winget
+            Copy-Item 'dist/winget/*.yaml' -Destination dist/release-assets -Force
+          } else {
+            Write-Host "[ci] Non-tag build ($archiveLabel): smoke-testing dual-arch update-manifests.ps1 without emitting release WinGet manifests."
+            $runUrl = "https://github.com/dedsecorg/colab-cli-rs/actions/runs/$env:GITHUB_RUN_ID"
+            & ./packaging/update-manifests.ps1 `
+              -Version "$cargoVersion-ci" `
+              -ZipPath $x64Zip `
+              -Arm64ZipPath $arm64Zip `
+              -InstallerUrl "$runUrl#x86_64" `
+              -Arm64InstallerUrl "$runUrl#arm64" `
+              -OutDir dist/winget-smoke
+            $instYaml = Get-Content 'dist/winget-smoke/dedsecorg.ColabCli.installer.yaml' -Raw
+            if ($instYaml -notmatch 'Architecture:\s*x64' -or $instYaml -notmatch 'Architecture:\s*arm64') {
+              throw 'Dual-architecture WinGet smoke check failed'
+            }
+            Remove-Item -Recurse -Force dist/winget-smoke
+          }
+
+      - name: Upload combined release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: colab-windows-release-bundle
+          path: dist/release-assets/*
           if-no-files-found: error
 
       - name: Publish GitHub Release
@@ -86,15 +174,11 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: |
-            dist/package/colab.exe
-            dist/colab.exe.sha256
-            dist/*.zip
-            dist/winget/*.yaml
+          files: dist/release-assets/*
 
   publish-winget:
     name: Submit to microsoft/winget-pkgs
-    needs: build-windows
+    needs: package-release
     if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_WINGET_PUBLISH != 'false'
     runs-on: windows-latest
     env:
@@ -106,6 +190,6 @@ jobs:
         with:
           identifier: dedsecorg.ColabCli
           release-tag: ${{ github.ref_name }}
-          installers-regex: '^colab-windows-x86_64-.*\.zip$'
+          installers-regex: '^colab-windows-(x86_64|arm64)-.*\.zip$'
           fork-user: dedsecorg
           token: ${{ secrets.WINGET_TOKEN }}

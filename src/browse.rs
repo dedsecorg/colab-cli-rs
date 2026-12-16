@@ -21,7 +21,16 @@ const WWW_GH_HOST: &str = concat!("www", ".", "github", ".", "com");
 const RAW_GH_HOST: &str = concat!("raw", ".", "githubusercontent", ".", "com");
 const GH_API_BASE: &str = concat!("https", "://", "api", ".", "github", ".", "com");
 const GH_WEB_BASE: &str = concat!("https", "://", "github", ".", "com");
-const DDG_HTML_URL: &str = concat!("https", "://", "html", ".", "duckduckgo", ".", "com", "/html/");
+const DDG_HTML_URL: &str = concat!(
+    "https",
+    "://",
+    "html",
+    ".",
+    "duckduckgo",
+    ".",
+    "com",
+    "/html/"
+);
 const DDG_AD_MARKER: &str = concat!("duckduckgo", ".", "com", "/y.js");
 const GH_SEARCH_REPOS_URL: &str = concat!(
     "https",
@@ -114,13 +123,7 @@ pub fn requires_license_notice(spdx: Option<&str>) -> bool {
     let up = raw.to_ascii_uppercase();
     if matches!(
         up.as_str(),
-        "NOASSERTION"
-            | "NONE"
-            | "OTHER"
-            | "UNKNOWN"
-            | "UNSPECIFIED"
-            | "UNLICENSED"
-            | "PROPRIETARY"
+        "NOASSERTION" | "NONE" | "OTHER" | "UNKNOWN" | "UNSPECIFIED" | "UNLICENSED" | "PROPRIETARY"
     ) || up.starts_with("SEE LICENSE")
     {
         return true;
@@ -175,15 +178,24 @@ impl SourceLedger {
     }
 
     pub fn cached_repo_license(&self, owner: &str, repo: &str) -> Option<String> {
-        let key = format!("{}/{}", owner.to_ascii_lowercase(), repo.to_ascii_lowercase());
+        let key = format!(
+            "{}/{}",
+            owner.to_ascii_lowercase(),
+            repo.to_ascii_lowercase()
+        );
         self.repo_licenses.get(&key).cloned()
     }
 
     pub fn cache_repo_license(&mut self, owner: &str, repo: &str, spdx: &str) {
-        let key = format!("{}/{}", owner.to_ascii_lowercase(), repo.to_ascii_lowercase());
+        let key = format!(
+            "{}/{}",
+            owner.to_ascii_lowercase(),
+            repo.to_ascii_lowercase()
+        );
         self.repo_licenses.insert(key, spdx.to_string());
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record(
         &mut self,
         canonical_key: impl Into<String>,
@@ -292,7 +304,7 @@ impl SourceLedger {
             return None;
         }
 
-        surviving.sort_by(|a, b| b.effective_score().cmp(&a.effective_score()));
+        surviving.sort_by_key(|b| std::cmp::Reverse(b.effective_score()));
 
         let mut out = String::from(
             "[Retained Source Ledger (raw payloads trimmed from window; preserve attribution & license terms)]:\n",
@@ -913,11 +925,7 @@ pub fn decode_html_entities(s: &str) -> String {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
 
-        let semi_opt = after
-            .as_bytes()
-            .iter()
-            .take(33)
-            .position(|&b| b == b';');
+        let semi_opt = after.as_bytes().iter().take(33).position(|&b| b == b';');
 
         if let Some(semi) = semi_opt {
             if semi > 0 {
@@ -1127,8 +1135,9 @@ pub async fn fetch_github_target(
             let (spdx, _) = ensure_repo_meta(http, ledger, owner, repo).await?;
             let base_contents = format!("{GH_API_BASE}/repos/{owner}/{repo}/contents/{path}");
             let api_url = match git_ref {
-                Some(rf) => Url::parse_with_params(&base_contents, &[("ref", rf.as_str())])?
-                    .to_string(),
+                Some(rf) => {
+                    Url::parse_with_params(&base_contents, &[("ref", rf.as_str())])?.to_string()
+                }
                 None => base_contents,
             };
             let resp = gh_get(http, &api_url, "application/vnd.github.raw+json").await?;
@@ -1442,8 +1451,10 @@ impl PackageTarget {
             return None;
         }
         let version = if segs.len() >= 3
-            && !matches!(segs[2], "versions" | "dependencies" | "reverse_dependencies")
-        {
+            && !matches!(
+                segs[2],
+                "versions" | "dependencies" | "reverse_dependencies"
+            ) {
             if !is_safe_version_ident(segs[2]) {
                 return None;
             }
@@ -1761,10 +1772,7 @@ impl PackageTarget {
                         format!("npm:{norm}@{v}"),
                         format!("{NPM_WEB_BASE}/{package}/v/{v}"),
                     ),
-                    None => (
-                        format!("npm:{norm}"),
-                        format!("{NPM_WEB_BASE}/{package}"),
-                    ),
+                    None => (format!("npm:{norm}"), format!("{NPM_WEB_BASE}/{package}")),
                 }
             }
         }
@@ -1779,7 +1787,10 @@ pub fn build_docsrs_candidate_urls(
     let ver = version.unwrap_or("latest");
     let mod_root = crate_name.replace('-', "_");
 
-    let Some(raw_path) = item_path.map(|s| s.trim_matches('/')).filter(|s| !s.is_empty()) else {
+    let Some(raw_path) = item_path
+        .map(|s| s.trim_matches('/'))
+        .filter(|s| !s.is_empty())
+    else {
         return vec![
             format!("{DOCSRS_WEB_BASE}/{crate_name}/{ver}/{mod_root}/index.html"),
             format!("{DOCSRS_WEB_BASE}/{crate_name}/{ver}/"),
@@ -1942,7 +1953,11 @@ pub fn extract_pypi_license(info: &Value) -> String {
     }
 
     if let Some(blob) = info.get("license").and_then(Value::as_str) {
-        let head: String = blob.chars().take(240).collect::<String>().to_ascii_uppercase();
+        let head: String = blob
+            .chars()
+            .take(240)
+            .collect::<String>()
+            .to_ascii_uppercase();
         if head.contains("MIT LICENSE")
             || head.contains("PERMISSION IS HEREBY GRANTED, FREE OF CHARGE")
         {
@@ -2249,8 +2264,7 @@ pub async fn fetch_package_target(
                 );
             };
 
-            let page_title =
-                extract_html_title(&raw_html).unwrap_or_else(|| canonical_key.clone());
+            let page_title = extract_html_title(&raw_html).unwrap_or_else(|| canonical_key.clone());
             let main_slice = extract_rustdoc_main_section(&raw_html);
             let cleaned = strip_html_preserving_code(main_slice);
             let spdx = lookup_crates_io_spdx(http, ledger, crate_name, version.as_deref()).await;
@@ -2274,10 +2288,7 @@ pub async fn fetch_package_target(
             }
             let val: Value = resp.json().await?;
             let info = val.get("info").unwrap_or(&Value::Null);
-            let resolved_name = info
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or(package);
+            let resolved_name = info.get("name").and_then(Value::as_str).unwrap_or(package);
             let resolved_ver = info
                 .get("version")
                 .and_then(Value::as_str)
@@ -2444,11 +2455,7 @@ pub async fn fetch_package_target(
                 .get("types")
                 .or_else(|| manifest.get("typings"))
                 .and_then(Value::as_str)
-                .or_else(|| {
-                    manifest
-                        .pointer("/exports/./types")
-                        .and_then(Value::as_str)
-                })
+                .or_else(|| manifest.pointer("/exports/./types").and_then(Value::as_str))
                 .map(|t| format!(", types: {t}"))
                 .unwrap_or_default();
 
@@ -2458,10 +2465,7 @@ pub async fn fetch_package_target(
                 .unwrap_or("n/a");
             let repo_raw = manifest
                 .get("repository")
-                .and_then(|r| {
-                    r.as_str()
-                        .or_else(|| r.get("url").and_then(Value::as_str))
-                })
+                .and_then(|r| r.as_str().or_else(|| r.get("url").and_then(Value::as_str)))
                 .unwrap_or("n/a");
             let repo = repo_raw.strip_prefix("git+").unwrap_or(repo_raw);
 
@@ -2478,7 +2482,10 @@ pub async fn fetch_package_target(
                     dep_lines.push(format!("  {k}: {req} (peer)"));
                 }
             }
-            if let Some(opts) = manifest.get("optionalDependencies").and_then(Value::as_object) {
+            if let Some(opts) = manifest
+                .get("optionalDependencies")
+                .and_then(Value::as_object)
+            {
                 for (k, v) in opts.iter().take(10) {
                     let req = v.as_str().unwrap_or("*");
                     dep_lines.push(format!("  {k}: {req} (optional)"));
@@ -2621,11 +2628,11 @@ pub async fn fetch_url_target(
         return fetch_github_target(http, &gh, ledger, max_bytes, default_score, autonomous).await;
     }
     if let Some(pkg) = PackageTarget::parse(raw_url) {
-        return fetch_package_target(http, &pkg, ledger, max_bytes, default_score, autonomous).await;
+        return fetch_package_target(http, &pkg, ledger, max_bytes, default_score, autonomous)
+            .await;
     }
 
-    let parsed =
-        Url::parse(raw_url.trim()).with_context(|| format!("Invalid URL '{raw_url}'"))?;
+    let parsed = Url::parse(raw_url.trim()).with_context(|| format!("Invalid URL '{raw_url}'"))?;
     if autonomous {
         validate_autonomous_url(&parsed)?;
     } else if !matches!(parsed.scheme(), "http" | "https") {
@@ -2869,10 +2876,10 @@ pub fn unwrap_ddg_redirect_href(raw_href: &str) -> Option<String> {
             return Some(target);
         }
     }
-    if decoded_amp.starts_with(HTTP_SCHEME_PREFIX) || decoded_amp.starts_with(HTTPS_SCHEME_PREFIX) {
-        if !decoded_amp.contains(DDG_AD_MARKER) {
-            return Some(decoded_amp);
-        }
+    if (decoded_amp.starts_with(HTTP_SCHEME_PREFIX) || decoded_amp.starts_with(HTTPS_SCHEME_PREFIX))
+        && !decoded_amp.contains(DDG_AD_MARKER)
+    {
+        return Some(decoded_amp);
     }
     None
 }
@@ -3126,9 +3133,8 @@ pub async fn execute_web_tool(
             }
         }
         other => {
-            let msg = format!(
-                "Unknown tool '{other}'. Supported tools: gh_view, web_read, web_search."
-            );
+            let msg =
+                format!("Unknown tool '{other}'. Supported tools: gh_view, web_read, web_search.");
             (msg.clone(), msg)
         }
     }
@@ -3382,12 +3388,30 @@ let s = &#34;ok&#34;; // &amp;lt;stay-escaped&amp;gt; and &#39no-semi</code></pr
             <p> Dash &#8212; clean   spacing </p>
         "#;
         let out = strip_html_preserving_code(html);
-        assert!(out.contains("let q = 'a';"), "hex entity &#x27; should decode: {out}");
-        assert!(out.contains("let s = \"ok\";"), "decimal entity &#34; should decode: {out}");
-        assert!(out.contains("&lt;stay-escaped&gt;"), "single-pass must not double-decode &amp;lt;: {out}");
-        assert!(out.contains("'no-semi"), "unterminated numeric &#39 should decode: {out}");
-        assert!(!out.contains("b\">"), "quoted '>' inside attribute must not split tag: {out}");
-        assert!(out.contains("Dash \u{2014} clean spacing"), "self-closing <pre/> must not leave pre_depth stuck: {out}");
+        assert!(
+            out.contains("let q = 'a';"),
+            "hex entity &#x27; should decode: {out}"
+        );
+        assert!(
+            out.contains("let s = \"ok\";"),
+            "decimal entity &#34; should decode: {out}"
+        );
+        assert!(
+            out.contains("&lt;stay-escaped&gt;"),
+            "single-pass must not double-decode &amp;lt;: {out}"
+        );
+        assert!(
+            out.contains("'no-semi"),
+            "unterminated numeric &#39 should decode: {out}"
+        );
+        assert!(
+            !out.contains("b\">"),
+            "quoted '>' inside attribute must not split tag: {out}"
+        );
+        assert!(
+            out.contains("Dash \u{2014} clean spacing"),
+            "self-closing <pre/> must not leave pre_depth stuck: {out}"
+        );
     }
 
     #[test]

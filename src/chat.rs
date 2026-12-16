@@ -109,8 +109,7 @@ fn copy_to_os_clipboard(text: &str) -> Result<()> {
     #[cfg(windows)]
     {
         clipboard_win::set_clipboard_string(text)
-            .map_err(|e| anyhow!("Windows clipboard error: {e}"))?;
-        return Ok(());
+            .map_err(|e| anyhow!("Windows clipboard error: {e}"))
     }
     #[cfg(not(windows))]
     {
@@ -361,7 +360,7 @@ fn extract_remote_mention_targets(prompt: &str) -> Vec<String> {
                     }
                     let token = &prompt[i + 1..end];
                     let stripped = token
-                        .trim_end_matches(|c: char| matches!(c, ':' | '?' | '!'))
+                        .trim_end_matches([':', '?', '!'])
                         .trim_end_matches('.');
                     if is_remote_mention_target(stripped) {
                         targets.insert(stripped.to_string());
@@ -435,10 +434,7 @@ async fn expand_remote_mentions(
 
 /// Updates the retained provenance summary on the first non-system turn ONLY after context eviction,
 /// leaving index-0 system prompt and active KV prefix undisturbed during normal turns.
-fn refresh_eviction_breadcrumbs(
-    history: &mut [ChatMessage],
-    ledger: &crate::browse::SourceLedger,
-) {
+fn refresh_eviction_breadcrumbs(history: &mut [ChatMessage], ledger: &crate::browse::SourceLedger) {
     if ledger.is_empty() {
         return;
     }
@@ -512,7 +508,7 @@ fn expand_at_mentions(
                         end += 1;
                     }
                     let token = &prompt[i + 1..end];
-                    let stripped = token.trim_end_matches(|c: char| matches!(c, ':' | '?' | '!'));
+                    let stripped = token.trim_end_matches([':', '?', '!']);
                     let raw = if matches!(stripped, "." | "..")
                         || stripped.ends_with("/.")
                         || stripped.ends_with("/..")
@@ -546,8 +542,16 @@ fn expand_at_mentions(
     let mut ordered_targets: Vec<String> = targets.into_iter().collect();
     ordered_targets.sort_by_key(|raw| {
         let p = PathBuf::from(raw);
-        let full = if p.is_absolute() { p } else { workspace_root.join(p) };
-        if full.is_file() { 0usize } else { 1usize }
+        let full = if p.is_absolute() {
+            p
+        } else {
+            workspace_root.join(p)
+        };
+        if full.is_file() {
+            0usize
+        } else {
+            1usize
+        }
     });
 
     for raw in ordered_targets {
@@ -619,9 +623,7 @@ fn expand_at_mentions(
                     }
                     Ok(None) => continue,
                     Err(e) => {
-                        eprintln!(
-                            "[colab] Skipping large file while expanding '@{raw}': {e}"
-                        );
+                        eprintln!("[colab] Skipping large file while expanding '@{raw}': {e}");
                         continue;
                     }
                 }
@@ -1120,7 +1122,10 @@ fn serialize_resumable_transcript_with_sources(
         }
     }
 
-    if let Some(sys) = user_system_override.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(sys) = user_system_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         out.push_str("<!-- colab-turn: role=system active=true -->\n");
         out.push_str("## System\n");
         out.push_str(sys);
@@ -1157,37 +1162,35 @@ fn parse_resumable_transcript(markdown: &str) -> Result<LoadedTranscript> {
     let mut cur_lines: Vec<&str> = Vec::new();
     let mut skip_next_heading = false;
 
-    let flush_turn = |role: Option<String>,
-                      active: bool,
-                      lines: &mut Vec<&str>,
-                      dest: &mut LoadedTranscript| {
-        let Some(r) = role else {
+    let flush_turn =
+        |role: Option<String>, active: bool, lines: &mut Vec<&str>, dest: &mut LoadedTranscript| {
+            let Some(r) = role else {
+                lines.clear();
+                return;
+            };
+            let body = lines.join("\n").trim_matches('\n').to_string();
             lines.clear();
-            return;
-        };
-        let body = lines.join("\n").trim_matches('\n').to_string();
-        lines.clear();
-        if body.is_empty() && r != "assistant" {
-            return;
-        }
-        if r == "system" {
-            if active && !body.trim().is_empty() {
-                dest.user_system_override = Some(body);
+            if body.is_empty() && r != "assistant" {
+                return;
             }
-            return;
-        }
-        dest.transcript_turns.push(TranscriptTurn {
-            role: r.clone(),
-            content: body.clone(),
-            removed_from_context: !active,
-        });
-        if active {
-            dest.active_messages.push(ChatMessage {
-                role: r,
-                content: body,
+            if r == "system" {
+                if active && !body.trim().is_empty() {
+                    dest.user_system_override = Some(body);
+                }
+                return;
+            }
+            dest.transcript_turns.push(TranscriptTurn {
+                role: r.clone(),
+                content: body.clone(),
+                removed_from_context: !active,
             });
-        }
-    };
+            if active {
+                dest.active_messages.push(ChatMessage {
+                    role: r,
+                    content: body,
+                });
+            }
+        };
 
     for raw_line in markdown.lines() {
         let trimmed = raw_line.trim();
@@ -1322,7 +1325,8 @@ fn split_attachments_from_user_prompt(raw: &str) -> (usize, &str) {
     loop {
         if let Some(after_ledger) = rest.strip_prefix(RETAINED_LEDGER_BEGIN) {
             if let Some(end_idx) = after_ledger.find(RETAINED_LEDGER_END) {
-                rest = after_ledger[end_idx + RETAINED_LEDGER_END.len()..].trim_start_matches(['\r', '\n']);
+                rest = after_ledger[end_idx + RETAINED_LEDGER_END.len()..]
+                    .trim_start_matches(['\r', '\n']);
                 continue;
             }
         }
@@ -1354,7 +1358,8 @@ fn split_attachments_from_user_prompt(raw: &str) -> (usize, &str) {
             }
             if let Some(pos) = after_begin.find("--- END FILE ---") {
                 files += 1;
-                rest = after_begin[pos + "--- END FILE ---".len()..].trim_start_matches(['\r', '\n']);
+                rest =
+                    after_begin[pos + "--- END FILE ---".len()..].trim_start_matches(['\r', '\n']);
                 continue;
             }
         }
@@ -1386,7 +1391,8 @@ fn render_resumed_scrollback(turns: &[TranscriptTurn], max_turns: Option<usize>)
     for turn in &non_sys[start..] {
         match (turn.role.as_str(), turn.removed_from_context) {
             ("user", false) => {
-                let (attached_count, clean_prompt) = split_attachments_from_user_prompt(&turn.content);
+                let (attached_count, clean_prompt) =
+                    split_attachments_from_user_prompt(&turn.content);
                 out.push_str(&format!("you> {clean_prompt}\n"));
                 if attached_count > 0 {
                     out.push_str(&format!(
@@ -1396,7 +1402,8 @@ fn render_resumed_scrollback(turns: &[TranscriptTurn], max_turns: Option<usize>)
                 out.push('\n');
             }
             ("user", true) => {
-                let (_attached_count, clean_prompt) = split_attachments_from_user_prompt(&turn.content);
+                let (_attached_count, clean_prompt) =
+                    split_attachments_from_user_prompt(&turn.content);
                 out.push_str(&format!(
                     "\x1b[2myou> {clean_prompt} [removed from model context]\x1b[0m\n\n"
                 ));
@@ -1448,7 +1455,10 @@ impl ThinkingMode {
 fn load_saved_thinking_mode() -> Option<ThinkingMode> {
     let store = crate::state::SettingsStore::new().ok()?;
     let settings = store.load();
-    settings.chat_thinking.as_deref().and_then(ThinkingMode::parse)
+    settings
+        .chat_thinking
+        .as_deref()
+        .and_then(ThinkingMode::parse)
 }
 
 fn save_thinking_mode_to_profile(mode: ThinkingMode) -> Result<PathBuf> {
@@ -1805,6 +1815,7 @@ fn build_completion_wire_body_with_tools(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_completion_wire_body_with_tools_ext(
     wire_messages: &[Value],
     max_tokens: i64,
@@ -1950,7 +1961,7 @@ impl TurnMetrics {
         if let Some(pt) = self.prompt_total_override {
             return pt + gen;
         }
-        ((history_chars_fallback + 3) / 4) as u64
+        history_chars_fallback.div_ceil(4) as u64
     }
 
     fn format_footer(&self, max_ctx: Option<u64>, history_chars_fallback: usize) -> String {
@@ -2143,7 +2154,10 @@ impl ContextStats {
     }
 
     fn estimate_history_tokens(&self, history: &[ChatMessage]) -> u64 {
-        history.iter().map(|m| self.estimate_message_tokens(m)).sum()
+        history
+            .iter()
+            .map(|m| self.estimate_message_tokens(m))
+            .sum()
     }
 
     fn observe_turn(
@@ -2188,9 +2202,10 @@ fn mark_trimmed_in_transcript(
     evicted_contents: &[(String, String)],
 ) {
     for (role, content) in evicted_contents {
-        if let Some(turn) = transcript.iter_mut().find(|t| {
-            !t.removed_from_context && t.role == *role && t.content == *content
-        }) {
+        if let Some(turn) = transcript
+            .iter_mut()
+            .find(|t| !t.removed_from_context && t.role == *role && t.content == *content)
+        {
             turn.removed_from_context = true;
         }
     }
@@ -2217,7 +2232,9 @@ fn auto_trim_history_for_budget(
     } else {
         default_headroom
     };
-    let prompt_budget = threshold_ceiling.saturating_sub(gen_headroom).max(max_ctx / 2);
+    let prompt_budget = threshold_ceiling
+        .saturating_sub(gen_headroom)
+        .max(max_ctx / 2);
 
     let first_conv_idx = if history.first().map(|m| m.role.as_str()) == Some("system") {
         1usize
@@ -2274,7 +2291,10 @@ fn render_ctx_report(
     let user_turns = conv_msgs.iter().filter(|m| m.role == "user").count();
     let assistant_turns = conv_msgs.iter().filter(|m| m.role == "assistant").count();
     let conv_bytes: usize = conv_msgs.iter().map(|m| m.content.len()).sum();
-    let conv_est: u64 = conv_msgs.iter().map(|m| stats.estimate_message_tokens(m)).sum();
+    let conv_est: u64 = conv_msgs
+        .iter()
+        .map(|m| stats.estimate_message_tokens(m))
+        .sum();
 
     let total_est = stats.estimate_history_tokens(history);
     let active_tok = stats.last_exact_context_tokens.unwrap_or(total_est);
@@ -2630,7 +2650,10 @@ fn handle_save_command(
 
     if let Some(parent) = dst.parent() {
         if let Err(e) = fs::create_dir_all(parent) {
-            eprintln!("[colab] Could not create directory '{}': {e}", parent.display());
+            eprintln!(
+                "[colab] Could not create directory '{}': {e}",
+                parent.display()
+            );
             return;
         }
     }
@@ -2806,7 +2829,8 @@ pub async fn run_chat_with_kernel_fallback(
         }
 
         let pad_endpoint = format!("http://127.0.0.1:{local_pad_port}");
-        let mut bridge_up = crate::pad::is_pad_bridge_healthy(&http, &pad_endpoint, &pad_token).await;
+        let mut bridge_up =
+            crate::pad::is_pad_bridge_healthy(&http, &pad_endpoint, &pad_token).await;
         if !bridge_up {
             drop(guard);
             tokio::time::sleep(Duration::from_millis(400)).await;
@@ -2821,13 +2845,9 @@ pub async fn run_chat_with_kernel_fallback(
                 crate::pad::REMOTE_PAD_BRIDGE_PORT,
                 &pad_token,
             );
-            let _ = ssh::bootstrap_remote_cmd_once(
-                &cmd_proxy,
-                opts.identity.as_deref(),
-                &boot_cmd,
-                12,
-            )
-            .await;
+            let _ =
+                ssh::bootstrap_remote_cmd_once(&cmd_proxy, opts.identity.as_deref(), &boot_cmd, 12)
+                    .await;
             tokio::time::sleep(Duration::from_millis(350)).await;
 
             guard = ssh::spawn_multiplexed_tunnel_ssh(
@@ -2911,7 +2931,7 @@ pub async fn run_chat_with_kernel_fallback(
                 "[colab] Pinned KV-prefix loaded: {} file(s), {} bytes (~{} tokens) from '{}'.",
                 res.1,
                 res.2,
-                (res.2 + 3) / 4,
+                res.2.div_ceil(4),
                 pdir.display()
             );
         }
@@ -2921,7 +2941,11 @@ pub async fn run_chat_with_kernel_fallback(
     };
 
     // Purely in-RAM model context & display transcript (never touches disk)
-    let attach_budget = if opts.max_attach_bytes == 0 { DEFAULT_ATTACH_BUDGET_BYTES } else { opts.max_attach_bytes };
+    let attach_budget = if opts.max_attach_bytes == 0 {
+        DEFAULT_ATTACH_BUDGET_BYTES
+    } else {
+        opts.max_attach_bytes
+    };
     let mut history: Vec<ChatMessage> = Vec::new();
     let mut ctx_stats = ContextStats::default();
     let mut user_system_override = opts.system.clone();
@@ -2958,25 +2982,26 @@ pub async fn run_chat_with_kernel_fallback(
         ..Default::default()
     }));
     let (pad_autowarm_pref, mut pad_auto_enabled) = load_pad_preferences(config_override);
-    let active_pad_transport: Option<crate::pad::PadTransport> =
-        if let Some(mux) = multiplexed_pad_bridge {
-            Some(mux)
-        } else if !using_custom_endpoint {
-            if let Some(sname) = session_name {
-                if let Some(existing) = crate::pad::try_connect_existing_bridge(&http, sname).await {
-                    Some(existing)
-                } else {
-                    kernel_fallback.map(|params| crate::pad::PadTransport::Kernel {
-                        session_name: sname.to_string(),
-                        params,
-                    })
-                }
+    let active_pad_transport: Option<crate::pad::PadTransport> = if let Some(mux) =
+        multiplexed_pad_bridge
+    {
+        Some(mux)
+    } else if !using_custom_endpoint {
+        if let Some(sname) = session_name {
+            if let Some(existing) = crate::pad::try_connect_existing_bridge(&http, sname).await {
+                Some(existing)
             } else {
-                None
+                kernel_fallback.map(|params| crate::pad::PadTransport::Kernel {
+                    session_name: sname.to_string(),
+                    params,
+                })
             }
         } else {
             None
-        };
+        }
+    } else {
+        None
+    };
 
     if let Some(ref tx) = active_pad_transport {
         let _ = crate::pad::ensure_ctl_script(tx).await;
@@ -3084,7 +3109,8 @@ pub async fn run_chat_with_kernel_fallback(
         .await?;
         println!();
         if let StreamOutcome::Completed(ref reply, ref metrics) = outcome {
-            let total_chars: usize = history.iter().map(|m| m.content.len()).sum::<usize>() + reply.len();
+            let total_chars: usize =
+                history.iter().map(|m| m.content.len()).sum::<usize>() + reply.len();
             eprintln!("{}", metrics.format_footer(server_max_ctx, total_chars));
         }
         return Ok(());
@@ -3125,7 +3151,8 @@ pub async fn run_chat_with_kernel_fallback(
             .unwrap_or_else(|| "none (optional: .colab/context or --preset-dir)".to_string())
     );
 
-    let mut pending_pasted_lines: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut pending_pasted_lines: std::collections::VecDeque<String> =
+        std::collections::VecDeque::new();
     let mut rl: Editor<ChatHelper, DefaultHistory> =
         Editor::new().context("Failed initializing rustyline editor")?;
     rl.set_helper(Some(ChatHelper {
@@ -3202,7 +3229,13 @@ pub async fn run_chat_with_kernel_fallback(
             format!("you (+{}B attached)> ", pending_attachment.len())
         };
 
-        match { if let Some(q) = pending_pasted_lines.pop_front() { eprintln!("you> {q}"); Ok(q) } else { rl.readline(&prompt_label) } } {
+        let next_line = if let Some(q) = pending_pasted_lines.pop_front() {
+            eprintln!("you> {q}");
+            Ok(q)
+        } else {
+            rl.readline(&prompt_label)
+        };
+        match next_line {
             Ok(mut line) => {
                 last_ctrl_c = None;
 
@@ -3223,8 +3256,12 @@ pub async fn run_chat_with_kernel_fallback(
                     let rest = trimmed.strip_prefix("/web").unwrap_or("").trim();
                     if rest.is_empty() {
                         let saved_note = load_saved_web_mode()
-                            .map(|b| format!("saved in settings.json: {}", if b { "on" } else { "off" }))
-                            .unwrap_or_else(|| "not saved in settings.json (default: off)".to_string());
+                            .map(|b| {
+                                format!("saved in settings.json: {}", if b { "on" } else { "off" })
+                            })
+                            .unwrap_or_else(|| {
+                                "not saved in settings.json (default: off)".to_string()
+                            });
                         eprintln!(
                             "[colab] Autonomous web/GitHub tools: {} ({})",
                             if web_enabled { "on" } else { "off" },
@@ -3275,119 +3312,126 @@ pub async fn run_chat_with_kernel_fallback(
                     }
                     continue;
                 }
-        let mut _split_slash_head = String::new();
-        let trimmed = if let Some((head, tail)) = crate::pad::split_multiline_leading_slash_cmd(trimmed) {
-            pending_pasted_lines.push_front(tail);
-            _split_slash_head = head;
-            _split_slash_head.as_str()
-        } else {
-            trimmed
-        };
+                let mut _split_slash_head = String::new();
+                let trimmed = if let Some((head, tail)) =
+                    crate::pad::split_multiline_leading_slash_cmd(trimmed)
+                {
+                    pending_pasted_lines.push_front(tail);
+                    _split_slash_head = head;
+                    _split_slash_head.as_str()
+                } else {
+                    trimmed
+                };
 
-        if trimmed.eq_ignore_ascii_case("/hops") || trimmed.starts_with("/hops ") {
-            let tail = trimmed
-                .split_once(char::is_whitespace)
-                .map(|(_, t)| t.trim())
-                .unwrap_or("");
-            match parse_hops_slash_args(tail) {
-                Err(e) => eprintln!("[colab] {e}"),
-                Ok((None, false)) => {
-                    eprintln!(
+                if trimmed.eq_ignore_ascii_case("/hops") || trimmed.starts_with("/hops ") {
+                    let tail = trimmed
+                        .split_once(char::is_whitespace)
+                        .map(|(_, t)| t.trim())
+                        .unwrap_or("");
+                    match parse_hops_slash_args(tail) {
+                        Err(e) => eprintln!("[colab] {e}"),
+                        Ok((None, false)) => {
+                            eprintln!(
                         "[colab] Autonomous tool-hop limit: {} (use `/hops unlimited` or `/hops <N> [--save]`).",
                         format_tool_hops_label(configured_tool_hops)
                     );
-                }
-                Ok((maybe_val, save)) => {
-                    if let Some(v) = maybe_val {
-                        configured_tool_hops = v;
-                        if let Ok(mut st) = shared_clip.lock() {
-                            st.configured_tool_hops = configured_tool_hops;
                         }
-                    }
-                    let label = format_tool_hops_label(configured_tool_hops);
-                    if save {
-                        match save_tool_hops_setting(configured_tool_hops) {
-                            Ok(p) => eprintln!(
+                        Ok((maybe_val, save)) => {
+                            if let Some(v) = maybe_val {
+                                configured_tool_hops = v;
+                                if let Ok(mut st) = shared_clip.lock() {
+                                    st.configured_tool_hops = configured_tool_hops;
+                                }
+                            }
+                            let label = format_tool_hops_label(configured_tool_hops);
+                            if save {
+                                match save_tool_hops_setting(configured_tool_hops) {
+                                    Ok(p) => eprintln!(
                                 "[colab] Autonomous tool-hop limit -> '{label}' (saved to {}).",
                                 p.display()
                             ),
-                            Err(e) => eprintln!("[colab] Failed saving tool-hop setting: {e}"),
-                        }
-                    } else {
-                        eprintln!(
+                                    Err(e) => {
+                                        eprintln!("[colab] Failed saving tool-hop setting: {e}")
+                                    }
+                                }
+                            } else {
+                                eprintln!(
                             "[colab] Autonomous tool-hop limit -> '{label}' for this session (append `--save` to persist)."
                         );
-                    }
-                }
-            }
-            continue;
-        }
-
-        if trimmed.eq_ignore_ascii_case("/emoji")
-            || trimmed.eq_ignore_ascii_case("/emojis")
-            || trimmed.starts_with("/emoji ")
-            || trimmed.starts_with("/emojis ")
-        {
-            let tail = trimmed
-                .split_once(char::is_whitespace)
-                .map(|(_, t)| t.trim())
-                .unwrap_or("");
-            match parse_toggle_slash_args(tail, "/emoji [on|off] [--save]") {
-                Err(e) => eprintln!("[colab] {e}"),
-                Ok((enable, save)) => {
-                    emoji_enabled = enable.unwrap_or(!emoji_enabled);
-                    if let Ok(mut st) = shared_clip.lock() {
-                        st.emoji_enabled = emoji_enabled;
-                    }
-                    let desc = if emoji_enabled {
-                        "on (emojis allowed)"
-                    } else {
-                        "off (all emojis filtered)"
-                    };
-                    if save {
-                        match save_emoji_setting(emoji_enabled) {
-                            Ok(p) => eprintln!("[colab] Emoji output -> '{desc}' (saved to {}).", p.display()),
-                            Err(e) => eprintln!("[colab] Failed saving emoji setting: {e}"),
+                            }
                         }
-                    } else {
-                        eprintln!("[colab] Emoji output -> '{desc}' for this session (append `--save` to persist).");
                     }
+                    continue;
                 }
-            }
-            continue;
-        }
 
-        if trimmed.eq_ignore_ascii_case("/help") || trimmed == "/?" {
-            eprintln!("{}", format_chat_help_overview());
-            continue;
-        }
-
-        if let Some(win_parsed) = crate::pad::WinReplCommand::parse(trimmed) {
-            match win_parsed {
-                Err(e) => {
-                    eprintln!("[win] {e}");
-                    pending_pasted_lines.clear();
-                }
-                Ok(crate::pad::WinReplCommand::Help) => {
-                    eprintln!("{}", crate::pad::format_win_help());
-                }
-                Ok(crate::pad::WinReplCommand::Status) => {
-                    eprintln!(
-                        "{}",
-                        crate::pad::format_local_win_status(
-                            workspace_root,
-                            win_exec_enabled,
-                            win_timeout_secs
-                        )
-                    );
-                }
-                Ok(crate::pad::WinReplCommand::Toggle { enable, save }) => {
-                    win_exec_enabled = enable.unwrap_or(!win_exec_enabled);
-                    if let Ok(mut st) = shared_clip.lock() {
-                        st.win_exec_enabled = win_exec_enabled;
+                if trimmed.eq_ignore_ascii_case("/emoji")
+                    || trimmed.eq_ignore_ascii_case("/emojis")
+                    || trimmed.starts_with("/emoji ")
+                    || trimmed.starts_with("/emojis ")
+                {
+                    let tail = trimmed
+                        .split_once(char::is_whitespace)
+                        .map(|(_, t)| t.trim())
+                        .unwrap_or("");
+                    match parse_toggle_slash_args(tail, "/emoji [on|off] [--save]") {
+                        Err(e) => eprintln!("[colab] {e}"),
+                        Ok((enable, save)) => {
+                            emoji_enabled = enable.unwrap_or(!emoji_enabled);
+                            if let Ok(mut st) = shared_clip.lock() {
+                                st.emoji_enabled = emoji_enabled;
+                            }
+                            let desc = if emoji_enabled {
+                                "on (emojis allowed)"
+                            } else {
+                                "off (all emojis filtered)"
+                            };
+                            if save {
+                                match save_emoji_setting(emoji_enabled) {
+                                    Ok(p) => eprintln!(
+                                        "[colab] Emoji output -> '{desc}' (saved to {}).",
+                                        p.display()
+                                    ),
+                                    Err(e) => eprintln!("[colab] Failed saving emoji setting: {e}"),
+                                }
+                            } else {
+                                eprintln!("[colab] Emoji output -> '{desc}' for this session (append `--save` to persist).");
+                            }
+                        }
                     }
-                    if save {
-                        match save_win_exec_setting(win_exec_enabled) {
+                    continue;
+                }
+
+                if trimmed.eq_ignore_ascii_case("/help") || trimmed == "/?" {
+                    eprintln!("{}", format_chat_help_overview());
+                    continue;
+                }
+
+                if let Some(win_parsed) = crate::pad::WinReplCommand::parse(trimmed) {
+                    match win_parsed {
+                        Err(e) => {
+                            eprintln!("[win] {e}");
+                            pending_pasted_lines.clear();
+                        }
+                        Ok(crate::pad::WinReplCommand::Help) => {
+                            eprintln!("{}", crate::pad::format_win_help());
+                        }
+                        Ok(crate::pad::WinReplCommand::Status) => {
+                            eprintln!(
+                                "{}",
+                                crate::pad::format_local_win_status(
+                                    workspace_root,
+                                    win_exec_enabled,
+                                    win_timeout_secs
+                                )
+                            );
+                        }
+                        Ok(crate::pad::WinReplCommand::Toggle { enable, save }) => {
+                            win_exec_enabled = enable.unwrap_or(!win_exec_enabled);
+                            if let Ok(mut st) = shared_clip.lock() {
+                                st.win_exec_enabled = win_exec_enabled;
+                            }
+                            if save {
+                                match save_win_exec_setting(win_exec_enabled) {
                             Ok(p) => eprintln!(
                                 "[win] Autonomous local Windows execution (.colab/pad) -> '{}' (saved to {}).",
                                 if win_exec_enabled { "on" } else { "off" },
@@ -3395,86 +3439,90 @@ pub async fn run_chat_with_kernel_fallback(
                             ),
                             Err(e) => eprintln!("[win] Failed saving setting: {e}"),
                         }
-                    } else {
-                        eprintln!(
+                            } else {
+                                eprintln!(
                             "[win] Autonomous local Windows execution (.colab/pad) -> '{}' for this session (append `--save` to persist).",
                             if win_exec_enabled { "on" } else { "off" }
                         );
-                    }
-                }
-                Ok(crate::pad::WinReplCommand::Timeout { secs, save }) => {
-                    if let Some(s) = secs {
-                        win_timeout_secs = s;
-                        if let Ok(mut st) = shared_clip.lock() {
-                            st.win_timeout_secs = win_timeout_secs;
+                            }
                         }
-                    }
-                    if save {
-                        match save_win_timeout_setting(win_timeout_secs) {
-                            Ok(p) => eprintln!(
-                                "[win] Default win_exec timeout -> {}s (saved to {}).",
-                                win_timeout_secs,
-                                p.display()
-                            ),
-                            Err(e) => eprintln!("[win] Failed saving win timeout: {e}"),
-                        }
-                    } else if secs.is_some() {
-                        eprintln!(
+                        Ok(crate::pad::WinReplCommand::Timeout { secs, save }) => {
+                            if let Some(s) = secs {
+                                win_timeout_secs = s;
+                                if let Ok(mut st) = shared_clip.lock() {
+                                    st.win_timeout_secs = win_timeout_secs;
+                                }
+                            }
+                            if save {
+                                match save_win_timeout_setting(win_timeout_secs) {
+                                    Ok(p) => eprintln!(
+                                        "[win] Default win_exec timeout -> {}s (saved to {}).",
+                                        win_timeout_secs,
+                                        p.display()
+                                    ),
+                                    Err(e) => eprintln!("[win] Failed saving win timeout: {e}"),
+                                }
+                            } else if secs.is_some() {
+                                eprintln!(
                             "[win] Default win_exec timeout -> {}s for this session (append `--save` to persist).",
                             win_timeout_secs
                         );
-                    } else {
-                        eprintln!(
+                            } else {
+                                eprintln!(
                             "[win] Current win_exec timeout: {}s (use `/win timeout <10..1800> [--save]`).",
                             win_timeout_secs
                         );
-                    }
-                }
-                Ok(crate::pad::WinReplCommand::Pull {
-                    remote_sub,
-                    local_dst,
-                }) => {
-                    if let Some(ref tx) = active_pad_transport {
-                        match crate::pad::pull_files_from_pad(
-                            tx,
-                            workspace_root,
-                            remote_sub.as_deref(),
-                            local_dst.as_deref(),
-                        )
-                        .await
-                        {
-                            Ok((cnt, bytes, dst)) => eprintln!(
-                                "[win] Pulled {cnt} file(s) ({bytes} bytes) -> '{}'.",
-                                dst.display()
-                            ),
-                            Err(e) => {
-                                eprintln!("[win] Pull failed: {e}");
+                            }
+                        }
+                        Ok(crate::pad::WinReplCommand::Pull {
+                            remote_sub,
+                            local_dst,
+                        }) => {
+                            if let Some(ref tx) = active_pad_transport {
+                                match crate::pad::pull_files_from_pad(
+                                    tx,
+                                    workspace_root,
+                                    remote_sub.as_deref(),
+                                    local_dst.as_deref(),
+                                )
+                                .await
+                                {
+                                    Ok((cnt, bytes, dst)) => eprintln!(
+                                        "[win] Pulled {cnt} file(s) ({bytes} bytes) -> '{}'.",
+                                        dst.display()
+                                    ),
+                                    Err(e) => {
+                                        eprintln!("[win] Pull failed: {e}");
+                                        pending_pasted_lines.clear();
+                                    }
+                                }
+                            } else {
+                                eprintln!(
+                                    "[win] Remote scratchpad transport is offline; cannot pull."
+                                );
                                 pending_pasted_lines.clear();
                             }
                         }
-                    } else {
-                        eprintln!("[win] Remote scratchpad transport is offline; cannot pull.");
-                        pending_pasted_lines.clear();
-                    }
-                }
-                Ok(crate::pad::WinReplCommand::Push { sub }) => {
-                    if let Some(ref tx) = active_pad_transport {
-                        let base_pad = workspace_root.join(".colab").join("pad");
-                        let scan_dir = match sub.as_deref() {
-                            Some(raw_s) => match crate::pad::validate_safe_rel_path(raw_s) {
-                                Ok(clean) if !clean.is_empty() => {
-                                    base_pad.join(clean.replace('/', std::path::MAIN_SEPARATOR_STR))
-                                }
-                                Ok(_) => base_pad.clone(),
-                                Err(e) => {
-                                    eprintln!("[win] Invalid subpath: {e}");
-                                    pending_pasted_lines.clear();
-                                    continue;
-                                }
-                            },
-                            None => base_pad.clone(),
-                        };
-                        match crate::pad::push_local_pad_dir_to_remote(tx, &base_pad, &scan_dir)
+                        Ok(crate::pad::WinReplCommand::Push { sub }) => {
+                            if let Some(ref tx) = active_pad_transport {
+                                let base_pad = workspace_root.join(".colab").join("pad");
+                                let scan_dir = match sub.as_deref() {
+                                    Some(raw_s) => {
+                                        match crate::pad::validate_safe_rel_path(raw_s) {
+                                            Ok(clean) if !clean.is_empty() => base_pad.join(
+                                                clean.replace('/', std::path::MAIN_SEPARATOR_STR),
+                                            ),
+                                            Ok(_) => base_pad.clone(),
+                                            Err(e) => {
+                                                eprintln!("[win] Invalid subpath: {e}");
+                                                pending_pasted_lines.clear();
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    None => base_pad.clone(),
+                                };
+                                match crate::pad::push_local_pad_dir_to_remote(tx, &base_pad, &scan_dir)
                             .await
                         {
                             Ok((cnt, bytes)) => eprintln!(
@@ -3486,83 +3534,86 @@ pub async fn run_chat_with_kernel_fallback(
                                 pending_pasted_lines.clear();
                             }
                         }
-                    } else {
-                        eprintln!("[win] Remote scratchpad transport is offline; cannot push.");
-                        pending_pasted_lines.clear();
+                            } else {
+                                eprintln!(
+                                    "[win] Remote scratchpad transport is offline; cannot push."
+                                );
+                                pending_pasted_lines.clear();
+                            }
+                        }
+                        Ok(crate::pad::WinReplCommand::Run {
+                            pull_before,
+                            push_after,
+                            root_mode,
+                            workdir,
+                            timeout_secs,
+                            command,
+                        }) => {
+                            let payload = json!({
+                                "command": command,
+                                "workdir": workdir,
+                                "root": root_mode,
+                                "sync_from_pad": pull_before,
+                                "sync_to_pad": push_after,
+                                "timeout_secs": timeout_secs.unwrap_or(win_timeout_secs),
+                            })
+                            .to_string();
+                            let (report, summary) = crate::pad::execute_win_tool_with_options(
+                                active_pad_transport.as_ref(),
+                                workspace_root,
+                                &payload,
+                                win_timeout_secs,
+                                root_mode || dev_root_enabled,
+                            )
+                            .await;
+                            eprintln!("[win] {summary}\n{report}");
+                            if !summary.contains("exit 0") {
+                                pending_pasted_lines.clear();
+                            }
+                        }
                     }
+                    continue;
                 }
-                Ok(crate::pad::WinReplCommand::Run {
-                    pull_before,
-                    push_after,
-                    root_mode,
-                    workdir,
-                    timeout_secs,
-                    command,
-                }) => {
-                    let payload = json!({
-                        "command": command,
-                        "workdir": workdir,
-                        "root": root_mode,
-                        "sync_from_pad": pull_before,
-                        "sync_to_pad": push_after,
-                        "timeout_secs": timeout_secs.unwrap_or(win_timeout_secs),
-                    })
-                    .to_string();
-                    let (report, summary) = crate::pad::execute_win_tool_with_options(
-                        active_pad_transport.as_ref(),
-                        workspace_root,
-                        &payload,
-                        win_timeout_secs,
-                        root_mode || dev_root_enabled,
-                    )
-                    .await;
-                    eprintln!("[win] {summary}\n{report}");
-                    if !summary.contains("exit 0") {
-                        pending_pasted_lines.clear();
-                    }
-                }
-            }
-            continue;
-        }
 
-        if let Some(upd_parsed) = crate::update::ChatUpdateCommand::parse(trimmed) {
-            let _ = rl.add_history_entry(trimmed);
-            match upd_parsed {
-                Err(e) => {
-                    eprintln!("[update] {e}");
-                    pending_pasted_lines.clear();
+                if let Some(upd_parsed) = crate::update::ChatUpdateCommand::parse(trimmed) {
+                    let _ = rl.add_history_entry(trimmed);
+                    match upd_parsed {
+                        Err(e) => {
+                            eprintln!("[update] {e}");
+                            pending_pasted_lines.clear();
+                        }
+                        Ok(cmd) => match crate::state::SettingsStore::new() {
+                            Ok(store) => {
+                                let msg =
+                                    crate::update::execute_chat_update_command(cmd, &store).await;
+                                eprintln!("{msg}");
+                            }
+                            Err(e) => {
+                                eprintln!("[update] Could not open settings store: {e}");
+                                pending_pasted_lines.clear();
+                            }
+                        },
+                    }
+                    continue;
                 }
-                Ok(cmd) => match crate::state::SettingsStore::new() {
-                    Ok(store) => {
-                        let msg = crate::update::execute_chat_update_command(cmd, &store).await;
-                        eprintln!("{msg}");
-                    }
-                    Err(e) => {
-                        eprintln!("[update] Could not open settings store: {e}");
-                        pending_pasted_lines.clear();
-                    }
-                },
-            }
-            continue;
-        }
 
-        if let Some(dev_parsed) = crate::pad::DevReplCommand::parse(trimmed) {
-            match dev_parsed {
-                Err(e) => {
-                    eprintln!("[dev] {e}");
-                    pending_pasted_lines.clear();
-                }
-                Ok(crate::pad::DevReplCommand::Help) => {
-                    eprintln!("{}", crate::pad::format_dev_help());
-                }
-                Ok(crate::pad::DevReplCommand::Status) => {
-                    let tx_label = active_pad_transport
-                        .as_ref()
-                        .map(|t| t.kind_label())
-                        .unwrap_or("offline");
-                    let (_, pad_exists, pad_files, pad_bytes, pad_bins) =
-                        crate::pad::inspect_local_pad_sandbox(workspace_root);
-                    eprintln!(
+                if let Some(dev_parsed) = crate::pad::DevReplCommand::parse(trimmed) {
+                    match dev_parsed {
+                        Err(e) => {
+                            eprintln!("[dev] {e}");
+                            pending_pasted_lines.clear();
+                        }
+                        Ok(crate::pad::DevReplCommand::Help) => {
+                            eprintln!("{}", crate::pad::format_dev_help());
+                        }
+                        Ok(crate::pad::DevReplCommand::Status) => {
+                            let tx_label = active_pad_transport
+                                .as_ref()
+                                .map(|t| t.kind_label())
+                                .unwrap_or("offline");
+                            let (_, pad_exists, pad_files, pad_bytes, pad_bins) =
+                                crate::pad::inspect_local_pad_sandbox(workspace_root);
+                            eprintln!(
                         "[dev] Developer Mode: {} | workspace-root win_exec: {} | tool hops: {}\n\
                          \x20 LLM endpoint: {} | pad transport: {} (local_pad_port={}) | keepalive: {}\n\
                          \x20 Workspace root: {}\n\
@@ -3590,64 +3641,66 @@ pub async fn run_chat_with_kernel_fallback(
                             pad_bins.join(", ")
                         }
                     );
-                }
-                Ok(crate::pad::DevReplCommand::Toggle { enable, save }) => {
-                    dev_mode_enabled = enable.unwrap_or(!dev_mode_enabled);
-                    if let Ok(mut st) = shared_clip.lock() {
-                        st.dev_mode_enabled = dev_mode_enabled;
-                    }
-                    let label = if dev_mode_enabled { "on" } else { "off" };
-                    if save {
-                        match save_dev_mode_setting(dev_mode_enabled) {
-                            Ok(p) => eprintln!(
+                        }
+                        Ok(crate::pad::DevReplCommand::Toggle { enable, save }) => {
+                            dev_mode_enabled = enable.unwrap_or(!dev_mode_enabled);
+                            if let Ok(mut st) = shared_clip.lock() {
+                                st.dev_mode_enabled = dev_mode_enabled;
+                            }
+                            let label = if dev_mode_enabled { "on" } else { "off" };
+                            if save {
+                                match save_dev_mode_setting(dev_mode_enabled) {
+                                    Ok(p) => eprintln!(
                                 "[dev] Developer Mode telemetry -> '{label}' (saved to {}).",
                                 p.display()
                             ),
-                            Err(e) => eprintln!("[dev] Failed saving Developer Mode setting: {e}"),
-                        }
-                    } else {
-                        eprintln!(
+                                    Err(e) => {
+                                        eprintln!("[dev] Failed saving Developer Mode setting: {e}")
+                                    }
+                                }
+                            } else {
+                                eprintln!(
                             "[dev] Developer Mode telemetry -> '{label}' for this session (append `--save` to persist)."
                         );
-                    }
-                }
-                Ok(crate::pad::DevReplCommand::Root { enable, save }) => {
-                    dev_root_enabled = enable.unwrap_or(!dev_root_enabled);
-                    if let Ok(mut st) = shared_clip.lock() {
-                        st.dev_root_enabled = dev_root_enabled;
-                    }
-                    let label = if dev_root_enabled { "on" } else { "off" };
-                    if save {
-                        match save_dev_root_setting(dev_root_enabled) {
+                            }
+                        }
+                        Ok(crate::pad::DevReplCommand::Root { enable, save }) => {
+                            dev_root_enabled = enable.unwrap_or(!dev_root_enabled);
+                            if let Ok(mut st) = shared_clip.lock() {
+                                st.dev_root_enabled = dev_root_enabled;
+                            }
+                            let label = if dev_root_enabled { "on" } else { "off" };
+                            if save {
+                                match save_dev_root_setting(dev_root_enabled) {
                             Ok(p) => eprintln!(
                                 "[dev] Autonomous workspace-root win_exec(root=true) -> '{label}' (saved to {}).",
                                 p.display()
                             ),
                             Err(e) => eprintln!("[dev] Failed saving dev root setting: {e}"),
                         }
-                    } else {
-                        eprintln!(
+                            } else {
+                                eprintln!(
                             "[dev] Autonomous workspace-root win_exec(root=true) -> '{label}' for this session (append `--save` to persist)."
                         );
+                            }
+                        }
                     }
+                    continue;
                 }
-            }
-            continue;
-        }
 
-        if let Some(pad_parsed) = crate::pad::PadReplCommand::parse(trimmed) {
-            match pad_parsed {
-                Err(e) => eprintln!("[pad] {e}"),
-                Ok(crate::pad::PadReplCommand::Help) => {
-                    eprintln!("{}", crate::pad::format_pad_help());
-                }
-                Ok(crate::pad::PadReplCommand::Win { enable, save }) => {
-                    win_exec_enabled = enable.unwrap_or(!win_exec_enabled);
-                    if let Ok(mut st) = shared_clip.lock() {
-                        st.win_exec_enabled = win_exec_enabled;
-                    }
-                    if save {
-                        match save_win_exec_setting(win_exec_enabled) {
+                if let Some(pad_parsed) = crate::pad::PadReplCommand::parse(trimmed) {
+                    match pad_parsed {
+                        Err(e) => eprintln!("[pad] {e}"),
+                        Ok(crate::pad::PadReplCommand::Help) => {
+                            eprintln!("{}", crate::pad::format_pad_help());
+                        }
+                        Ok(crate::pad::PadReplCommand::Win { enable, save }) => {
+                            win_exec_enabled = enable.unwrap_or(!win_exec_enabled);
+                            if let Ok(mut st) = shared_clip.lock() {
+                                st.win_exec_enabled = win_exec_enabled;
+                            }
+                            if save {
+                                match save_win_exec_setting(win_exec_enabled) {
                             Ok(p) => eprintln!(
                                 "[win] Autonomous local Windows execution (.colab/pad) -> '{}' (saved to {}).",
                                 if win_exec_enabled { "on" } else { "off" },
@@ -3655,61 +3708,61 @@ pub async fn run_chat_with_kernel_fallback(
                             ),
                             Err(e) => eprintln!("[win] Failed saving setting: {e}"),
                         }
-                    } else {
-                        eprintln!(
+                            } else {
+                                eprintln!(
                             "[win] Autonomous local Windows execution (.colab/pad) -> '{}' for this session (append `--save` to persist).",
                             if win_exec_enabled { "on" } else { "off" }
                         );
-                    }
-                }
-                Ok(crate::pad::PadReplCommand::Auto { enable, save }) => {
-                    if active_pad_transport.is_none() {
-                        eprintln!(
+                            }
+                        }
+                        Ok(crate::pad::PadReplCommand::Auto { enable, save }) => {
+                            if active_pad_transport.is_none() {
+                                eprintln!(
                             "[pad] Scratchpad requires an active Colab session (currently connected to a standalone local endpoint)."
                         );
-                    } else {
-                        let next_val = enable.unwrap_or(!pad_auto_enabled);
-                        pad_auto_enabled = next_val;
-                        if let Ok(mut st) = shared_clip.lock() {
-                            st.pad_auto_enabled = pad_auto_enabled;
-                        }
-                        if save {
-                            match save_pad_auto_setting(pad_auto_enabled, config_override) {
-                                Ok(p) => eprintln!(
+                            } else {
+                                let next_val = enable.unwrap_or(!pad_auto_enabled);
+                                pad_auto_enabled = next_val;
+                                if let Ok(mut st) = shared_clip.lock() {
+                                    st.pad_auto_enabled = pad_auto_enabled;
+                                }
+                                if save {
+                                    match save_pad_auto_setting(pad_auto_enabled, config_override) {
+                                        Ok(p) => eprintln!(
                                     "[pad] Autonomous LLM scratchpad tools -> '{}' (saved to {}).",
                                     if pad_auto_enabled { "on" } else { "off" },
                                     p.display()
                                 ),
-                                Err(e) => eprintln!("[pad] Failed saving setting: {e}"),
-                            }
-                        } else {
-                            eprintln!(
+                                        Err(e) => eprintln!("[pad] Failed saving setting: {e}"),
+                                    }
+                                } else {
+                                    eprintln!(
                                 "[pad] Autonomous LLM scratchpad tools -> '{}' for this session (append `--save` to persist).",
                                 if pad_auto_enabled { "on" } else { "off" }
                             );
+                                }
+                            }
                         }
-                    }
-                }
-                Ok(other_cmd) => {
-                    if let Some(ref pad_tx) = active_pad_transport {
-                        if let Err(e) = crate::pad::execute_pad_repl_command(
-                            &other_cmd,
-                            pad_tx,
-                            workspace_root,
-                        )
-                        .await
-                        {
-                            eprintln!("[pad] Error: {e}");
-                        }
-                    } else {
-                        eprintln!(
+                        Ok(other_cmd) => {
+                            if let Some(ref pad_tx) = active_pad_transport {
+                                if let Err(e) = crate::pad::execute_pad_repl_command(
+                                    &other_cmd,
+                                    pad_tx,
+                                    workspace_root,
+                                )
+                                .await
+                                {
+                                    eprintln!("[pad] Error: {e}");
+                                }
+                            } else {
+                                eprintln!(
                             "[pad] No Colab runtime attached to this chat session. Connect with `colab chat -s <session>` or use `colab pad ...`."
                         );
+                            }
+                        }
                     }
+                    continue;
                 }
-            }
-            continue;
-        }
                 if trimmed == "/sources" {
                     let _ = rl.add_history_entry(trimmed);
                     if let Ok(st) = shared_clip.lock() {
@@ -3763,7 +3816,9 @@ pub async fn run_chat_with_kernel_fallback(
                     if rest.is_empty() {
                         let saved_note = load_saved_thinking_mode()
                             .map(|m| format!("saved in settings.json: {}", m.as_str()))
-                            .unwrap_or_else(|| "not saved in settings.json (default: on)".to_string());
+                            .unwrap_or_else(|| {
+                                "not saved in settings.json (default: on)".to_string()
+                            });
                         eprintln!(
                             "[colab] Active thinking mode: {} ({})",
                             thinking_mode.as_str(),
@@ -3926,7 +3981,8 @@ pub async fn run_chat_with_kernel_fallback(
                             if let Ok(st) = shared_clip.lock() {
                                 for t in &st.transcript {
                                     if t.role == "user" {
-                                        let (_f, clean_p) = split_attachments_from_user_prompt(&t.content);
+                                        let (_f, clean_p) =
+                                            split_attachments_from_user_prompt(&t.content);
                                         if !clean_p.trim().is_empty() {
                                             let _ = rl.add_history_entry(clean_p);
                                         }
@@ -4026,7 +4082,7 @@ pub async fn run_chat_with_kernel_fallback(
                             pdir.display(),
                             pinned_files,
                             pinned_bytes,
-                            (pinned_bytes + 3) / 4
+                            pinned_bytes.div_ceil(4)
                         );
                     } else {
                         eprintln!(
@@ -4038,14 +4094,18 @@ pub async fn run_chat_with_kernel_fallback(
                 if matches!(trimmed, "/clear" | "/reset") {
                     let _ = rl.add_history_entry(trimmed);
                     history.retain(|m| m.role == "system");
-                    pending_attachment.clear(); last_failed_user_msg = None;
+                    pending_attachment.clear();
+                    last_failed_user_msg = None;
                     if let Ok(mut st) = shared_clip.lock() {
                         st.transcript.retain(|t| t.role == "system");
                         st.last_model_reply = None;
                         st.last_user_prompt = None;
                         st.source_ledger.clear();
                     }
-                    ctx_stats.last_exact_context_tokens = None; eprintln!("[colab] Cleared in-RAM conversation turns (pinned KV prefix preserved).");
+                    ctx_stats.last_exact_context_tokens = None;
+                    eprintln!(
+                        "[colab] Cleared in-RAM conversation turns (pinned KV prefix preserved)."
+                    );
                     continue;
                 }
                 if trimmed == "/copy" || trimmed.starts_with("/copy ") {
@@ -4072,7 +4132,8 @@ pub async fn run_chat_with_kernel_fallback(
                     let combined =
                         compose_system_message(&pinned_block, user_system_override.as_deref());
                     if let Ok(mut st) = shared_clip.lock() {
-                        st.user_system_override = user_system_override.clone(); st.transcript.retain(|t| t.role != "system");
+                        st.user_system_override = user_system_override.clone();
+                        st.transcript.retain(|t| t.role != "system");
                         if let Some(ref c) = combined {
                             st.transcript.insert(
                                 0,
@@ -4234,7 +4295,9 @@ pub async fn run_chat_with_kernel_fallback(
                     if let Some(ref mut guard) = _tunnel_guard {
                         if let Ok(Some(_)) = guard.try_wait() {
                             if let Some(sname) = session_name {
-                                eprintln!("[colab] SSH tunnel dropped — reconnecting to '{sname}'...");
+                                eprintln!(
+                                    "[colab] SSH tunnel dropped — reconnecting to '{sname}'..."
+                                );
                                 if let Ok(proxy_cmd) = ssh::build_proxy_command_line(
                                     sname,
                                     opts.identity.as_deref(),
@@ -4242,7 +4305,13 @@ pub async fn run_chat_with_kernel_fallback(
                                     auth_provider,
                                     config_override,
                                 ) {
-                                    if let Ok(mut new_guard) = spawn_chat_tunnel_guard(&proxy_cmd, opts.identity.as_deref(), opts.port, opts.remote_port, active_local_pad_port) {
+                                    if let Ok(mut new_guard) = spawn_chat_tunnel_guard(
+                                        &proxy_cmd,
+                                        opts.identity.as_deref(),
+                                        opts.port,
+                                        opts.remote_port,
+                                        active_local_pad_port,
+                                    ) {
                                         for _ in 0..30 {
                                             if new_guard.try_wait().ok().flatten().is_some() {
                                                 break;
@@ -4276,9 +4345,12 @@ pub async fn run_chat_with_kernel_fallback(
                 )
                 .await
                 {
-                    Ok(StreamOutcome::Completed(reply, metrics)) => { backend_offline = false; last_failed_user_msg = None;
+                    Ok(StreamOutcome::Completed(reply, metrics)) => {
+                        backend_offline = false;
+                        last_failed_user_msg = None;
                         if server_max_ctx.is_none() {
-                            server_max_ctx = fetch_server_max_context(&http, &active_base_url).await;
+                            server_max_ctx =
+                                fetch_server_max_context(&http, &active_base_url).await;
                         }
                         let reply_bytes = reply.len();
                         history.push(ChatMessage {
@@ -4362,7 +4434,9 @@ pub async fn run_chat_with_kernel_fallback(
                         history.pop();
                         backend_offline = true;
                         last_failed_user_msg = Some(full_user_msg);
-                        eprintln!("\n\x1b[31m[colab] Inference error on {active_base_url}: {e}\x1b[0m");
+                        eprintln!(
+                            "\n\x1b[31m[colab] Inference error on {active_base_url}: {e}\x1b[0m"
+                        );
                         eprintln!(
                             "\x1b[33m[colab] Your in-RAM conversation is intact — press Alt+S to save, or run `/endpoint <host:port>` to hot-swap to a local server and `/retry`.\x1b[0m\n"
                         );
@@ -4436,6 +4510,7 @@ struct PendingToolCall {
     arguments: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_completion(
     http: &Client,
     base_url: &str,
@@ -4532,7 +4607,11 @@ async fn stream_completion(
     let mut first_token_at: Option<Instant> = None;
     let mut printed_answer_prefix = false;
     let mut tools_supported_on_backend = web_enabled || pad_tools_enabled || win_tools_enabled;
-    let max_tool_hops = if configured_tool_hops == 0 { UNLIMITED_TOOL_HOPS } else { configured_tool_hops };
+    let max_tool_hops = if configured_tool_hops == 0 {
+        UNLIMITED_TOOL_HOPS
+    } else {
+        configured_tool_hops
+    };
 
     let close_reasoning_ui = |active: &mut bool, mode: ThinkingMode, newline_after_on: bool| {
         if *active {
@@ -4585,10 +4664,7 @@ async fn stream_completion(
         if !resp.status().is_success() {
             let status = resp.status();
             let err_text = resp.text().await.unwrap_or_default();
-            if allow_tools
-                && hop == 0
-                && matches!(status.as_u16(), 400 | 422 | 500 | 501)
-            {
+            if allow_tools && hop == 0 && matches!(status.as_u16(), 400 | 422 | 500 | 501) {
                 eprintln!(
                     "\x1b[33m[colab] Backend rejected tool definitions (HTTP {status}; launch llama-server with `--jinja` for `/web` tool calls) — retrying without tools.\x1b[0m"
                 );
@@ -4665,7 +4741,12 @@ async fn stream_completion(
                         saw_done = true;
                         break;
                     }
-                    if let Ok(val) = parse_sse_chunk_filtered(payload, emoji_enabled, &mut emoji_think_filter, &mut emoji_content_filter) {
+                    if let Ok(val) = parse_sse_chunk_filtered(
+                        payload,
+                        emoji_enabled,
+                        &mut emoji_think_filter,
+                        &mut emoji_content_filter,
+                    ) {
                         metrics.ingest_sse_json(&val);
                         if let Some(rtok) = val
                             .pointer("/choices/0/delta/reasoning_content")
@@ -4693,7 +4774,7 @@ async fn stream_completion(
                                         in_reasoning = true;
                                         hidden_reasoning_chunks += 1;
                                         if hidden_reasoning_chunks == 1
-                                            || hidden_reasoning_chunks % 8 == 0
+                                            || hidden_reasoning_chunks.is_multiple_of(8)
                                         {
                                             eprint!(
                                                 "\r\x1b[2m[thinking... {} tok]\x1b[0m",
@@ -4887,7 +4968,8 @@ async fn stream_completion(
                     eprintln!("\x1b[2m[win]   -> {}\x1b[0m", res.1);
                     res
                 } else {
-                    let msg = "Local Windows execution is disabled (enable with `/win on`).".to_string();
+                    let msg =
+                        "Local Windows execution is disabled (enable with `/win on`).".to_string();
                     (msg.clone(), msg)
                 }
             } else if is_pad_call {
@@ -4984,8 +5066,16 @@ mod tests {
         fs::create_dir_all(&src_dir).unwrap();
         fs::create_dir_all(&docs_dir).unwrap();
 
-        fs::write(src_dir.join("lib.rs"), "pub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
-        fs::write(docs_dir.join("spec.md"), "# Architecture Spec\nClean prefix.").unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+        )
+        .unwrap();
+        fs::write(
+            docs_dir.join("spec.md"),
+            "# Architecture Spec\nClean prefix.",
+        )
+        .unwrap();
 
         let prompt = "Check @router.post decorator, compare @src/lib.rs with @\"my docs/spec.md\", and ignore user@example.com.";
         let (expanded, count, bytes) = expand_at_mentions(prompt, dir.path(), 32 * 1024);
@@ -5013,13 +5103,24 @@ mod tests {
         fs::write(ws.join("src").join("clean.rs"), "fn main() {}\n").unwrap();
         fs::write(ws.join("src").join("blob.bin"), b"ELF\x00\x01\x02binary").unwrap();
         fs::write(ws.join("Cargo.lock"), "[[package]]\nname = \"ignored\"\n").unwrap();
-        fs::write(ws.join("target").join("debug").join("build.rs"), "// ignored target").unwrap();
+        fs::write(
+            ws.join("target").join("debug").join("build.rs"),
+            "// ignored target",
+        )
+        .unwrap();
         fs::write(ws.join(".git").join("config"), "[core]").unwrap();
-        fs::write(ws.join("node_modules").join("pkg").join("index.js"), "module.exports = {}").unwrap();
+        fs::write(
+            ws.join("node_modules").join("pkg").join("index.js"),
+            "module.exports = {}",
+        )
+        .unwrap();
 
         let (expanded, count, _bytes) = expand_at_mentions("Audit @.", ws, 32 * 1024);
 
-        assert_eq!(count, 1, "only src/clean.rs should pass directory/file/binary filters");
+        assert_eq!(
+            count, 1,
+            "only src/clean.rs should pass directory/file/binary filters"
+        );
         assert!(expanded.contains("src/clean.rs"));
         assert!(!expanded.contains("blob.bin"));
         assert!(!expanded.contains("Cargo.lock"));
@@ -5064,7 +5165,10 @@ mod tests {
 
         let pos_a = block.find("01_arch.md").unwrap();
         let pos_b = block.find("02_rules.md").unwrap();
-        assert!(pos_a < pos_b, "pinned files must stay sorted for deterministic token-0 KV caching");
+        assert!(
+            pos_a < pos_b,
+            "pinned files must stay sorted for deterministic token-0 KV caching"
+        );
 
         let combined = compose_system_message(&block, Some("Reply concisely in Rust.")).unwrap();
         assert!(
@@ -5080,7 +5184,12 @@ mod tests {
         let sub = isolated.path().join("project");
         fs::create_dir_all(&sub).unwrap();
 
-        let prev_env = std::env::var_os("COLAB_PRESET_DIR"); std::env::remove_var("COLAB_PRESET_DIR"); assert!(resolve_preset_dir(None, &sub).is_none()); if let Some(v) = prev_env { std::env::set_var("COLAB_PRESET_DIR", v); }
+        let prev_env = std::env::var_os("COLAB_PRESET_DIR");
+        std::env::remove_var("COLAB_PRESET_DIR");
+        assert!(resolve_preset_dir(None, &sub).is_none());
+        if let Some(v) = prev_env {
+            std::env::set_var("COLAB_PRESET_DIR", v);
+        }
         let (block, count, bytes) =
             load_pinned_prefix_context(&sub.join("nonexistent"), 16 * 1024).unwrap();
         assert!(block.is_empty());
@@ -5153,7 +5262,9 @@ mod tests {
         assert!(root_hits.iter().any(|p| p.replacement == "@docs:"));
         assert!(root_hits.iter().any(|p| p.replacement == "@npm:"));
         assert!(root_hits.iter().any(|p| p.replacement == "@pypi:"));
-        assert!(root_hits.iter().any(|p| p.replacement == concat!("@https", "://")));
+        assert!(root_hits
+            .iter()
+            .any(|p| p.replacement == concat!("@https", "://")));
 
         let np_line = "Inspect @np";
         let (np_pos, np_hits) = helper.complete(np_line, np_line.len(), &ctx).unwrap();
@@ -5161,7 +5272,9 @@ mod tests {
         assert_eq!(np_hits.len(), 1);
         assert_eq!(np_hits[0].replacement, "@npm:");
         assert!(!root_hits.iter().any(|p| p.replacement.contains("target")));
-        assert!(!root_hits.iter().any(|p| p.replacement.contains("Cargo.lock")));
+        assert!(!root_hits
+            .iter()
+            .any(|p| p.replacement.contains("Cargo.lock")));
 
         let cr_line = "Inspect @cr";
         let (cr_pos, cr_hits) = helper.complete(cr_line, cr_line.len(), &ctx).unwrap();
@@ -5188,7 +5301,10 @@ mod tests {
             "total_slots": 2,
             "n_ctx": 49152
         });
-        assert_eq!(parse_max_ctx_from_props_or_slots(&multi_slot_props), Some(24576));
+        assert_eq!(
+            parse_max_ctx_from_props_or_slots(&multi_slot_props),
+            Some(24576)
+        );
 
         let sse_chunk = json!({
             "choices": [{ "delta": {}, "finish_reason": "stop" }],
@@ -5260,9 +5376,15 @@ mod tests {
             auto_trim_history_for_budget(&mut history, 1000, 128, &mut stats);
 
         assert_eq!(ceiling, 950);
-        assert!(!evicted.is_empty(), "oldest turns should be evicted above 95% budget");
+        assert!(
+            !evicted.is_empty(),
+            "oldest turns should be evicted above 95% budget"
+        );
         assert!(est_after <= 950);
-        assert_eq!(history[0].role, "system", "index-0 pinned KV system prompt must never be evicted");
+        assert_eq!(
+            history[0].role, "system",
+            "index-0 pinned KV system prompt must never be evicted"
+        );
         assert!(history[0].content.starts_with("PINNED_KV_PREFIX_RULES"));
         assert_eq!(
             history.last().unwrap().content,
@@ -5271,9 +5393,18 @@ mod tests {
         );
 
         mark_trimmed_in_transcript(&mut transcript, &evicted);
-        assert!(!transcript[0].removed_from_context, "system prompt stays active in transcript");
-        assert!(transcript[1].removed_from_context, "evicted turn 1 user marked removed in transcript");
-        assert!(transcript[2].removed_from_context, "evicted turn 1 reply marked removed in transcript");
+        assert!(
+            !transcript[0].removed_from_context,
+            "system prompt stays active in transcript"
+        );
+        assert!(
+            transcript[1].removed_from_context,
+            "evicted turn 1 user marked removed in transcript"
+        );
+        assert!(
+            transcript[2].removed_from_context,
+            "evicted turn 1 reply marked removed in transcript"
+        );
 
         let report = render_ctx_report(
             &history,
@@ -5320,8 +5451,7 @@ mod tests {
             },
         ];
 
-        let serialized =
-            serialize_resumable_transcript(&turns, Some("Custom Rust system rule"));
+        let serialized = serialize_resumable_transcript(&turns, Some("Custom Rust system rule"));
         assert!(!serialized.contains("PINNED_KV_THAT_SHOULD_NOT_DUPLICATE"));
 
         let parsed = parse_resumable_transcript(&serialized).unwrap();
@@ -5390,7 +5520,10 @@ mod tests {
         let rendered = render_resumed_scrollback(&turns, Some(20));
         assert!(rendered.contains("you> Audit @src/ssh.rs"));
         assert!(rendered.contains("(1 attached file(s) restored in model context)"));
-        assert!(!rendered.contains("fn huge_dump()"), "raw file dump must not flood terminal scrollback");
+        assert!(
+            !rendered.contains("fn huge_dump()"),
+            "raw file dump must not flood terminal scrollback"
+        );
         assert!(rendered.contains("model> Looks clean and isolated."));
         assert!(rendered.contains("Draft aborted query [removed from model context]"));
     }
@@ -5432,7 +5565,9 @@ mod tests {
     #[test]
     fn remote_mentions_source_collapse_and_kv_safe_eviction_breadcrumbs_round_trip() {
         let doc_url = concat!("https", "://", "docs.rs/tokio/latest/tokio/");
-        let prompt = format!("Compare @src/main.rs with @gh:ggml-org/llama.cpp/README.md#L1-L20 and @{doc_url}.");
+        let prompt = format!(
+            "Compare @src/main.rs with @gh:ggml-org/llama.cpp/README.md#L1-L20 and @{doc_url}."
+        );
         let rem = extract_remote_mention_targets(&prompt);
         assert_eq!(rem.len(), 2);
         assert!(rem.contains(&"gh:ggml-org/llama.cpp/README.md#L1-L20".to_string()));
@@ -5444,7 +5579,11 @@ mod tests {
         assert_eq!(count, 0);
 
         // Scrollback splitter collapses `--- BEGIN SOURCE [...] ---` blocks
-        let gh_url = concat!("https", "://", "[github.com/demo/gpl/blob/main/lib.rs](https://github.com/demo/gpl/blob/main/lib.rs)");
+        let gh_url = concat!(
+            "https",
+            "://",
+            "[github.com/demo/gpl/blob/main/lib.rs](https://github.com/demo/gpl/blob/main/lib.rs)"
+        );
         let expanded_turn = format!(
             "--- BEGIN SOURCE [S1 | {gh_url} | license: GPL-3.0] ---\nfn gpl_fn() {{}}\n--- END SOURCE [S1] ---\n\nInspect @gh:demo/gpl/lib.rs"
         );
@@ -5475,8 +5614,12 @@ mod tests {
         ];
         refresh_eviction_breadcrumbs(&mut history, &ledger);
         assert_eq!(history[0].content, "PINNED_INDEX_ZERO");
-        assert!(history[1].content.contains("[S1 | score 3/3 | license: GPL-3.0]"));
-        assert!(history[1].content.contains("Copyleft reference implementation"));
+        assert!(history[1]
+            .content
+            .contains("[S1 | score 3/3 | license: GPL-3.0]"));
+        assert!(history[1]
+            .content
+            .contains("Copyleft reference implementation"));
 
         // Transcript serialization round-trips SourceLedger entries
         let md = serialize_resumable_transcript_with_sources(&[], None, ledger.entries());
@@ -5506,8 +5649,14 @@ mod tests {
 
         // 1. Multi-hop tool turn with huge transient server tokens must NOT skew tokens_per_byte
         let small_hist = vec![
-            ChatMessage { role: "user".into(), content: "Use gh_view".into() },
-            ChatMessage { role: "assistant".into(), content: "Short summary.".into() },
+            ChatMessage {
+                role: "user".into(),
+                content: "Use gh_view".into(),
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "Short summary.".into(),
+            },
         ];
         let tool_metrics = TurnMetrics {
             cache_tokens: Some(800),
@@ -5518,15 +5667,30 @@ mod tests {
         };
         let baseline_ratio = stats.tokens_per_byte;
         stats.observe_turn(&small_hist, 14, &tool_metrics, true);
-        assert_eq!(stats.tokens_per_byte, baseline_ratio, "tool hops must not corrupt tokens_per_byte");
+        assert_eq!(
+            stats.tokens_per_byte, baseline_ratio,
+            "tool hops must not corrupt tokens_per_byte"
+        );
         assert!(stats.last_exact_context_tokens.is_none());
 
         // 2. Non-tool turn with 62 KB @file + 3,115 gen tokens (mostly <think>) calibrates strictly on prompt tokens
         let mut heavy_hist = vec![
-            ChatMessage { role: "user".into(), content: "Turn 1 question".into() },
-            ChatMessage { role: "assistant".into(), content: "Turn 1 reply".into() },
-            ChatMessage { role: "user".into(), content: big_code },
-            ChatMessage { role: "assistant".into(), content: "Concise audit.".into() },
+            ChatMessage {
+                role: "user".into(),
+                content: "Turn 1 question".into(),
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "Turn 1 reply".into(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: big_code,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "Concise audit.".into(),
+            },
         ];
         let think_metrics = TurnMetrics {
             cache_tokens: Some(17_612),
@@ -5547,8 +5711,12 @@ mod tests {
             role: "user".into(),
             content: "Follow-up question".into(),
         });
-        let (evicted, est_tok, _) = auto_trim_history_for_budget(&mut heavy_hist, 32_768, -1, &mut stats);
-        assert!(evicted.is_empty(), "19k tokens on a 32k window must not auto-trim (est={est_tok})");
+        let (evicted, est_tok, _) =
+            auto_trim_history_for_budget(&mut heavy_hist, 32_768, -1, &mut stats);
+        assert!(
+            evicted.is_empty(),
+            "19k tokens on a 32k window must not auto-trim (est={est_tok})"
+        );
     }
 
     #[test]
@@ -5581,7 +5749,15 @@ mod tests {
         let both =
             build_completion_wire_body_with_pad(&msgs, -1, 0.2, ThinkingMode::On, true, true);
         assert_eq!(both["tools"].as_array().unwrap().len(), 6);
-        let all_seven = build_completion_wire_body_with_tools(&msgs, -1, 0.2, ThinkingMode::On, true, true, true);
+        let all_seven = build_completion_wire_body_with_tools(
+            &msgs,
+            -1,
+            0.2,
+            ThinkingMode::On,
+            true,
+            true,
+            true,
+        );
         assert_eq!(all_seven["tools"].as_array().unwrap().len(), 7);
 
         let dir = tempdir().unwrap();
@@ -5619,7 +5795,10 @@ mod tests {
         assert!(
             dev_root_body["tools"][0]["function"]["parameters"]["properties"]["root"].is_object()
         );
-        assert_eq!(parse_hops_slash_args("unlimited --save").unwrap(), (Some(0), true));
+        assert_eq!(
+            parse_hops_slash_args("unlimited --save").unwrap(),
+            (Some(0), true)
+        );
         assert_eq!(parse_hops_slash_args("25").unwrap(), (Some(25), false));
     }
 }

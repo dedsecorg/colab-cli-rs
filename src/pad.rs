@@ -64,10 +64,7 @@ pub fn is_runtime_keepalive_enabled() -> bool {
     }
 }
 
-pub async fn touch_runtime_keepalive(
-    session_name: &str,
-    params: &KernelFallbackParams,
-) -> bool {
+pub async fn touch_runtime_keepalive(session_name: &str, params: &KernelFallbackParams) -> bool {
     let (url_cl, tok_cl) = if let Ok(map) = live_cred_store().lock() {
         map.get(session_name)
             .or_else(|| map.get(&params.url))
@@ -354,7 +351,11 @@ fn line_known_slash_cmd(line: &str) -> Option<String> {
     if !t.starts_with('/') {
         return None;
     }
-    let word = t.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    let word = t
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
     if is_known_chat_slash_cmd(&word) {
         Some(word)
     } else {
@@ -423,7 +424,11 @@ fn split_inline_chained_segment(seg: &str, single_line: bool) -> Vec<String> {
                 paren_depth = paren_depth.saturating_sub(1);
             } else if paren_depth == 0 {
                 // Explicit `;;` queue separator (ignored inside `for (;;)` by paren_depth == 0 + boundary check)
-                if ch == ';' && i + 1 < n && chars[i + 1] == ';' && !(i + 2 < n && chars[i + 2] == ';') {
+                if ch == ';'
+                    && i + 1 < n
+                    && chars[i + 1] == ';'
+                    && !(i + 2 < n && chars[i + 2] == ';')
+                {
                     let prev_ws = i == 0 || chars[i - 1].is_whitespace();
                     let next_ws = i + 2 >= n || chars[i + 2].is_whitespace();
                     let right_preview: String = chars[(i + 2)..].iter().collect();
@@ -454,7 +459,9 @@ fn split_inline_chained_segment(seg: &str, single_line: bool) -> Vec<String> {
                             let prev_ws = i > start && chars[i - 1].is_whitespace();
                             let next_ws = i + 2 < n && chars[i + 2].is_whitespace();
                             let right_preview: String = chars[(i + 2)..].iter().collect();
-                            if (prev_ws && next_ws) || line_known_slash_cmd(&right_preview).is_some() {
+                            if (prev_ws && next_ws)
+                                || line_known_slash_cmd(&right_preview).is_some()
+                            {
                                 let clean = left_now.trim();
                                 if !clean.is_empty() {
                                     parts.push(clean.to_string());
@@ -725,7 +732,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 ReusableTCPServer(("127.0.0.1", PORT), Handler).serve_forever()
 "#;
     let mut py_bytes = py_bridge.as_bytes().to_vec();
-    while py_bytes.len() % 3 != 0 {
+    while !py_bytes.len().is_multiple_of(3) {
         py_bytes.push(b'\n');
     }
     let b64 = B64_STD.encode(&py_bytes);
@@ -789,7 +796,10 @@ pub fn clear_local_pad_bridge_info(session_name: &str) {
     }
 }
 
-pub async fn try_connect_existing_bridge(http: &Client, session_name: &str) -> Option<PadTransport> {
+pub async fn try_connect_existing_bridge(
+    http: &Client,
+    session_name: &str,
+) -> Option<PadTransport> {
     let path = bridge_state_file_path(session_name)?;
     let raw = fs::read_to_string(&path).ok()?;
     let val: Value = serde_json::from_str(&raw).ok()?;
@@ -1136,7 +1146,9 @@ impl PadTransport {
                 Ok(code)
             }
             Self::Bridge { .. } | Self::Kernel { .. } => {
-                let res = self.exec_bash_captured(bash_cmd, None, timeout_secs).await?;
+                let res = self
+                    .exec_bash_captured(bash_cmd, None, timeout_secs)
+                    .await?;
                 if !res.stdout.is_empty() {
                     print!("{}", res.stdout);
                     if !res.stdout.ends_with('\n') {
@@ -1307,7 +1319,11 @@ impl PadPackageSpec {
         let dir = match custom_dir {
             Some(d) => {
                 let safe = validate_safe_rel_path(d)?;
-                if safe.is_empty() { None } else { Some(safe) }
+                if safe.is_empty() {
+                    None
+                } else {
+                    Some(safe)
+                }
             }
             None => None,
         };
@@ -1441,12 +1457,11 @@ impl PadReplCommand {
         let trimmed = line.trim();
         let rest = if trimmed == "/pad" {
             ""
-        } else if let Some(r) = trimmed.strip_prefix("/pad ") {
-            r.trim()
-        } else if let Some(r) = trimmed.strip_prefix("/pad\t") {
-            r.trim()
         } else {
-            return None;
+            trimmed
+                .strip_prefix("/pad ")
+                .or_else(|| trimmed.strip_prefix("/pad\t"))?
+                .trim()
         };
 
         if rest.is_empty() || rest.eq_ignore_ascii_case("status") {
@@ -1635,8 +1650,24 @@ pub fn format_pad_help() -> &'static str {
 }
 
 pub fn generate_remote_pad_ctl_script() -> String {
-    let zig_idx = concat!("https", "://", "ziglang", ".", "org", "/download/index.json");
-    let zig_mirror = concat!("https", "://", "pkg", ".", "hexops", ".", "org", "/zig/index.json");
+    let zig_idx = concat!(
+        "https",
+        "://",
+        "ziglang",
+        ".",
+        "org",
+        "/download/index.json"
+    );
+    let zig_mirror = concat!(
+        "https",
+        "://",
+        "pkg",
+        ".",
+        "hexops",
+        ".",
+        "org",
+        "/zig/index.json"
+    );
     let rustup_url = concat!("https", "://", "sh", ".", "rustup", ".", "rs");
     let binstall_url = concat!(
         "https",
@@ -2252,7 +2283,11 @@ pub async fn bootstrap_remote_bridge_via_kernel(
     };
     let res = ktx.exec_bash_captured(&cmd, None, 20).await?;
     if res.code != 0 {
-        bail!("Remote pad bridge bootstrap exited {}: {}", res.code, res.stderr.trim());
+        bail!(
+            "Remote pad bridge bootstrap exited {}: {}",
+            res.code,
+            res.stderr.trim()
+        );
     }
     Ok(())
 }
@@ -2715,9 +2750,7 @@ pub async fn execute_pad_repl_command(
                 "[pad] Initialized {:?} workspace in {}{}.",
                 template,
                 REMOTE_PAD_WORK,
-                name.as_deref()
-                    .map(|n| format!("/{n}"))
-                    .unwrap_or_default()
+                name.as_deref().map(|n| format!("/{n}")).unwrap_or_default()
             );
         }
         PadReplCommand::Run {
@@ -2932,10 +2965,7 @@ pub async fn execute_pad_tool(
             {
                 Ok(res) if res.code == 0 => {
                     let summary = format!("wrote {rel} ({} B)", content.len());
-                    (
-                        format!("Wrote {} bytes to {full}.", content.len()),
-                        summary,
-                    )
+                    (format!("Wrote {} bytes to {full}.", content.len()), summary)
                 }
                 Ok(res) => {
                     let msg = format!(
@@ -2958,8 +2988,14 @@ pub async fn execute_pad_tool(
             };
             let workdir = args.get("workdir").and_then(Value::as_str);
             let _ = ensure_ctl_script(transport).await;
-            let win_tgt = args.get("windows_target").and_then(Value::as_bool).unwrap_or(false);
-            let pad_timeout = clamp_tool_timeout_secs(args.get("timeout_secs").and_then(Value::as_u64), DEFAULT_PAD_EXEC_TIMEOUT_SECS);
+            let win_tgt = args
+                .get("windows_target")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let pad_timeout = clamp_tool_timeout_secs(
+                args.get("timeout_secs").and_then(Value::as_u64),
+                DEFAULT_PAD_EXEC_TIMEOUT_SECS,
+            );
             let sh = match build_pad_run_shell_cmd(command, workdir, win_tgt) {
                 Ok(s) => s,
                 Err(e) => {
@@ -3021,11 +3057,7 @@ pub async fn execute_pad_tool(
                     (trunc, summary)
                 }
                 Ok(res) => {
-                    let msg = format!(
-                        "pad_read failed (exit {}): {}",
-                        res.code,
-                        res.stderr.trim()
-                    );
+                    let msg = format!("pad_read failed (exit {}): {}", res.code, res.stderr.trim());
                     (msg.clone(), msg)
                 }
                 Err(e) => {
@@ -3201,7 +3233,9 @@ impl WinReplCommand {
                     if let Some(after) = r.strip_prefix("--timeout") {
                         if after.starts_with(char::is_whitespace) {
                             let after_ws = after.trim_start();
-                            if let Some((t_str, tail_cmd)) = after_ws.split_once(char::is_whitespace) {
+                            if let Some((t_str, tail_cmd)) =
+                                after_ws.split_once(char::is_whitespace)
+                            {
                                 match t_str.parse::<u64>() {
                                     Ok(v) if (10..=1800).contains(&v) => {
                                         timeout_secs = Some(v);
@@ -3209,9 +3243,10 @@ impl WinReplCommand {
                                         continue;
                                     }
                                     _ => {
-                                        return Some(Err(anyhow!(
-                                            "Invalid --timeout '{t_str}' (expected 10..=1800 seconds)"
-                                        )))
+                                        let err = anyhow!(
+                                            "Invalid --timeout '{t_str}' (expected 10..=1800s)"
+                                        );
+                                        return Some(Err(err));
                                     }
                                 }
                             } else {
@@ -3250,14 +3285,8 @@ impl WinReplCommand {
 pub enum DevReplCommand {
     Help,
     Status,
-    Toggle {
-        enable: Option<bool>,
-        save: bool,
-    },
-    Root {
-        enable: Option<bool>,
-        save: bool,
-    },
+    Toggle { enable: Option<bool>, save: bool },
+    Root { enable: Option<bool>, save: bool },
 }
 
 impl DevReplCommand {
@@ -3343,7 +3372,9 @@ pub fn format_win_help() -> &'static str {
      \x20 /win timeout [<10..1800>] [--save] View or set default win_exec timeout in seconds (default: 120s)"
 }
 
-pub fn inspect_local_pad_sandbox(workspace_root: &Path) -> (PathBuf, bool, usize, u64, Vec<String>) {
+pub fn inspect_local_pad_sandbox(
+    workspace_root: &Path,
+) -> (PathBuf, bool, usize, u64, Vec<String>) {
     let base = workspace_root.join(LOCAL_PAD_DEFAULT_DIR);
     let mut total_files = 0usize;
     let mut total_bytes = 0u64;
@@ -3564,10 +3595,12 @@ fn should_skip_pad_push_file(name: &str, data: &[u8]) -> bool {
     data.len() >= 4 && &data[..4] == b"\x7fELF"
 }
 
+pub type PadPushEntry = (String, Vec<u8>);
+
 pub fn collect_local_pad_push_entries(
     base_pad_dir: &Path,
     scan_dir: &Path,
-) -> Result<(Vec<(String, Vec<u8>)>, usize)> {
+) -> Result<(Vec<PadPushEntry>, usize)> {
     const MAX_SINGLE_FILE_BYTES: usize = 8 * 1024 * 1024;
     const MAX_TOTAL_PUSH_BYTES: usize = 24 * 1024 * 1024;
 
@@ -3661,11 +3694,7 @@ for it in items:
         .exec_bash_captured(unpack_cmd, Some(&payload), 60)
         .await?;
     if res.code != 0 {
-        bail!(
-            "Remote unpack exited {}: {}",
-            res.code,
-            res.stderr.trim()
-        );
+        bail!("Remote unpack exited {}: {}", res.code, res.stderr.trim());
     }
     Ok((entries.len(), total_bytes))
 }
@@ -3841,7 +3870,9 @@ pub async fn execute_win_tool_with_options(
                             sync_notes.push(format!("pushed {cnt} file(s) ({bytes} B)"));
                         }
                         Err(e) => {
-                            let msg = format!("win_exec sync_to_pad failed after command exit {code}: {e}");
+                            let msg = format!(
+                                "win_exec sync_to_pad failed after command exit {code}: {e}"
+                            );
                             return (msg.clone(), msg);
                         }
                     }
@@ -3944,14 +3975,18 @@ mod tests {
             PadReplCommand::Status
         );
         assert_eq!(
-            PadReplCommand::parse("/pad auto on --save").unwrap().unwrap(),
+            PadReplCommand::parse("/pad auto on --save")
+                .unwrap()
+                .unwrap(),
             PadReplCommand::Auto {
                 enable: Some(true),
                 save: true,
             }
         );
         assert_eq!(
-            PadReplCommand::parse("/pad init cuda gpu_bench").unwrap().unwrap(),
+            PadReplCommand::parse("/pad init cuda gpu_bench")
+                .unwrap()
+                .unwrap(),
             PadReplCommand::Init {
                 template: PadTemplate::Cuda,
                 name: Some("gpu_bench".into()),
@@ -4009,7 +4044,11 @@ mod tests {
             "bloat",
         )
         .unwrap();
-        fs::write(dir.path().join(".venv").join("lib").join("site.py"), "bloat").unwrap();
+        fs::write(
+            dir.path().join(".venv").join("lib").join("site.py"),
+            "bloat",
+        )
+        .unwrap();
 
         let files = collect_local_sync_files(dir.path(), 1024 * 1024).unwrap();
         let rels: Vec<&str> = files.iter().map(|(r, _, _)| r.as_str()).collect();
@@ -4127,7 +4166,10 @@ mod tests {
             )
             .await;
             assert!(summary.contains("exit 0"), "unexpected summary: {summary}");
-            assert!(report.contains("colab_win_ok"), "unexpected report: {report}");
+            assert!(
+                report.contains("colab_win_ok"),
+                "unexpected report: {report}"
+            );
         });
     }
 
@@ -4142,15 +4184,25 @@ mod tests {
         assert!(ctl.contains("x86_64-w64-mingw32-g++"));
 
         let win_sh = build_pad_run_shell_cmd("cargo build --release", Some("demo"), true).unwrap();
-        assert!(win_sh.contains("CXX_x86_64_pc_windows_gnu='/content/scratch/.toolchains/bin/zig-cxx-win'"));
-        assert!(win_sh.contains("RANLIB_x86_64_pc_windows_gnu='/content/scratch/.toolchains/bin/zig-ranlib'"));
+        assert!(win_sh
+            .contains("CXX_x86_64_pc_windows_gnu='/content/scratch/.toolchains/bin/zig-cxx-win'"));
+        assert!(win_sh.contains(
+            "RANLIB_x86_64_pc_windows_gnu='/content/scratch/.toolchains/bin/zig-ranlib'"
+        ));
 
         let schema = win_tool_definitions();
         assert!(schema[0]["function"]["parameters"]["properties"]["sync_to_pad"].is_object());
-        assert!(summarize_win_tool_args(r#"{"command":"dir","sync_from_pad":true,"sync_to_pad":true}"#)
-            .contains("sync=pull+push"));
+        assert!(summarize_win_tool_args(
+            r#"{"command":"dir","sync_from_pad":true,"sync_to_pad":true}"#
+        )
+        .contains("sync=pull+push"));
 
-        update_live_session_creds("coder-lab", "https://old.example", "https://new.example", "tok_v2");
+        update_live_session_creds(
+            "coder-lab",
+            "https://old.example",
+            "https://new.example",
+            "tok_v2",
+        );
         assert_eq!(
             resolve_live_creds_for_url("https://old.example", "tok_v1"),
             ("https://new.example".to_string(), "tok_v2".to_string())
@@ -4162,7 +4214,11 @@ mod tests {
         fs::write(pad_dir.join("sub").join("input.txt"), b"payload-123").unwrap();
         fs::write(pad_dir.join("sub").join("app.exe"), b"MZ\x90\x00").unwrap();
         fs::write(pad_dir.join("sub").join("linux_bin"), b"\x7fELF\x02\x01").unwrap();
-        fs::write(pad_dir.join("sub").join("target").join("ignored.rs"), b"// skip").unwrap();
+        fs::write(
+            pad_dir.join("sub").join("target").join("ignored.rs"),
+            b"// skip",
+        )
+        .unwrap();
 
         let (entries, total) =
             collect_local_pad_push_entries(&pad_dir, &pad_dir.join("sub")).unwrap();
@@ -4174,18 +4230,15 @@ mod tests {
     #[test]
     fn multi_command_chat_queue_and_win_repl_parse_cleanly() {
         // 1. Exact 3-line transcript paste that previously threw os error 123
-        let batch = expand_chat_command_batch(
-            "/transcript torture-v052\n/clear\n/resume torture-v052",
-        );
+        let batch =
+            expand_chat_command_batch("/transcript torture-v052\n/clear\n/resume torture-v052");
         assert_eq!(
             batch,
             vec!["/transcript torture-v052", "/clear", "/resume torture-v052"]
         );
 
         // 2. Single-line `;` and `&&` chaining + preserving semicolons in prose & shell commands
-        let inline = expand_chat_command_batch(
-            "/emoji on; Reply with rockets; keep it short",
-        );
+        let inline = expand_chat_command_batch("/emoji on; Reply with rockets; keep it short");
         assert_eq!(
             inline,
             vec!["/emoji on", "Reply with rockets; keep it short"]
@@ -4221,16 +4274,20 @@ mod tests {
             WinReplCommand::Status
         );
         assert_eq!(
-            WinReplCommand::parse("/win timeout 300 --save").unwrap().unwrap(),
+            WinReplCommand::parse("/win timeout 300 --save")
+                .unwrap()
+                .unwrap(),
             WinReplCommand::Timeout {
                 secs: Some(300),
                 save: true
             }
         );
         assert_eq!(
-            WinReplCommand::parse("/win run --pull --root --workdir demo --timeout 90 .\\app.exe arg1")
-                .unwrap()
-                .unwrap(),
+            WinReplCommand::parse(
+                "/win run --pull --root --workdir demo --timeout 90 .\\app.exe arg1"
+            )
+            .unwrap()
+            .unwrap(),
             WinReplCommand::Run {
                 pull_before: true,
                 push_after: false,
@@ -4245,7 +4302,9 @@ mod tests {
             DevReplCommand::Status
         );
         assert_eq!(
-            DevReplCommand::parse("/dev root on --save").unwrap().unwrap(),
+            DevReplCommand::parse("/dev root on --save")
+                .unwrap()
+                .unwrap(),
             DevReplCommand::Root {
                 enable: Some(true),
                 save: true,

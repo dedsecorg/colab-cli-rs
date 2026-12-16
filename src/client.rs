@@ -24,6 +24,7 @@ pub fn uuid_to_web_safe_base64(id: Uuid) -> String {
     format!("{transformed}{padding}")
 }
 
+#[allow(clippy::upper_case_acronyms)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Accelerator {
     NONE,
@@ -446,7 +447,7 @@ impl ColabClient {
                 err.without_url()
             ),
         };
-        let resp = req.send().await.map_err(&transport_error)?;
+        let resp = req.send().await.map_err(transport_error)?;
         let status = resp.status();
 
         if !status.is_success() {
@@ -1192,7 +1193,10 @@ pub fn resolve_untracked_assignment_query<'a>(
     match prefix_hits.len() {
         0 => Ok(None),
         1 => Ok(Some(prefix_hits[0])),
-        _ => Err(prefix_hits.into_iter().map(|a| a.endpoint.as_str()).collect()),
+        _ => Err(prefix_hits
+            .into_iter()
+            .map(|a| a.endpoint.as_str())
+            .collect()),
     }
 }
 
@@ -1240,7 +1244,9 @@ mod untracked_stop_tests {
                 .endpoint,
             "gpu-t4-hm-use1c0-1fraufnx5qq5"
         );
-        assert!(resolve_untracked_assignment_query(&list, "gp").unwrap().is_none());
+        assert!(resolve_untracked_assignment_query(&list, "gp")
+            .unwrap()
+            .is_none());
         assert!(resolve_untracked_assignment_query(&list, "gpu-").is_err());
     }
 }

@@ -1,8 +1,8 @@
 mod auth;
 pub mod browse;
-mod pad;
 mod chat;
 mod client;
+mod pad;
 mod runtime;
 mod ssh;
 mod state;
@@ -11,7 +11,7 @@ mod update;
 use anyhow::{Context, Result};
 use auth::{clear_oauth_token, get_access_token, AuthProvider};
 use chrono::{Duration, Local, Utc};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use client::{
     format_consumption_status, hardware_label, shape_display_label, Accelerator, AllocationTarget,
     AssignPolicy, ColabClient, ContentsClient, HttpStatusError, Variant,
@@ -129,10 +129,7 @@ enum PadAction {
         packages: Vec<String>,
     },
     /// Shallow git clone (--depth 1) a GitHub repository into /content/scratch/work
-    Clone {
-        repo: String,
-        dir: Option<String>,
-    },
+    Clone { repo: String, dir: Option<String> },
     /// Scaffold a starter project in /content/scratch/work (rust, zig, c, cuda, node, python)
     Init {
         template: String,
@@ -161,9 +158,7 @@ enum PadAction {
         local: Option<String>,
     },
     /// List files inside /content/scratch/work
-    Ls {
-        subpath: Option<String>,
-    },
+    Ls { subpath: Option<String> },
     /// Wipe /content/scratch/work while keeping prebuilt toolchains warm
     Clean,
 }
@@ -552,6 +547,11 @@ enum Commands {
     /// Print the bundled Colab operator skill
     #[command(visible_alias = "SKILL")]
     Skill,
+    /// Generate shell tab-completion scripts (powershell, bash, zsh, fish, elvish)
+    Completions {
+        /// Target shell
+        shell: clap_complete::Shell,
+    },
     /// [debug] Print active credentials' identity, scopes, and expiry
     #[command(hide = true)]
     Whoami,
@@ -1093,6 +1093,11 @@ fn real_main() -> Result<()> {
             print!("{BUNDLED_SKILL}");
             return Ok(());
         }
+        Commands::Completions { shell } => {
+            let mut cmd = Cli::command();
+            clap_complete::generate(*shell, &mut cmd, "colab", &mut io::stdout());
+            return Ok(());
+        }
         Commands::Pay => {
             let url = "https://colab.research.google.com/signup";
             println!("[colab] Opening {url}...");
@@ -1121,6 +1126,7 @@ fn should_run_background_update_hook(cmd: &Commands) -> bool {
         | Commands::Pay
         | Commands::Readme
         | Commands::Skill
+        | Commands::Completions { .. }
         | Commands::Update { .. } => false,
         Commands::Ssh {
             proxy_mode, cmd, ..
@@ -1150,7 +1156,11 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
     }
 
     match cli.command {
-        Commands::Version | Commands::Pay | Commands::Readme | Commands::Skill => {
+        Commands::Version
+        | Commands::Pay
+        | Commands::Readme
+        | Commands::Skill
+        | Commands::Completions { .. } => {
             unreachable!("handled in main")
         }
 
@@ -1423,37 +1433,36 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 session_id: s.session_id.clone(),
             };
 
-            let transport = if let Some(bridge) =
-                pad::try_connect_existing_bridge(&ctx.http, &s.name).await
-            {
-                bridge
-            } else if which::which("ssh").is_ok()
-                && ssh::resolve_pubkey(identity.as_deref()).is_ok()
-            {
-                match ssh::build_proxy_command_line(
-                    &s.name,
-                    identity.as_deref(),
-                    "cmd",
-                    ctx.auth_provider,
-                    ctx.config_override.as_deref(),
-                ) {
-                    Ok(proxy_cmd) => pad::PadTransport::Ssh {
-                        session_name: s.name.clone(),
-                        proxy_cmd,
-                        identity,
-                        kernel_fallback: Some(kernel_params),
-                    },
-                    Err(_) => pad::PadTransport::Kernel {
+            let transport =
+                if let Some(bridge) = pad::try_connect_existing_bridge(&ctx.http, &s.name).await {
+                    bridge
+                } else if which::which("ssh").is_ok()
+                    && ssh::resolve_pubkey(identity.as_deref()).is_ok()
+                {
+                    match ssh::build_proxy_command_line(
+                        &s.name,
+                        identity.as_deref(),
+                        "cmd",
+                        ctx.auth_provider,
+                        ctx.config_override.as_deref(),
+                    ) {
+                        Ok(proxy_cmd) => pad::PadTransport::Ssh {
+                            session_name: s.name.clone(),
+                            proxy_cmd,
+                            identity,
+                            kernel_fallback: Some(kernel_params),
+                        },
+                        Err(_) => pad::PadTransport::Kernel {
+                            session_name: s.name.clone(),
+                            params: kernel_params,
+                        },
+                    }
+                } else {
+                    pad::PadTransport::Kernel {
                         session_name: s.name.clone(),
                         params: kernel_params,
-                    },
-                }
-            } else {
-                pad::PadTransport::Kernel {
-                    session_name: s.name.clone(),
-                    params: kernel_params,
-                }
-            };
+                    }
+                };
 
             let repl_cmd = match action.unwrap_or(PadAction::Status) {
                 PadAction::Status => pad::PadReplCommand::Status,
@@ -1476,7 +1485,11 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                     let clean_name = match name {
                         Some(n) => {
                             let s = pad::validate_safe_rel_path(&n)?;
-                            if s.is_empty() { None } else { Some(s) }
+                            if s.is_empty() {
+                                None
+                            } else {
+                                Some(s)
+                            }
                         }
                         None => None,
                     };
@@ -1498,7 +1511,11 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                     let clean_rem = match remote {
                         Some(r) => {
                             let s = pad::validate_safe_rel_path(&r)?;
-                            if s.is_empty() { None } else { Some(s) }
+                            if s.is_empty() {
+                                None
+                            } else {
+                                Some(s)
+                            }
                         }
                         None => None,
                     };
@@ -1511,7 +1528,11 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                     let clean_rem = match remote {
                         Some(r) if r != "." => {
                             let s = pad::validate_safe_rel_path(&r)?;
-                            if s.is_empty() { None } else { Some(s) }
+                            if s.is_empty() {
+                                None
+                            } else {
+                                Some(s)
+                            }
                         }
                         _ => None,
                     };
@@ -1524,7 +1545,11 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                     let clean_sub = match subpath {
                         Some(r) => {
                             let s = pad::validate_safe_rel_path(&r)?;
-                            if s.is_empty() { None } else { Some(s) }
+                            if s.is_empty() {
+                                None
+                            } else {
+                                Some(s)
+                            }
                         }
                         None => None,
                     };
@@ -1554,12 +1579,18 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                         http: http_cl.clone(),
                         url: s_cl.url.clone(),
                         token: s_cl.token.clone(),
-                        kernel_id: std::sync::Arc::new(std::sync::Mutex::new(s_cl.kernel_id.clone())),
+                        kernel_id: std::sync::Arc::new(std::sync::Mutex::new(
+                            s_cl.kernel_id.clone(),
+                        )),
                         session_id: s_cl.session_id.clone(),
                     };
-                    if let Some(bridge) = pad::try_connect_existing_bridge(&http_cl, &s_cl.name).await {
+                    if let Some(bridge) =
+                        pad::try_connect_existing_bridge(&http_cl, &s_cl.name).await
+                    {
                         bridge
-                    } else if which::which("ssh").is_ok() && ssh::resolve_pubkey(id_cl.as_deref()).is_ok() {
+                    } else if which::which("ssh").is_ok()
+                        && ssh::resolve_pubkey(id_cl.as_deref()).is_ok()
+                    {
                         match ssh::build_proxy_command_line(
                             &s_cl.name,
                             id_cl.as_deref(),
@@ -1612,8 +1643,8 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                     let settings = ctx.settings_store.load();
                     let (pad_path, pad_exists, pad_files, pad_bytes, pad_bins) =
                         pad::inspect_local_pad_sandbox(&workspace_root);
-                    let ssh_ready =
-                        which::which("ssh").is_ok() && ssh::resolve_pubkey(identity.as_deref()).is_ok();
+                    let ssh_ready = which::which("ssh").is_ok()
+                        && ssh::resolve_pubkey(identity.as_deref()).is_ok();
                     if json_out {
                         let doc = json!({
                             "version": env!("CARGO_PKG_VERSION"),
@@ -1692,7 +1723,10 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                         workdir.as_deref(),
                         windows_target,
                     )?;
-                    let clamped_t = pad::clamp_tool_timeout_secs(Some(timeout), pad::DEFAULT_PAD_EXEC_TIMEOUT_SECS);
+                    let clamped_t = pad::clamp_tool_timeout_secs(
+                        Some(timeout),
+                        pad::DEFAULT_PAD_EXEC_TIMEOUT_SECS,
+                    );
                     let res = transport.exec_bash_captured(&sh, None, clamped_t).await?;
                     let mut pulled_files = 0usize;
                     let mut pulled_bytes = 0u64;
@@ -2590,9 +2624,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 }
             }
 
-            if let Err(e) = exec_res {
-                return Err(e);
-            }
+            exec_res?;
             if exit_code != 0 {
                 std::process::exit(exit_code);
             }
@@ -3045,27 +3077,29 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 let ka_session = chosen.clone();
                 let ka_fb = pad_kernel_fb.clone();
                 let chat_fut = chat::run_chat_with_kernel_fallback(
-                chat::ChatOptions {
-                    identity,
-                    port,
-                    remote_port,
-                    system,
-                    prompt,
-                    max_tokens,
-                    temperature,
-                    preset_dir,
-                    no_preset,
-                    max_attach_bytes,
-                    resume,
-                    endpoint,
-                    think,
-                    web,
-                    dev,
-                },
-                chosen.as_deref(),
-                ctx.auth_provider,
-                ctx.config_override.as_deref(),
-                &workspace_root, pad_kernel_fb);
+                    chat::ChatOptions {
+                        identity,
+                        port,
+                        remote_port,
+                        system,
+                        prompt,
+                        max_tokens,
+                        temperature,
+                        preset_dir,
+                        no_preset,
+                        max_attach_bytes,
+                        resume,
+                        endpoint,
+                        think,
+                        web,
+                        dev,
+                    },
+                    chosen.as_deref(),
+                    ctx.auth_provider,
+                    ctx.config_override.as_deref(),
+                    &workspace_root,
+                    pad_kernel_fb,
+                );
                 let keepalive_fut = async {
                     if !pad::is_runtime_keepalive_enabled() {
                         std::future::pending::<()>().await;
@@ -3075,16 +3109,27 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                             let seed_url = fb.url.clone();
                             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                             if let Ok(Some(fresh)) = ctx.get_fresh_session(sn, true).await {
-                                pad::update_live_session_creds(sn, &seed_url, &fresh.url, &fresh.token);
+                                pad::update_live_session_creds(
+                                    sn,
+                                    &seed_url,
+                                    &fresh.url,
+                                    &fresh.token,
+                                );
                             }
                             let _ = pad::touch_runtime_keepalive(sn, fb).await;
-                            let mut tick = tokio::time::interval(std::time::Duration::from_secs(240));
+                            let mut tick =
+                                tokio::time::interval(std::time::Duration::from_secs(240));
                             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                             let _ = tick.tick().await;
                             loop {
                                 tick.tick().await;
                                 if let Ok(Some(fresh)) = ctx.get_fresh_session(sn, true).await {
-                                    pad::update_live_session_creds(sn, &seed_url, &fresh.url, &fresh.token);
+                                    pad::update_live_session_creds(
+                                        sn,
+                                        &seed_url,
+                                        &fresh.url,
+                                        &fresh.token,
+                                    );
                                 }
                                 let _ = pad::touch_runtime_keepalive(sn, fb).await;
                             }
@@ -3236,7 +3281,10 @@ mod flag_tests {
             "65536",
             "--resume",
             "--endpoint",
-            "127.0.0.1:8080", "--think", "hide", "--web",
+            "127.0.0.1:8080",
+            "--think",
+            "hide",
+            "--web",
             "-p",
             "Review @src/main.rs",
         ])
@@ -3253,7 +3301,9 @@ mod flag_tests {
                 no_preset,
                 max_attach_bytes,
                 resume,
-                endpoint, think, web,
+                endpoint,
+                think,
+                web,
                 prompt,
                 ..
             } => {
@@ -3264,7 +3314,11 @@ mod flag_tests {
                 assert!((temperature - 0.15).abs() < f64::EPSILON);
                 assert_eq!(preset_dir, Some(PathBuf::from(".colab/context")));
                 assert!(!no_preset);
-                assert_eq!(max_attach_bytes, 65536); assert_eq!(think.as_deref(), Some("hide")); assert_eq!(web.as_deref(), Some("on")); assert_eq!(resume.as_deref(), Some("latest")); assert_eq!(endpoint.as_deref(), Some("127.0.0.1:8080"));
+                assert_eq!(max_attach_bytes, 65536);
+                assert_eq!(think.as_deref(), Some("hide"));
+                assert_eq!(web.as_deref(), Some("on"));
+                assert_eq!(resume.as_deref(), Some("latest"));
+                assert_eq!(endpoint.as_deref(), Some("127.0.0.1:8080"));
                 assert_eq!(prompt.as_deref(), Some("Review @src/main.rs"));
             }
             _ => panic!("expected Commands::Chat variant"),
@@ -3311,36 +3365,52 @@ mod flag_tests {
         assert!(Cli::try_parse_from(["colab", "chat", "--dev", "-p", "ping"]).is_ok());
         assert!(Cli::try_parse_from(["colab", "dev", "--json", "status"]).is_ok());
         assert!(Cli::try_parse_from(["colab", "dev", "status", "--json"]).is_ok());
-        assert!(Cli::try_parse_from(["colab", "dev", "status", "-s", "coder-lab", "--json"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["colab", "dev", "status", "-s", "coder-lab", "--json"]).is_ok()
+        );
         assert!(Cli::try_parse_from([
-            "colab", "dev", "-s", "coder-lab", "--json", "exec", "--win", "--pull", "cargo", "build", "--release"
+            "colab",
+            "dev",
+            "-s",
+            "coder-lab",
+            "--json",
+            "exec",
+            "--win",
+            "--pull",
+            "cargo",
+            "build",
+            "--release"
         ])
         .is_ok());
         assert!(Cli::try_parse_from([
-            "colab", "dev", "exec", "-s", "coder-lab", "--json", "--win", "--pull", "cargo", "build", "--release"
+            "colab",
+            "dev",
+            "exec",
+            "-s",
+            "coder-lab",
+            "--json",
+            "--win",
+            "--pull",
+            "cargo",
+            "build",
+            "--release"
         ])
         .is_ok());
-        assert!(Cli::try_parse_from([
-            "colab", "dev", "--json", "win", "--root", "cargo", "check"
-        ])
-        .is_ok());
-        assert!(Cli::try_parse_from([
-            "colab", "dev", "win", "--json", "--root", "cargo", "check"
-        ])
-        .is_ok());
+        assert!(
+            Cli::try_parse_from(["colab", "dev", "--json", "win", "--root", "cargo", "check"])
+                .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["colab", "dev", "win", "--json", "--root", "cargo", "check"])
+                .is_ok()
+        );
     }
 
     #[test]
     fn update_cli_subcommands_and_background_hook_rules_work() {
-        let parsed = Cli::try_parse_from([
-            "colab",
-            "update",
-            "--force",
-            "--target",
-            "v0.5.3",
-            "--json",
-        ])
-        .expect("colab update flags should parse");
+        let parsed =
+            Cli::try_parse_from(["colab", "update", "--force", "--target", "v0.5.3", "--json"])
+                .expect("colab update flags should parse");
         assert!(!should_run_background_update_hook(&parsed.command));
         match parsed.command {
             Commands::Update {
@@ -3384,7 +3454,8 @@ mod flag_tests {
         // Background hook must skip protocol / JSON / update commands and allow interactive commands
         let ssh_proxy = Cli::try_parse_from(["colab", "ssh", "--proxy-mode", "-s", "vm"]).unwrap();
         assert!(!should_run_background_update_hook(&ssh_proxy.command));
-        let ssh_cmd = Cli::try_parse_from(["colab", "ssh", "-s", "vm", "--", "uname", "-a"]).unwrap();
+        let ssh_cmd =
+            Cli::try_parse_from(["colab", "ssh", "-s", "vm", "--", "uname", "-a"]).unwrap();
         assert!(!should_run_background_update_hook(&ssh_cmd.command));
         let ssh_repl = Cli::try_parse_from(["colab", "ssh", "-s", "vm"]).unwrap();
         assert!(should_run_background_update_hook(&ssh_repl.command));
@@ -3392,5 +3463,7 @@ mod flag_tests {
         assert!(!should_run_background_update_hook(&dev_json.command));
         let sessions = Cli::try_parse_from(["colab", "sessions"]).unwrap();
         assert!(should_run_background_update_hook(&sessions.command));
+        let comp = Cli::try_parse_from(["colab", "completions", "powershell"]).unwrap();
+        assert!(!should_run_background_update_hook(&comp.command));
     }
 }

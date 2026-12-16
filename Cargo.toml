@@ -2,9 +2,14 @@
 name = "colab-cli"
 version = "0.5.4"
 edition = "2021"
+rust-version = "1.89"
 description = "Native Windows Google Colab CLI in Rust"
 license = "Apache-2.0"
+readme = "README.md"
+homepage = "https://github.com/dedsecorg/colab-cli-rs"
 repository = "https://github.com/dedsecorg/colab-cli-rs"
+keywords = ["colab", "cuda", "gpu", "llm", "cli"]
+categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
 name = "colab"
@@ -15,6 +20,7 @@ anyhow = "1.0"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
+clap_complete = "4.5"
 crossterm = "0.28"
 dirs = "5.0"
 fs2 = "0.4"
@@ -46,3 +52,6 @@ strip = true
 [target.'cfg(windows)'.dependencies]
 clipboard-win = "5.4"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Console"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

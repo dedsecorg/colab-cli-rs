@@ -6,7 +6,15 @@ param(
 
     [string]$InstallerSha256 = "",
 
+    [string]$Arm64ZipPath = "",
+
+    [string]$Arm64InstallerSha256 = "",
+
     [string]$ReleaseDate = "",
+
+    [string]$InstallerUrl = "",
+
+    [string]$Arm64InstallerUrl = "",
 
     [string]$OutDir = ""
 )
@@ -27,7 +35,20 @@ if ($ZipPath -and (Test-Path $ZipPath)) {
 }
 
 if ($InstallerSha256 -notmatch '^[0-9A-F]{64}$') {
-    throw "Invalid SHA-256 hash: $InstallerSha256"
+    throw "Invalid x64 SHA-256 hash: $InstallerSha256"
+}
+
+if ($Arm64ZipPath) {
+    if (-not (Test-Path $Arm64ZipPath)) {
+        throw "Specified -Arm64ZipPath does not exist: $Arm64ZipPath"
+    }
+    $Arm64InstallerSha256 = (Get-FileHash -Path $Arm64ZipPath -Algorithm SHA256).Hash.ToUpperInvariant()
+} elseif ($Arm64InstallerSha256) {
+    $Arm64InstallerSha256 = $Arm64InstallerSha256.Trim().ToUpperInvariant()
+}
+
+if ($Arm64InstallerSha256 -and ($Arm64InstallerSha256 -notmatch '^[0-9A-F]{64}$')) {
+    throw "Invalid arm64 SHA-256 hash: $Arm64InstallerSha256"
 }
 
 if (-not $ReleaseDate) {
@@ -41,7 +62,8 @@ $repoUrl = "$pubUrl/colab-cli-rs"
 $supportUrl = "$repoUrl/issues"
 $licenseUrl = "$repoUrl/blob/main/LICENSE"
 $notesUrl = "$repoUrl/releases/tag/v$cleanVer"
-$zipUrl = "$repoUrl/releases/download/v$cleanVer/colab-windows-x86_64-v$cleanVer.zip"
+$zipUrl = if ($InstallerUrl) { $InstallerUrl } else { "$repoUrl/releases/download/v$cleanVer/colab-windows-x86_64-v$cleanVer.zip" }
+$arm64ZipUrl = if ($Arm64InstallerUrl) { $Arm64InstallerUrl } else { "$repoUrl/releases/download/v$cleanVer/colab-windows-arm64-v$cleanVer.zip" }
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
@@ -87,7 +109,7 @@ $localeYaml = @(
     ""
 ) -join "`n"
 
-$instYaml = @(
+$instLines = [System.Collections.Generic.List[string]]@(
     "# yaml-language-server: `$schema=$akaHost/winget-manifest.installer.1.10.0.schema.json",
     "",
     "PackageIdentifier: dedsecorg.ColabCli",
@@ -105,14 +127,23 @@ $instYaml = @(
     "Installers:",
     "  - Architecture: x64",
     "    InstallerUrl: $zipUrl",
-    "    InstallerSha256: $InstallerSha256",
-    "ManifestType: installer",
-    "ManifestVersion: 1.10.0",
-    ""
-) -join "`n"
+    "    InstallerSha256: $InstallerSha256"
+)
+
+if ($Arm64InstallerSha256) {
+    $instLines.Add("  - Architecture: arm64")
+    $instLines.Add("    InstallerUrl: $arm64ZipUrl")
+    $instLines.Add("    InstallerSha256: $Arm64InstallerSha256")
+}
+
+$instLines.Add("ManifestType: installer")
+$instLines.Add("ManifestVersion: 1.10.0")
+$instLines.Add("")
+$instYaml = $instLines -join "`n"
 
 [System.IO.File]::WriteAllText((Join-Path $OutDir 'dedsecorg.ColabCli.yaml'), $verYaml, $utf8NoBom)
 [System.IO.File]::WriteAllText((Join-Path $OutDir 'dedsecorg.ColabCli.locale.en-US.yaml'), $localeYaml, $utf8NoBom)
 [System.IO.File]::WriteAllText((Join-Path $OutDir 'dedsecorg.ColabCli.installer.yaml'), $instYaml, $utf8NoBom)
 
-Write-Host "[winget] Wrote dedsecorg.ColabCli v$cleanVer manifests to '$OutDir' (SHA256=$InstallerSha256)."
+$archSummary = if ($Arm64InstallerSha256) { "x64=$InstallerSha256, arm64=$Arm64InstallerSha256" } else { "x64=$InstallerSha256" }
+Write-Host "[winget] Wrote dedsecorg.ColabCli v$cleanVer manifests to '$OutDir' ($archSummary)."

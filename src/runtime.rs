@@ -289,29 +289,29 @@ impl ColabRuntime {
             let parent_id = msg["parent_header"]["msg_id"].as_str().unwrap_or("");
 
             // Intercept Colab DriveFS ephemeral credential requests (`colab drivemount`)
-            if msg_type == "colab_request" {
-                if msg["content"]["request"]["authType"].as_str() == Some("dfs_ephemeral") {
-                    let colab_msg_id = msg["metadata"]["colab_msg_id"].clone();
-                    if let Some((colab_client, endpoint)) = drive_hook_ctx {
-                        if let Err(err) = colab_client.propagate_drive_credentials(endpoint).await {
-                            let _ = ws.close(None).await;
-                            return Err(err);
-                        }
+            if msg_type == "colab_request"
+                && msg["content"]["request"]["authType"].as_str() == Some("dfs_ephemeral")
+            {
+                let colab_msg_id = msg["metadata"]["colab_msg_id"].clone();
+                if let Some((colab_client, endpoint)) = drive_hook_ctx {
+                    if let Err(err) = colab_client.propagate_drive_credentials(endpoint).await {
+                        let _ = ws.close(None).await;
+                        return Err(err);
                     }
-                    let (_, reply) = self.make_jupyter_msg(
-                        "stdin",
-                        "input_reply",
-                        json!({
-                            "value": {
-                                "type": "colab_reply",
-                                "colab_msg_id": colab_msg_id,
-                            }
-                        }),
-                        msg["header"].clone(),
-                    );
-                    ws.send(Message::Text(reply.to_string())).await?;
-                    continue;
                 }
+                let (_, reply) = self.make_jupyter_msg(
+                    "stdin",
+                    "input_reply",
+                    json!({
+                        "value": {
+                            "type": "colab_reply",
+                            "colab_msg_id": colab_msg_id,
+                        }
+                    }),
+                    msg["header"].clone(),
+                );
+                ws.send(Message::Text(reply.to_string())).await?;
+                continue;
             }
 
             // Detect dead/restarting kernel announcements (which have no parent_id)

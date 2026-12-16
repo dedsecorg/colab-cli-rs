@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-windows:
+    name: Format, Clippy & Test (Windows ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: ci-${{ matrix.arch }}
+
+      - name: Check Rust formatting
+        if: matrix.arch == 'x86_64'
+        run: cargo fmt --all -- --check
+
+      - name: Lint with Clippy (${{ matrix.target }})
+        run: cargo clippy --all-targets --target ${{ matrix.target }} --locked -- -D warnings
+
+      - name: Run unit and CLI regression tests (${{ matrix.target }})
+        run: cargo test --target ${{ matrix.target }} --locked
