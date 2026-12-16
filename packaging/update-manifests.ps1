@@ -48,7 +48,7 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $verYaml = @(
     "# yaml-language-server: `$schema=$akaHost/winget-manifest.version.1.10.0.schema.json",
     "",
-    "PackageIdentifier: DedsecOrg.ColabCli",
+    "PackageIdentifier: dedsecorg.ColabCli",
     "PackageVersion: $cleanVer",
     "DefaultLocale: en-US",
     "ManifestType: version",
@@ -59,13 +59,13 @@ $verYaml = @(
 $localeYaml = @(
     "# yaml-language-server: `$schema=$akaHost/winget-manifest.defaultLocale.1.10.0.schema.json",
     "",
-    "PackageIdentifier: DedsecOrg.ColabCli",
+    "PackageIdentifier: dedsecorg.ColabCli",
     "PackageVersion: $cleanVer",
     "PackageLocale: en-US",
-    "Publisher: DedsecOrg",
+    "Publisher: dedsecorg",
     "PublisherUrl: $pubUrl",
     "PublisherSupportUrl: $supportUrl",
-    "Author: DedsecOrg",
+    "Author: dedsecorg",
     "PackageName: Colab CLI",
     "PackageUrl: $repoUrl",
     "License: Apache-2.0",
@@ -90,7 +90,7 @@ $localeYaml = @(
 $instYaml = @(
     "# yaml-language-server: `$schema=$akaHost/winget-manifest.installer.1.10.0.schema.json",
     "",
-    "PackageIdentifier: DedsecOrg.ColabCli",
+    "PackageIdentifier: dedsecorg.ColabCli",
     "PackageVersion: $cleanVer",
     "InstallerLocale: en-US",
     "InstallerType: zip",
@@ -111,8 +111,8 @@ $instYaml = @(
     ""
 ) -join "`n"
 
-[System.IO.File]::WriteAllText((Join-Path $OutDir 'DedsecOrg.ColabCli.yaml'), $verYaml, $utf8NoBom)
-[System.IO.File]::WriteAllText((Join-Path $OutDir 'DedsecOrg.ColabCli.locale.en-US.yaml'), $localeYaml, $utf8NoBom)
-[System.IO.File]::WriteAllText((Join-Path $OutDir 'DedsecOrg.ColabCli.installer.yaml'), $instYaml, $utf8NoBom)
+[System.IO.File]::WriteAllText((Join-Path $OutDir 'dedsecorg.ColabCli.yaml'), $verYaml, $utf8NoBom)
+[System.IO.File]::WriteAllText((Join-Path $OutDir 'dedsecorg.ColabCli.locale.en-US.yaml'), $localeYaml, $utf8NoBom)
+[System.IO.File]::WriteAllText((Join-Path $OutDir 'dedsecorg.ColabCli.installer.yaml'), $instYaml, $utf8NoBom)
 
-Write-Host "[winget] Wrote DedsecOrg.ColabCli v$cleanVer manifests to '$OutDir' (SHA256=$InstallerSha256)."
+Write-Host "[winget] Wrote dedsecorg.ColabCli v$cleanVer manifests to '$OutDir' (SHA256=$InstallerSha256)."

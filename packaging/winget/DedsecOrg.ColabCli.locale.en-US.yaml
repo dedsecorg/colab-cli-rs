@@ -1,12 +1,12 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
 
-PackageIdentifier: DedsecOrg.ColabCli
+PackageIdentifier: dedsecorg.ColabCli
 PackageVersion: 0.5.3
 PackageLocale: en-US
-Publisher: DedsecOrg
+Publisher: dedsecorg
 PublisherUrl: https://github.com/dedsecorg
 PublisherSupportUrl: https://github.com/dedsecorg/colab-cli-rs/issues
-Author: DedsecOrg
+Author: dedsecorg
 PackageName: Colab CLI
 PackageUrl: https://github.com/dedsecorg/colab-cli-rs
 License: Apache-2.0

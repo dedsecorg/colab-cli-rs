@@ -89,7 +89,7 @@ jobs:
         if: env.WINGET_TOKEN != ''
         uses: vedantmgoyal9/winget-releaser@v2
         with:
-          identifier: DedsecOrg.ColabCli
+          identifier: dedsecorg.ColabCli
           version: ${{ github.ref_name }}
           installers-regex: '^colab-windows-x86_64-.*\.zip$'
           token: ${{ secrets.WINGET_TOKEN }}

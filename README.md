@@ -13,7 +13,7 @@ Run Python on Google Colab, move files, and connect over SSH from PowerShell. Th
 Install via **WinGet** (recommended — places `colab` on your `PATH` automatically), or download `colab.exe` and place it in a folder on your `PATH` such as `$env:USERPROFILE\.local\bin`:
 
 ```powershell
-winget install DedsecOrg.ColabCli
+winget install dedsecorg.ColabCli
 ```
 
 If you’re running `colab.exe` directly from a download folder, use `.\colab.exe` in place of `colab`.
