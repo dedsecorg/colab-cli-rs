@@ -2442,7 +2442,10 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                     }),
                 None => None,
             };
-            chat::run_chat_with_kernel_fallback(
+            async {
+                let ka_session = chosen.clone();
+                let ka_fb = pad_kernel_fb.clone();
+                let chat_fut = chat::run_chat_with_kernel_fallback(
                 chat::ChatOptions {
                     identity,
                     port,
@@ -2462,7 +2465,33 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 chosen.as_deref(),
                 ctx.auth_provider,
                 ctx.config_override.as_deref(),
-                &workspace_root, pad_kernel_fb)
+                &workspace_root, pad_kernel_fb);
+                let keepalive_fut = async {
+                    if !pad::is_runtime_keepalive_enabled() {
+                        std::future::pending::<()>().await;
+                    }
+                    match (ka_session.as_deref(), ka_fb.as_ref()) {
+                        (Some(sn), Some(fb)) => {
+                            let seed_url = fb.url.clone();
+                            let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
+                            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                            let _ = tick.tick().await;
+                            loop {
+                                tick.tick().await;
+                                if let Ok(Some(fresh)) = ctx.get_fresh_session(sn, true).await {
+                                    pad::update_live_session_creds(sn, &seed_url, &fresh.url, &fresh.token);
+                                }
+                                let _ = pad::touch_runtime_keepalive(sn, fb).await;
+                            }
+                        }
+                        _ => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::select! {
+                    res = chat_fut => res,
+                    _ = keepalive_fut => unreachable!(),
+                }
+            }
             .await?;
         }
     }

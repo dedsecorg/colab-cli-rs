@@ -22,6 +22,119 @@ pub const REMOTE_PAD_SCRIPT: &str = "/content/scratch/.toolchains/pad-ctl.sh";
 pub const REMOTE_PAD_LOG: &str = "/content/scratch/.toolchains/bootstrap.log";
 pub const REMOTE_PAD_BRIDGE_PORT: u16 = 9932;
 pub const PAD_BRIDGE_DEFAULT_TOKEN: &str = "colab-pad-mux-v1";
+
+type LiveCredMap = std::collections::HashMap<String, (String, String)>;
+static LIVE_CRED_BY_URL: std::sync::OnceLock<std::sync::Mutex<LiveCredMap>> =
+    std::sync::OnceLock::new();
+
+fn live_cred_store() -> &'static std::sync::Mutex<LiveCredMap> {
+    LIVE_CRED_BY_URL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub fn update_live_session_creds(
+    session_name: &str,
+    seed_url: &str,
+    fresh_url: &str,
+    fresh_token: &str,
+) {
+    if let Ok(mut map) = live_cred_store().lock() {
+        let pair = (fresh_url.to_string(), fresh_token.to_string());
+        map.insert(session_name.to_string(), pair.clone());
+        map.insert(seed_url.to_string(), pair.clone());
+        map.insert(fresh_url.to_string(), pair);
+    }
+}
+
+pub fn resolve_live_creds_for_url(seed_url: &str, seed_token: &str) -> (String, String) {
+    if let Ok(map) = live_cred_store().lock() {
+        if let Some(found) = map.get(seed_url) {
+            return found.clone();
+        }
+    }
+    (seed_url.to_string(), seed_token.to_string())
+}
+
+pub fn is_runtime_keepalive_enabled() -> bool {
+    match std::env::var("COLAB_KEEPALIVE") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
+pub async fn touch_runtime_keepalive(
+    session_name: &str,
+    params: &KernelFallbackParams,
+) -> bool {
+    let (url_cl, tok_cl) = if let Ok(map) = live_cred_store().lock() {
+        map.get(session_name)
+            .or_else(|| map.get(&params.url))
+            .cloned()
+            .unwrap_or_else(|| (params.url.clone(), params.token.clone()))
+    } else {
+        (params.url.clone(), params.token.clone())
+    };
+
+    let api_sessions = format!("{}/api/sessions", url_cl.trim_end_matches('/'));
+    let _ = params
+        .http
+        .get(&api_sessions)
+        .header("X-Colab-Runtime-Proxy-Token", &tok_cl)
+        .header("X-Colab-Client-Agent", crate::client::COLAB_CLIENT_AGENT)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await;
+
+    let http_cl = params.http.clone();
+    let kid_cl = params.kernel_id.lock().ok().and_then(|g| g.clone());
+    let sid_cl = params.session_id.clone();
+
+    let res = tokio::task::spawn_blocking(move || -> Result<String> {
+        let rt_loop = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt_loop.block_on(async move {
+            let mut rt = ColabRuntime::new(
+                http_cl.clone(),
+                &url_cl,
+                &tok_cl,
+                kid_cl.clone(),
+                sid_cl.clone(),
+            );
+            match rt.ensure_kernel().await {
+                Ok(active_kid) => {
+                    if rt
+                        .execute_code("pass", true, Some(15.0), None, None)
+                        .await
+                        .is_ok()
+                    {
+                        return Ok(active_kid);
+                    }
+                }
+                Err(_) if kid_cl.is_some() => {}
+                Err(e) => return Err(e),
+            }
+            let mut fresh_rt = ColabRuntime::new(http_cl, &url_cl, &tok_cl, None, sid_cl);
+            let new_kid = fresh_rt.ensure_kernel().await?;
+            let _ = fresh_rt
+                .execute_code("pass", true, Some(15.0), None, None)
+                .await?;
+            Ok(new_kid)
+        })
+    })
+    .await;
+
+    if let Ok(Ok(valid_kid)) = res {
+        if let Ok(mut guard) = params.kernel_id.lock() {
+            *guard = Some(valid_kid);
+        }
+        true
+    } else {
+        false
+    }
+}
 pub const LOCAL_PAD_DEFAULT_DIR: &str = ".colab/pad";
 
 const PAD_TOOL_MAX_OUTPUT_BYTES: usize = 24 * 1024;
@@ -213,7 +326,7 @@ pub fn split_multiline_leading_slash_cmd(input: &str) -> Option<(String, String)
         .to_ascii_lowercase();
     if matches!(
         cmd_word.as_str(),
-        "/pad" | "/win" | "/emoji" | "/emojis" | "/web" | "/think" | "/ctx" | "/sources" | "/note" | "/pinned" | "/clear"
+        "/pad" | "/win" | "/emoji" | "/emojis" | "/hops" | "/web" | "/think" | "/ctx" | "/sources" | "/note" | "/pinned" | "/clear"
     ) {
         Some((first.to_string(), rest.to_string()))
     } else {
@@ -487,8 +600,7 @@ async fn exec_via_kernel_params(
          print('__COLAB_PAD_B64__:' + base64.b64encode(_res.encode('utf-8')).decode('ascii') + ':__END_PAD_B64__')\n"
     );
     let http_cl = params.http.clone();
-    let url_cl = params.url.clone();
-    let tok_cl = params.token.clone();
+    let (url_cl, tok_cl) = resolve_live_creds_for_url(&params.url, &params.token);
     let kid_cl = params.kernel_id.lock().ok().and_then(|g| g.clone());
     let sid_cl = params.session_id.clone();
     let t_budget = timeout_secs as f64 + 15.0;
@@ -1246,7 +1358,7 @@ pub fn generate_remote_pad_ctl_script() -> String {
     let uv_install = concat!("https", "://", "astral", ".", "sh", "/uv/install.sh");
 
     let tpl = r#"#!/usr/bin/env bash
-# pad-ctl-v4
+# pad-ctl-v6
 set -euo pipefail
 
 PAD_ROOT="/content/scratch"
@@ -1333,7 +1445,7 @@ ensure_win_shims() {
   if [ ! -x "$PAD_BIN/zig" ]; then
     return 0
   fi
-  if [ ! -f "$PAD_TC/winlib/.v4" ] || [ ! -s "$PAD_TC/winlib/libsynchronization.a" ]; then
+  if [ ! -f "$PAD_TC/winlib/.v6" ] || [ ! -s "$PAD_TC/winlib/libsynchronization.a" ]; then
     rm -rf "$PAD_TC/winlib"
     mkdir -p "$PAD_TC/winlib"
     cat > "$PAD_TC/winlib/synchronization.def" <<'DEFEOF'
@@ -1345,11 +1457,12 @@ WakeByAddressSingle
 DEFEOF
     "$PAD_BIN/zig" dlltool -m i386:x86-64 -d "$PAD_TC/winlib/synchronization.def" -l "$PAD_TC/winlib/libsynchronization.a" >/dev/null 2>&1 || true
     cp -f "$PAD_TC/winlib/libsynchronization.a" "$PAD_TC/winlib/libsynchronization.dll.a" 2>/dev/null || true
-    touch "$PAD_TC/winlib/.v4"
+    touch "$PAD_TC/winlib/.v6"
   fi
 
   printf '#!/usr/bin/env bash\nexec /content/scratch/.toolchains/bin/zig ar "$@"\n' > "$PAD_BIN/zig-ar"
-  chmod +x "$PAD_BIN/zig-ar"
+  printf '#!/usr/bin/env bash\nexec /content/scratch/.toolchains/bin/zig ranlib "$@"\n' > "$PAD_BIN/zig-ranlib"
+  chmod +x "$PAD_BIN/zig-ar" "$PAD_BIN/zig-ranlib"
 
   cat > "$PAD_BIN/x86_64-w64-mingw32-dlltool" <<'DLLEOF'
 #!/usr/bin/env bash
@@ -1378,33 +1491,90 @@ def expand_args(argv):
             out.append(a)
     return out
 
+prog = os.path.basename(sys.argv[0]).lower()
+is_cxx = ("cxx" in prog) or ("g++" in prog) or ("c++" in prog) or (os.environ.get("ZIG_WIN_MODE") == "c++")
 raw_args = expand_args(sys.argv[1:])
+
+is_no_link = any(
+    a in ("-c", "-S", "-E", "-M", "-MM", "-v", "--version", "-V", "-dumpmachine", "-dumpversion")
+    for a in raw_args
+)
 has_crt2 = any(a.endswith(("crt2.o", "dllcrt2.o")) for a in raw_args)
+
+user_lib_dirs = ["/content/scratch/.toolchains/winlib"]
+idx = 0
+while idx < len(raw_args):
+    cur = raw_args[idx]
+    d = None
+    if cur == "-L" and idx + 1 < len(raw_args):
+        d = raw_args[idx + 1]
+        idx += 2
+    elif cur.startswith("-L") and len(cur) > 2:
+        d = cur[2:]
+        idx += 1
+    else:
+        idx += 1
+    if d and os.path.isdir(d) and ("/rustlib/" not in d) and (not d.startswith("/usr")):
+        if d not in user_lib_dirs:
+            user_lib_dirs.append(d)
+
+def archive_needs_cxx(path):
+    try:
+        blob = open(path, "rb").read(4 * 1024 * 1024)
+        return any(sym in blob for sym in (b"_Znw", b"_Zdl", b"_ZNSt", b"__cxa_", b"__gxx_personality"))
+    except Exception:
+        return False
+
+def resolve_user_archive(spec, prefer_static):
+    if spec in ("synchronization", ":libsynchronization.a"):
+        p = "/content/scratch/.toolchains/winlib/libsynchronization.a"
+        return p if os.path.isfile(p) else None
+    if spec.startswith(":"):
+        fname = spec[1:]
+        for d in user_lib_dirs:
+            p = os.path.join(d, fname)
+            if os.path.isfile(p):
+                return p
+        return None
+    if not prefer_static:
+        for d in user_lib_dirs:
+            for cand in (f"lib{spec}.dll.a", f"{spec}.dll.a"):
+                p = os.path.join(d, cand)
+                if os.path.isfile(p):
+                    return p
+            for cand in (f"{spec}.dll", f"lib{spec}.dll"):
+                if os.path.isfile(os.path.join(d, cand)):
+                    return None
+    for d in user_lib_dirs:
+        for cand in (f"lib{spec}.a", f"{spec}.a", f"{spec}.lib"):
+            p = os.path.join(d, cand)
+            if os.path.isfile(p):
+                return p
+    return None
 
 drop_exact = {
     "-fno-use-linker-plugin",
     "-nodefaultlibs",
-    "-lgcc",
-    "-lmsvcrt",
-    "-lmingwex",
-    "-lmingw32",
-    "-l:libpthread.a",
     "-Wl,--disable-auto-image-base",
     "-Wl,--enable-auto-image-base",
     "-Wl,--large-address-aware",
     "-Wl,-O1",
 }
+drop_libs = {"gcc", "msvcrt", "mingwex", "mingw32", ":libpthread.a"}
+cxx_libs = {"stdc++", "c++", "c++abi"}
 
 cmd = [
     "/content/scratch/.toolchains/bin/zig",
     "cc",
     "-target",
     "x86_64-windows-gnu",
-    "-L/content/scratch/.toolchains/winlib",
 ]
-if has_crt2:
-    cmd.append("-nostartfiles")
+if not is_no_link:
+    cmd.append("-L/content/scratch/.toolchains/winlib")
+    if has_crt2:
+        cmd.append("-nostartfiles")
 
+bstatic = False
 skip_next = False
 for i, a in enumerate(raw_args):
     if skip_next:
@@ -1415,22 +1585,66 @@ for i, a in enumerate(raw_args):
     if a == "-target" and i + 1 < len(raw_args):
         skip_next = True
         continue
-    if a in ("-lsynchronization", "-l:libsynchronization.a"):
-        sync_a = "/content/scratch/.toolchains/winlib/libsynchronization.a"
-        if os.path.isfile(sync_a):
-            cmd.append(sync_a)
+    if a in ("-static", "-Wl,-Bstatic", "-Wl,-dn", "-Wl,-non_shared"):
+        bstatic = True
+    elif a in ("-Wl,-Bdynamic", "-Wl,-dy", "-Wl,-call_shared"):
+        bstatic = False
+
+    lib_spec = None
+    if a == "-l" and i + 1 < len(raw_args):
+        lib_spec = raw_args[i + 1]
+        skip_next = True
+    elif a.startswith("-l") and len(a) > 2:
+        lib_spec = a[2:]
+
+    if lib_spec is not None:
+        if lib_spec in cxx_libs:
+            is_cxx = True
+            continue
+        if is_no_link or lib_spec in drop_libs:
+            continue
+        if lib_spec == "gcc_eh":
+            cmd.append("-lunwind")
+            continue
+        resolved = resolve_user_archive(lib_spec, bstatic)
+        if resolved:
+            if not is_cxx and archive_needs_cxx(resolved):
+                is_cxx = True
+            cmd.append(resolved)
+        else:
+            cmd.append(f"-l{lib_spec}")
         continue
-    if a == "-lgcc_eh":
-        cmd.append("-lunwind")
-        continue
+
+    if is_no_link:
+        if a == "-L" and i + 1 < len(raw_args):
+            skip_next = True
+            continue
+        if a.startswith(("-Wl,", "-L")):
+            continue
+    else:
+        if not is_cxx and a.endswith((".a", ".o", ".obj")) and os.path.isfile(a):
+            if archive_needs_cxx(a):
+                is_cxx = True
+
     if a.startswith("-Wl,") and a.endswith(".def") and "," not in a[4:]:
-        cmd.append(a[4:])
+        if not is_no_link:
+            cmd.append(a[4:])
         continue
     cmd.append(a)
+
+if is_cxx:
+    cmd[1] = "c++"
 
 os.execv(cmd[0], cmd)
 ZCWEOF
   chmod +x "$PAD_BIN/zig-cc-win"
+
+  printf '#!/usr/bin/env bash\nZIG_WIN_MODE=c++ exec /content/scratch/.toolchains/bin/zig-cc-win "$@"\n' > "$PAD_BIN/zig-cxx-win"
+  ln -sf "$PAD_BIN/zig-cc-win" "$PAD_BIN/x86_64-w64-mingw32-gcc"
+  ln -sf "$PAD_BIN/zig-cxx-win" "$PAD_BIN/x86_64-w64-mingw32-g++"
+  ln -sf "$PAD_BIN/zig-ar" "$PAD_BIN/x86_64-w64-mingw32-ar"
+  ln -sf "$PAD_BIN/zig-ranlib" "$PAD_BIN/x86_64-w64-mingw32-ranlib"
+  chmod +x "$PAD_BIN/zig-cxx-win"
 }
 
 install_rust() {
@@ -1710,7 +1924,7 @@ pub fn build_autowarm_shell_cmd() -> String {
 
 pub async fn ensure_ctl_script(transport: &PadTransport) -> Result<()> {
     let check = format!(
-        "if grep -q '# pad-ctl-v4' {REMOTE_PAD_SCRIPT} 2>/dev/null; then exit 0; fi; \
+        "if grep -q '# pad-ctl-v6' {REMOTE_PAD_SCRIPT} 2>/dev/null; then exit 0; fi; \
          mkdir -p {REMOTE_PAD_TC} {REMOTE_PAD_WORK} && cat > {REMOTE_PAD_SCRIPT} && chmod +x {REMOTE_PAD_SCRIPT}"
     );
     let script = generate_remote_pad_ctl_script();
@@ -1781,7 +1995,9 @@ pub fn build_pad_run_shell_cmd(
          export CARGO_BUILD_TARGET='x86_64-pc-windows-gnu' \
          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER='/content/scratch/.toolchains/bin/zig-cc-win' \
          CC_x86_64_pc_windows_gnu='/content/scratch/.toolchains/bin/zig-cc-win' \
+         CXX_x86_64_pc_windows_gnu='/content/scratch/.toolchains/bin/zig-cxx-win' \
          AR_x86_64_pc_windows_gnu='/content/scratch/.toolchains/bin/zig-ar' \
+         RANLIB_x86_64_pc_windows_gnu='/content/scratch/.toolchains/bin/zig-ranlib' \
          COLAB_PAD_ZIG_TARGET='x86_64-windows'; "
     } else {
         ""
@@ -2520,21 +2736,25 @@ pub fn win_tool_definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "win_exec",
-                "description": "Execute a PowerShell command or cross-compiled Windows binary (.exe) natively on the local Windows host inside .colab/pad. Set sync_from_pad=true to pull clean files and .exe artifacts from the remote Colab scratchpad right before running.",
+                "description": "Execute a PowerShell command or cross-compiled Windows binary (.exe) natively on the local Windows host inside .colab/pad. Supports bidirectional sync: set sync_from_pad=true to pull clean files and .exe/.dll artifacts from Colab before running, and/or set sync_to_pad=true to push locally generated/edited files in .colab/pad back up to /content/scratch/work on Colab after running.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "command": {
                             "type": "string",
-                            "description": "PowerShell command or relative .exe invocation to run inside .colab/pad (e.g. '.\\fast_hash.exe a foobar hello' or '.\\rust_crc\\target\\x86_64-pc-windows-gnu\\release\\rust_crc.exe hello world')."
+                            "description": "PowerShell command or relative .exe invocation to run inside .colab/pad."
                         },
                         "workdir": {
                             "type": "string",
-                            "description": "Optional relative subdirectory inside .colab/pad."
+                            "description": "Optional relative subdirectory inside .colab/pad used as the process working directory (write relative paths inside command from this directory without repeating the workdir prefix)."
                         },
                         "sync_from_pad": {
                             "type": "boolean",
                             "description": "When true, pulls latest clean sources and Windows .exe/.dll artifacts from the remote Colab scratchpad into .colab/pad before executing."
+                        },
+                        "sync_to_pad": {
+                            "type": "boolean",
+                            "description": "When true, pushes clean source/data files from .colab/pad (or workdir) back up to /content/scratch/work on Colab after executing."
                         }
                     },
                     "required": ["command"]
@@ -2547,17 +2767,158 @@ pub fn win_tool_definitions() -> Value {
 pub fn summarize_win_tool_args(raw_args: &str) -> String {
     if let Ok(val) = serde_json::from_str::<Value>(raw_args) {
         let cmd = val.get("command").and_then(Value::as_str).unwrap_or("");
-        let sync = val
+        let sync_from = val
             .get("sync_from_pad")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let sync_to = val
+            .get("sync_to_pad")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let compact: String = cmd.chars().take(64).collect();
-        if sync {
-            return format!("{compact:?}, sync=true");
-        }
-        return format!("{compact:?}");
+        return match (sync_from, sync_to) {
+            (true, true) => format!("{compact:?}, sync=pull+push"),
+            (true, false) => format!("{compact:?}, sync=pull"),
+            (false, true) => format!("{compact:?}, sync=push"),
+            (false, false) => format!("{compact:?}"),
+        };
     }
     summarize_pad_tool_args(raw_args)
+}
+
+fn should_skip_pad_push_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "target"
+            | "node_modules"
+            | ".zig-cache"
+            | "zig-cache"
+            | "zig-out"
+            | "__pycache__"
+            | ".venv"
+            | "venv"
+    )
+}
+
+fn should_skip_pad_push_file(name: &str, data: &[u8]) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if [
+        ".exe", ".dll", ".pdb", ".obj", ".o", ".ilk", ".lib", ".exp", ".a", ".so", ".dylib",
+        ".rlib", ".rmeta", ".pyc", ".d",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+    {
+        return true;
+    }
+    data.len() >= 4 && &data[..4] == b"\x7fELF"
+}
+
+pub fn collect_local_pad_push_entries(
+    base_pad_dir: &Path,
+    scan_dir: &Path,
+) -> Result<(Vec<(String, Vec<u8>)>, usize)> {
+    const MAX_SINGLE_FILE_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_TOTAL_PUSH_BYTES: usize = 24 * 1024 * 1024;
+
+    let mut stack = vec![scan_dir.to_path_buf()];
+    let mut out = Vec::new();
+    let mut total_bytes: usize = 0;
+
+    while let Some(dir) = stack.pop() {
+        if !dir.exists() {
+            continue;
+        }
+        let mut entries: Vec<_> = fs::read_dir(&dir)?.filter_map(|e| e.ok()).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let fname = entry.file_name().to_string_lossy().to_string();
+            let ft = entry.file_type()?;
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                if !should_skip_pad_push_dir(&fname) {
+                    stack.push(path);
+                }
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let meta = entry.metadata()?;
+            if meta.len() as usize > MAX_SINGLE_FILE_BYTES {
+                continue;
+            }
+            let data = fs::read(&path)?;
+            if should_skip_pad_push_file(&fname, &data) {
+                continue;
+            }
+            if total_bytes.saturating_add(data.len()) > MAX_TOTAL_PUSH_BYTES {
+                bail!("win_exec sync_to_pad exceeded 24 MiB safety cap; narrow workdir.");
+            }
+            let rel = path
+                .strip_prefix(base_pad_dir)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let safe_rel = validate_safe_rel_path(&rel)?;
+            if safe_rel.is_empty() {
+                continue;
+            }
+            total_bytes += data.len();
+            out.push((safe_rel, data));
+        }
+    }
+    Ok((out, total_bytes))
+}
+
+pub async fn push_local_pad_dir_to_remote(
+    tx: &PadTransport,
+    base_pad_dir: &Path,
+    scan_dir: &Path,
+) -> Result<(usize, usize)> {
+    let (entries, total_bytes) = collect_local_pad_push_entries(base_pad_dir, scan_dir)?;
+    if entries.is_empty() {
+        return Ok((0, 0));
+    }
+    let items: Vec<Value> = entries
+        .iter()
+        .map(|(rel, bytes)| {
+            json!({
+                "p": rel,
+                "b": B64_STD.encode(bytes),
+            })
+        })
+        .collect();
+    let payload = serde_json::to_vec(&items)?;
+    let unpack_cmd = r#"python3 -c '
+import base64, json, os, sys
+root = "/content/scratch/work"
+os.makedirs(root, exist_ok=True)
+items = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+for it in items:
+    rel = os.path.normpath(it["p"]).lstrip("/")
+    if rel.startswith("..") or "/../" in f"/{rel}/":
+        raise RuntimeError(f"unsafe path: {rel}")
+    dst = os.path.join(root, rel)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(dst, "wb") as f:
+        f.write(base64.b64decode(it["b"]))
+'"#;
+    let res = tx
+        .exec_bash_captured(unpack_cmd, Some(&payload), 60)
+        .await?;
+    if res.code != 0 {
+        bail!(
+            "Remote unpack exited {}: {}",
+            res.code,
+            res.stderr.trim()
+        );
+    }
+    Ok((entries.len(), total_bytes))
 }
 
 pub async fn execute_win_tool(
@@ -2580,13 +2941,17 @@ pub async fn execute_win_tool(
         .get("sync_from_pad")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let sync_to_pad = args
+        .get("sync_to_pad")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
-    let mut sync_note = String::new();
+    let mut sync_notes = Vec::new();
     if sync_from_pad {
         if let Some(tx) = pad_transport {
             match pull_files_from_pad(tx, workspace_root, None, None).await {
                 Ok((cnt, bytes, _)) => {
-                    sync_note = format!("pulled {cnt} file(s) ({bytes} B), ");
+                    sync_notes.push(format!("pulled {cnt} file(s) ({bytes} B)"));
                 }
                 Err(e) => {
                     let msg = format!("win_exec sync_from_pad failed: {e}");
@@ -2653,6 +3018,21 @@ pub async fn execute_win_tool(
             let code = out.status.code().unwrap_or(1);
             let stdout = String::from_utf8_lossy(&out.stdout).to_string();
             let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+
+            if sync_to_pad {
+                if let Some(tx) = pad_transport {
+                    match push_local_pad_dir_to_remote(tx, &base_pad_dir, &exec_dir).await {
+                        Ok((cnt, bytes)) => {
+                            sync_notes.push(format!("pushed {cnt} file(s) ({bytes} B)"));
+                        }
+                        Err(e) => {
+                            let msg = format!("win_exec sync_to_pad failed after command exit {code}: {e}");
+                            return (msg.clone(), msg);
+                        }
+                    }
+                }
+            }
+
             let combined = if stderr.trim().is_empty() {
                 stdout
             } else if stdout.trim().is_empty() {
@@ -2662,10 +3042,20 @@ pub async fn execute_win_tool(
             };
             let (trunc, _) =
                 crate::browse::truncate_utf8_bytes(&combined, PAD_TOOL_MAX_OUTPUT_BYTES);
-            let summary = format!("{sync_note}exit {code} ({} B)", trunc.len());
+            let prefix = if sync_notes.is_empty() {
+                String::new()
+            } else {
+                format!("{}, ", sync_notes.join(", "))
+            };
+            let summary = format!("{prefix}exit {code} ({} B)", trunc.len());
             let report = format!(
-                "Host: local ({})\nWorkdir: {}\nExit code: {code}\n{trunc}",
+                "Host: local ({})\nSync: {}\nWorkdir: {}\nExit code: {code}\n{trunc}",
                 std::env::consts::OS,
+                if sync_notes.is_empty() {
+                    "none".to_string()
+                } else {
+                    sync_notes.join(", ")
+                },
                 exec_dir.display()
             );
             (report, summary)
@@ -2680,7 +3070,6 @@ pub async fn execute_win_tool(
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2780,8 +3169,8 @@ mod tests {
         assert!(!ctl.contains("__ZIG_IDX__"));
         assert!(ctl.contains("cargo-binstall"));
         assert!(ctl.contains("zig-cc-win"));
-        assert!(ctl.contains("# pad-ctl-v4"));
-        assert!(ctl.contains("-lsynchronization"));
+        assert!(ctl.contains("# pad-ctl-v6"));
+        assert!(ctl.contains(":libsynchronization.a"));
     }
 
     #[test]
@@ -2920,5 +3309,45 @@ mod tests {
             assert!(summary.contains("exit 0"), "unexpected summary: {summary}");
             assert!(report.contains("colab_win_ok"), "unexpected report: {report}");
         });
+    }
+
+    #[test]
+    fn ffi_win_shims_keepalive_creds_and_push_manifest_work_offline() {
+        let ctl = generate_remote_pad_ctl_script();
+        assert!(ctl.contains("# pad-ctl-v6"));
+        assert!(ctl.contains("zig-cxx-win"));
+        assert!(ctl.contains("is_no_link"));
+        assert!(ctl.contains("resolve_user_archive"));
+        assert!(ctl.contains("archive_needs_cxx"));
+        assert!(ctl.contains("x86_64-w64-mingw32-g++"));
+
+        let win_sh = build_pad_run_shell_cmd("cargo build --release", Some("demo"), true).unwrap();
+        assert!(win_sh.contains("CXX_x86_64_pc_windows_gnu='/content/scratch/.toolchains/bin/zig-cxx-win'"));
+        assert!(win_sh.contains("RANLIB_x86_64_pc_windows_gnu='/content/scratch/.toolchains/bin/zig-ranlib'"));
+
+        let schema = win_tool_definitions();
+        assert!(schema[0]["function"]["parameters"]["properties"]["sync_to_pad"].is_object());
+        assert!(summarize_win_tool_args(r#"{"command":"dir","sync_from_pad":true,"sync_to_pad":true}"#)
+            .contains("sync=pull+push"));
+
+        update_live_session_creds("coder-lab", "https://old.example", "https://new.example", "tok_v2");
+        assert_eq!(
+            resolve_live_creds_for_url("https://old.example", "tok_v1"),
+            ("https://new.example".to_string(), "tok_v2".to_string())
+        );
+
+        let tmp = tempdir().unwrap();
+        let pad_dir = tmp.path().join(".colab").join("pad");
+        fs::create_dir_all(pad_dir.join("sub").join("target")).unwrap();
+        fs::write(pad_dir.join("sub").join("input.txt"), b"payload-123").unwrap();
+        fs::write(pad_dir.join("sub").join("app.exe"), b"MZ\x90\x00").unwrap();
+        fs::write(pad_dir.join("sub").join("linux_bin"), b"\x7fELF\x02\x01").unwrap();
+        fs::write(pad_dir.join("sub").join("target").join("ignored.rs"), b"// skip").unwrap();
+
+        let (entries, total) =
+            collect_local_pad_push_entries(&pad_dir, &pad_dir.join("sub")).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "sub/input.txt");
+        assert_eq!(total, 11);
     }
 }

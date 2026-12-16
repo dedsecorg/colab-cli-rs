@@ -76,6 +76,7 @@ struct SharedClipboardState {
     pad_auto_enabled: bool,
     win_exec_enabled: bool,
     emoji_enabled: bool,
+    configured_tool_hops: usize,
 }
 
 impl SharedClipboardState {
@@ -667,6 +668,8 @@ impl Completer for ChatHelper {
                 "/emoji",
                 "/emoji off",
                 "/emoji on",
+                "/hops",
+                "/hops unlimited",
                 "/note ",
                 "/pad",
                 "/pad add ",
@@ -1511,6 +1514,59 @@ fn save_emoji_setting(enabled: bool) -> Result<PathBuf> {
     settings.chat_emoji = Some(enabled);
     store.save(&settings)?;
     Ok(crate::state::default_colab_dir()?.join("settings.json"))
+}
+
+fn parse_hops_value_token(tok: &str) -> Option<usize> {
+    match tok.trim().to_ascii_lowercase().as_str() {
+        "0" | "unlimited" | "inf" | "infinite" | "off" | "none" | "unbounded" => Some(0),
+        other => other.parse::<usize>().ok(),
+    }
+}
+
+fn load_tool_hops_preference() -> usize {
+    let mut hops: usize = 0; // 0 = unlimited by default
+    if let Ok(store) = crate::state::SettingsStore::new() {
+        if let Some(saved) = store.load().chat_tool_hops {
+            hops = saved;
+        }
+    }
+    if let Ok(env_raw) = std::env::var("COLAB_TOOL_HOPS") {
+        if let Some(parsed) = parse_hops_value_token(&env_raw) {
+            hops = parsed;
+        }
+    }
+    hops
+}
+
+fn save_tool_hops_setting(hops: usize) -> Result<PathBuf> {
+    let store = crate::state::SettingsStore::new()?;
+    let mut settings = store.load();
+    settings.chat_tool_hops = Some(hops);
+    store.save(&settings)?;
+    Ok(crate::state::default_colab_dir()?.join("settings.json"))
+}
+
+fn format_tool_hops_label(hops: usize) -> String {
+    if hops == 0 {
+        "unlimited".to_string()
+    } else {
+        hops.to_string()
+    }
+}
+
+fn parse_hops_slash_args(tail: &str) -> Result<(Option<usize>, bool)> {
+    let mut save = false;
+    let mut target: Option<usize> = None;
+    for tok in tail.split_whitespace() {
+        if tok.eq_ignore_ascii_case("--save") {
+            save = true;
+        } else if let Some(h) = parse_hops_value_token(tok) {
+            target = Some(h);
+        } else {
+            bail!("Usage: /hops [unlimited|<N>] [--save] (unexpected '{tok}')");
+        }
+    }
+    Ok((target, save))
 }
 
 fn parse_toggle_slash_args(tail: &str, usage: &str) -> Result<(Option<bool>, bool)> {
@@ -2779,13 +2835,18 @@ pub async fn run_chat_with_kernel_fallback(
             None
         };
 
+    if let Some(ref tx) = active_pad_transport {
+        let _ = crate::pad::ensure_ctl_script(tx).await;
+    }
     let (mut win_exec_enabled, mut emoji_enabled) = load_win_and_emoji_preferences();
+    let mut configured_tool_hops = load_tool_hops_preference();
     if let Ok(mut st) = shared_clip.lock() {
         st.pad_transport = active_pad_transport.clone();
         st.pad_auto_enabled = pad_auto_enabled && active_pad_transport.is_some();
         st.win_exec_enabled = win_exec_enabled;
         st.workspace_root = workspace_root.to_path_buf();
         st.emoji_enabled = emoji_enabled;
+        st.configured_tool_hops = configured_tool_hops;
     }
 
     if pad_autowarm_pref && opts.prompt.is_none() {
@@ -2887,7 +2948,7 @@ pub async fn run_chat_with_kernel_fallback(
          [colab] Mentions: Type @file, @folder, @gh:owner/repo, @crate:name, @docs:crate[::Item], @pypi:pkg, @npm:pkg, or @http(s)\n\
          [colab] Keys:     Enter=send | Shift+Enter / Alt+Enter / Ctrl+J / '\\'=newline | Ctrl+V=smart multi-line paste\n\
          [colab]           Alt+S=save transcript | Ctrl+A=copy draft | 2x Ctrl+A=copy all | Alt+C=copy code/reply | Ctrl+Shift+Del=clear | 2x Ctrl+C=exit\n\
-         [colab] Commands: /pad [help|status|use|add|clone|init|run|push|pull|auto|win], /win [on|off] [--save], /emoji [on|off] [--save], /ctx, /web [on|off] [--save], /sources, /note <S#> <0-3> [note], /think [on|hide|off] [--save], /history [n|all], /transcript [name], /resume [name], /endpoint [host:port], /retry, /save [--full] <path>, /pinned, /copy, /paste, /attach, /system, /clear, /exit\n",
+         [colab] Commands: /pad [help|status|use|add|clone|init|run|push|pull|auto|win], /win [on|off] [--save], /emoji [on|off] [--save], /hops [unlimited|<N>] [--save], /ctx, /web [on|off] [--save], /sources, /note <S#> <0-3> [note], /think [on|hide|off] [--save], /history [n|all], /transcript [name], /resume [name], /endpoint [host:port], /retry, /save [--full] <path>, /pinned, /copy, /paste, /attach, /system, /clear, /exit\n",
         thinking_mode.as_str(),
         if web_enabled { "on" } else { "off" },
         match (&active_pad_transport, pad_auto_enabled) {
@@ -3068,6 +3129,45 @@ pub async fn run_chat_with_kernel_fallback(
         } else {
             trimmed
         };
+
+        if trimmed.eq_ignore_ascii_case("/hops") || trimmed.starts_with("/hops ") {
+            let tail = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, t)| t.trim())
+                .unwrap_or("");
+            match parse_hops_slash_args(tail) {
+                Err(e) => eprintln!("[colab] {e}"),
+                Ok((None, false)) => {
+                    eprintln!(
+                        "[colab] Autonomous tool-hop limit: {} (use `/hops unlimited` or `/hops <N> [--save]`).",
+                        format_tool_hops_label(configured_tool_hops)
+                    );
+                }
+                Ok((maybe_val, save)) => {
+                    if let Some(v) = maybe_val {
+                        configured_tool_hops = v;
+                        if let Ok(mut st) = shared_clip.lock() {
+                            st.configured_tool_hops = configured_tool_hops;
+                        }
+                    }
+                    let label = format_tool_hops_label(configured_tool_hops);
+                    if save {
+                        match save_tool_hops_setting(configured_tool_hops) {
+                            Ok(p) => eprintln!(
+                                "[colab] Autonomous tool-hop limit -> '{label}' (saved to {}).",
+                                p.display()
+                            ),
+                            Err(e) => eprintln!("[colab] Failed saving tool-hop setting: {e}"),
+                        }
+                    } else {
+                        eprintln!(
+                            "[colab] Autonomous tool-hop limit -> '{label}' for this session (append `--save` to persist)."
+                        );
+                    }
+                }
+            }
+            continue;
+        }
 
         if trimmed.eq_ignore_ascii_case("/emoji")
             || trimmed.eq_ignore_ascii_case("/emojis")
@@ -3920,6 +4020,8 @@ pub async fn run_chat_with_kernel_fallback(
     Ok(())
 }
 
+const UNLIMITED_TOOL_HOPS: usize = usize::MAX / 2;
+#[allow(dead_code)]
 const MAX_WEB_TOOL_HOPS: usize = 6;
 
 #[derive(Default, Clone, Debug)]
@@ -3946,26 +4048,28 @@ async fn stream_completion(
         .map(|m| json!({ "role": m.role, "content": m.content }))
         .collect();
 
-    let (pad_runner, win_tools_enabled, local_ws_root, emoji_enabled) = match shared_state.lock() {
-        Ok(st) => {
-            let pr = if st.pad_auto_enabled {
-                st.pad_transport.clone()
-            } else {
-                None
-            };
-            (
-                pr,
-                st.win_exec_enabled,
-                if st.workspace_root.as_os_str().is_empty() {
-                    PathBuf::from(".")
+    let (pad_runner, win_tools_enabled, local_ws_root, emoji_enabled, configured_tool_hops) =
+        match shared_state.lock() {
+            Ok(st) => {
+                let pr = if st.pad_auto_enabled {
+                    st.pad_transport.clone()
                 } else {
-                    st.workspace_root.clone()
-                },
-                st.emoji_enabled,
-            )
-        }
-        Err(_) => (None, false, PathBuf::from("."), false),
-    };
+                    None
+                };
+                (
+                    pr,
+                    st.win_exec_enabled,
+                    if st.workspace_root.as_os_str().is_empty() {
+                        PathBuf::from(".")
+                    } else {
+                        st.workspace_root.clone()
+                    },
+                    st.emoji_enabled,
+                    st.configured_tool_hops,
+                )
+            }
+            Err(_) => (None, false, PathBuf::from("."), false, 0),
+        };
     let pad_tools_enabled = pad_runner.is_some();
 
     if web_enabled || pad_tools_enabled || win_tools_enabled || !emoji_enabled {
@@ -3980,10 +4084,10 @@ async fn stream_completion(
                     notes.push("Browser tools active (gh_view, web_read, web_search): call ONLY when external repos/packages/URLs (crate:<name>, docs:<crate>[::Item], pypi:<pkg>, npm:<pkg>) need verification; cite [S#] + SPDX license.");
                 }
                 if pad_tools_enabled {
-                    notes.push("Remote Colab Linux/CUDA scratchpad tools active (pad_write, pad_exec, pad_read in /content/scratch/work with prebuilt Rust/Cargo, Zig/zig-cc-win, GCC/CMake/NVCC, Node/npm, Python/uv, Git): batch shell inspection/build/test commands into single pad_exec calls, and pass windows_target=true on pad_exec when cross-compiling Rust/C to Windows x86_64 .exe.");
+                    notes.push("Remote Colab Linux/CUDA scratchpad tools active (pad_write, pad_exec, pad_read in /content/scratch/work with prebuilt Rust/Cargo, Zig/zig-cc-win/zig-cxx-win C+C++ Windows FFI shims, GCC/CMake/NVCC, Node/npm, Python/uv, Git): batch shell inspection/build/test commands into single pad_exec calls, and pass windows_target=true on pad_exec when cross-compiling Rust/C to Windows x86_64 .exe.");
                 }
                 if win_tools_enabled {
-                    notes.push("Local Windows host tool active (win_exec in .colab/pad): after cross-compiling a Windows .exe (or for native Windows commands), call win_exec with sync_from_pad=true to pull and run it directly on Windows by yourself.");
+                    notes.push("Local Windows host tool active (win_exec in .colab/pad): set sync_from_pad=true to pull & run cross-compiled Windows .exe binaries natively on Windows, and set sync_to_pad=true to push locally generated/edited files in .colab/pad back up to /content/scratch/work on Colab.");
                 }
                 if !emoji_enabled {
                     notes.push("Output plain text and Markdown without emojis.");
@@ -3999,7 +4103,7 @@ async fn stream_completion(
     let mut first_token_at: Option<Instant> = None;
     let mut printed_answer_prefix = false;
     let mut tools_supported_on_backend = web_enabled || pad_tools_enabled || win_tools_enabled;
-    let max_tool_hops = if pad_tools_enabled || win_tools_enabled { 12 } else { MAX_WEB_TOOL_HOPS };
+    let max_tool_hops = if configured_tool_hops == 0 { UNLIMITED_TOOL_HOPS } else { configured_tool_hops };
 
     let close_reasoning_ui = |active: &mut bool, mode: ThinkingMode, newline_after_on: bool| {
         if *active {
@@ -5042,5 +5146,9 @@ mod tests {
         assert!(ehits.iter().any(|p| p.replacement == "/emoji"));
         let (_, whits) = helper.complete("/wi", 3, &ctx).unwrap();
         assert!(whits.iter().any(|p| p.replacement == "/win"));
+        let (_, hhits) = helper.complete("/ho", 3, &ctx).unwrap();
+        assert!(hhits.iter().any(|p| p.replacement == "/hops"));
+        assert_eq!(parse_hops_slash_args("unlimited --save").unwrap(), (Some(0), true));
+        assert_eq!(parse_hops_slash_args("25").unwrap(), (Some(25), false));
     }
 }

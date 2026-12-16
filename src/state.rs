@@ -80,6 +80,8 @@ pub struct Settings {
     pub chat_win_exec: Option<bool>,
     #[serde(default)]
     pub chat_emoji: Option<bool>,
+    #[serde(default)]
+    pub chat_tool_hops: Option<usize>,
 }
 
 fn default_update_url() -> String {
@@ -111,6 +113,7 @@ impl Default for Settings {
             chat_pad_auto: None,
             chat_win_exec: None,
             chat_emoji: None,
+            chat_tool_hops: None,
         }
     }
 }

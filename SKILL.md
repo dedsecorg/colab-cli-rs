@@ -102,5 +102,6 @@ Use colab chat to talk to an OpenAI-compatible server (/health + /v1/chat/comple
 
 ### Local Windows Execution & Plain-Text Emoji Filter
 
-- /win [on|off] [--save] (or /pad win, env COLAB_WIN_EXEC=0|1): lets the model pull cross-compiled .exe artifacts and execute commands natively on the local host inside .colab/pad via win_exec (default: on on Windows, off elsewhere).
+- /win [on|off] [--save] (or /pad win, env COLAB_WIN_EXEC=0|1): lets the model pull cross-compiled .exe artifacts and execute commands natively on the local host inside .colab/pad via win_exec with bidirectional sync_from_pad / sync_to_pad sync and a 5-minute Colab runtime keepalive (COLAB_KEEPALIVE=0 to disable; win_exec default: on on Windows, off elsewhere).
 - /emoji [on|off] [--save] (env COLAB_EMOJI=0|1): strips emojis and pictographs across live SSE [thinking] / model> streams, clipboard copies, and saved transcripts (default: off / filtered).
+- /hops [unlimited|<N>] [--save] (env COLAB_TOOL_HOPS=unlimited|<N>): configures the per-turn autonomous tool-call round limit (default: unlimited; press Ctrl+C anytime to abort an active turn).
