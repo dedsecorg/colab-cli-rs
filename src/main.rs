@@ -166,6 +166,70 @@ enum PadAction {
     /// Wipe /content/scratch/work while keeping prebuilt toolchains warm
     Clean,
 }
+
+#[derive(Subcommand, Debug, Clone)]
+enum DevAction {
+    /// Inspect active Colab session, live scratchpad mux bridge, keepalive, and local .colab/pad binaries
+    Status {
+        #[arg(short = 's', long)]
+        session: Option<String>,
+        /// Emit machine-readable JSON output for coding agents and scripts
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a remote bash/toolchain command inside /content/scratch/work (agent-friendly raw or --json output)
+    #[command(trailing_var_arg = true)]
+    Exec {
+        #[arg(short = 's', long)]
+        session: Option<String>,
+        /// Emit machine-readable JSON output for coding agents and scripts
+        #[arg(long)]
+        json: bool,
+        /// Cross-compile for Windows x86_64 using zig-cc-win / zig-cxx-win / x86_64-pc-windows-gnu
+        #[arg(long = "win")]
+        windows_target: bool,
+        /// Automatically pull clean sources & built Windows .exe/.dll artifacts to .colab/pad on exit 0
+        #[arg(long = "pull")]
+        auto_pull: bool,
+        /// Optional relative subdirectory inside /content/scratch/work
+        #[arg(long)]
+        workdir: Option<String>,
+        /// Timeout in seconds (10..=1800)
+        #[arg(long, default_value_t = 180)]
+        timeout: u64,
+        #[arg(required = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Execute a local Windows command inside .colab/pad (or workspace root with --root) with optional bidirectional sync
+    #[command(trailing_var_arg = true)]
+    Win {
+        #[arg(short = 's', long)]
+        session: Option<String>,
+        /// Emit machine-readable JSON output for coding agents and scripts
+        #[arg(long)]
+        json: bool,
+        /// Pull clean sources and Windows .exe/.dll artifacts from Colab before executing
+        #[arg(long = "pull")]
+        pull_before: bool,
+        /// Push clean source/data files from .colab/pad up to Colab after executing
+        #[arg(long = "push")]
+        push_after: bool,
+        /// Execute relative to the repository workspace root instead of .colab/pad
+        #[arg(long = "root")]
+        root_mode: bool,
+        /// Optional relative subdirectory inside .colab/pad (or workspace root when --root is passed)
+        #[arg(long)]
+        workdir: Option<String>,
+        /// Optional relative subpath in /content/scratch/work to scope --pull / --push
+        #[arg(long = "sync-subpath")]
+        sync_subpath: Option<String>,
+        /// Timeout in seconds (10..=1800)
+        #[arg(long, default_value_t = 120)]
+        timeout: u64,
+        #[arg(required = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+}
 #[derive(Subcommand)]
 enum Commands {
     /// Create a new Colab session
@@ -191,6 +255,18 @@ enum Commands {
         identity: Option<String>,
         #[command(subcommand)]
         action: Option<PadAction>,
+    },
+    /// Developer Mode diagnostics & headless agent execution across Colab scratchpad and local Windows host
+    Dev {
+        #[arg(short = 's', long)]
+        session: Option<String>,
+        #[arg(short = 'i', long)]
+        identity: Option<String>,
+        /// Emit machine-readable JSON output for coding agents and scripts
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<DevAction>,
     },
     /// Stop a session (by name or endpoint ID/prefix), or all tracked and untracked sessions with --all
     Stop {
@@ -294,6 +370,14 @@ enum Commands {
             default_missing_value = "on"
         )]
         web: Option<String>,
+        /// Enable Developer Mode per-hop tool telemetry (`on` or `off`, env COLAB_DEV=0|1)
+        #[arg(
+            long,
+            value_parser = ["on", "off"],
+            num_args = 0..=1,
+            default_missing_value = "on"
+        )]
+        dev: Option<String>,
     },
     /// Connect to a Colab runtime via SSH (or run as OpenSSH ProxyCommand)
     #[command(trailing_var_arg = true)]
@@ -910,6 +994,18 @@ fn resolve_use_public_api(
 }
 
 fn main() -> Result<()> {
+    let handle = std::thread::Builder::new()
+        .name("colab-main".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(real_main)
+        .context("failed to spawn colab main thread")?;
+    match handle.join() {
+        Ok(res) => res,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+fn real_main() -> Result<()> {
     let cli = Cli::parse();
     if cli.public_api && cli.no_public_api {
         eprintln!("error: --public-api cannot be used with --no-public-api");
@@ -951,7 +1047,7 @@ fn main() -> Result<()> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(run_async(cli, use_public_api))
+        .block_on(Box::pin(run_async(cli, use_public_api)))
 }
 
 async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
@@ -1207,6 +1303,277 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
             };
 
             pad::execute_pad_repl_command(&repl_cmd, &transport, &workspace_root).await?;
+        }
+
+        Commands::Dev {
+            session,
+            identity,
+            json: json_out,
+            action,
+        } => {
+            let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let build_dev_transport = |s: &SessionState| {
+                let http_cl = ctx.http.clone();
+                let id_cl = identity.clone();
+                let auth_p = ctx.auth_provider;
+                let cfg_ov = ctx.config_override.clone();
+                let s_cl = s.clone();
+                async move {
+                    let kernel_params = pad::KernelFallbackParams {
+                        http: http_cl.clone(),
+                        url: s_cl.url.clone(),
+                        token: s_cl.token.clone(),
+                        kernel_id: std::sync::Arc::new(std::sync::Mutex::new(s_cl.kernel_id.clone())),
+                        session_id: s_cl.session_id.clone(),
+                    };
+                    if let Some(bridge) = pad::try_connect_existing_bridge(&http_cl, &s_cl.name).await {
+                        bridge
+                    } else if which::which("ssh").is_ok() && ssh::resolve_pubkey(id_cl.as_deref()).is_ok() {
+                        match ssh::build_proxy_command_line(
+                            &s_cl.name,
+                            id_cl.as_deref(),
+                            "cmd",
+                            auth_p,
+                            cfg_ov.as_deref(),
+                        ) {
+                            Ok(proxy_cmd) => pad::PadTransport::Ssh {
+                                session_name: s_cl.name.clone(),
+                                proxy_cmd,
+                                identity: id_cl,
+                                kernel_fallback: Some(kernel_params),
+                            },
+                            Err(_) => pad::PadTransport::Kernel {
+                                session_name: s_cl.name.clone(),
+                                params: kernel_params,
+                            },
+                        }
+                    } else {
+                        pad::PadTransport::Kernel {
+                            session_name: s_cl.name.clone(),
+                            params: kernel_params,
+                        }
+                    }
+                }
+            };
+
+            match action.unwrap_or(DevAction::Status {
+                session: None,
+                json: false,
+            }) {
+                DevAction::Status {
+                    session: sub_session,
+                    json: sub_json,
+                } => {
+                    let json_out = json_out || sub_json;
+                    let session = session.or(sub_session);
+                    let local_sessions = ctx.store.list();
+                    let active_name = session.clone().or_else(|| {
+                        if local_sessions.len() == 1 {
+                            local_sessions.keys().next().cloned()
+                        } else {
+                            None
+                        }
+                    });
+                    let bridge_info = match active_name.as_deref() {
+                        Some(sn) => pad::probe_bridge_descriptor(&ctx.http, sn).await,
+                        None => json!({ "present": false, "healthy": false }),
+                    };
+                    let settings = ctx.settings_store.load();
+                    let (pad_path, pad_exists, pad_files, pad_bytes, pad_bins) =
+                        pad::inspect_local_pad_sandbox(&workspace_root);
+                    let ssh_ready =
+                        which::which("ssh").is_ok() && ssh::resolve_pubkey(identity.as_deref()).is_ok();
+                    if json_out {
+                        let doc = json!({
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "workspace_root": workspace_root.to_string_lossy(),
+                            "active_session": active_name,
+                            "tracked_sessions": local_sessions.keys().collect::<Vec<_>>(),
+                            "bridge": bridge_info,
+                            "ssh_ready": ssh_ready,
+                            "keepalive_enabled": pad::is_runtime_keepalive_enabled(),
+                            "dev_mode_saved": settings.chat_dev_mode.unwrap_or(false),
+                            "dev_root_saved": settings.chat_dev_root.unwrap_or(false),
+                            "local_pad": {
+                                "path": pad_path.to_string_lossy(),
+                                "exists": pad_exists,
+                                "files": pad_files,
+                                "bytes": pad_bytes,
+                                "windows_binaries": pad_bins,
+                            }
+                        });
+                        println!("{}", serde_json::to_string_pretty(&doc)?);
+                    } else {
+                        println!(
+                            "[dev] colab v{} | workspace: {}",
+                            env!("CARGO_PKG_VERSION"),
+                            workspace_root.display()
+                        );
+                        println!(
+                            "  session: {} (tracked: {}) | mux bridge healthy: {} | ssh ready: {} | keepalive: {}",
+                            active_name.as_deref().unwrap_or("none"),
+                            local_sessions.len(),
+                            bridge_info["healthy"].as_bool().unwrap_or(false),
+                            ssh_ready,
+                            if pad::is_runtime_keepalive_enabled() { "on" } else { "off" }
+                        );
+                        println!(
+                            "  settings: chat_dev_mode={} | chat_dev_root={}",
+                            settings.chat_dev_mode.unwrap_or(false),
+                            settings.chat_dev_root.unwrap_or(false)
+                        );
+                        println!(
+                            "  local .colab/pad: exists={} | files={} ({} B) | win binaries={}",
+                            pad_exists,
+                            pad_files,
+                            pad_bytes,
+                            if pad_bins.is_empty() {
+                                "none".to_string()
+                            } else {
+                                pad_bins.join(", ")
+                            }
+                        );
+                    }
+                }
+                DevAction::Exec {
+                    session: sub_session,
+                    json: sub_json,
+                    windows_target,
+                    auto_pull,
+                    workdir,
+                    timeout,
+                    command,
+                } => {
+                    let json_out = json_out || sub_json;
+                    let session = session.or(sub_session);
+                    let t0 = std::time::Instant::now();
+                    let name = ctx.resolve_session_name(session.as_deref()).await?;
+                    let Some(s) = ctx.get_fresh_session(&name, false).await? else {
+                        eprintln!("[colab] Session '{name}' not found.");
+                        std::process::exit(1);
+                    };
+                    let transport = build_dev_transport(&s).await;
+                    let tx_kind = transport.kind_label();
+                    let _ = pad::ensure_ctl_script(&transport).await;
+                    let cmd_joined = command.join(" ");
+                    let sh = pad::build_pad_run_shell_cmd(
+                        &cmd_joined,
+                        workdir.as_deref(),
+                        windows_target,
+                    )?;
+                    let clamped_t = pad::clamp_tool_timeout_secs(Some(timeout), pad::DEFAULT_PAD_EXEC_TIMEOUT_SECS);
+                    let res = transport.exec_bash_captured(&sh, None, clamped_t).await?;
+                    let mut pulled_files = 0usize;
+                    let mut pulled_bytes = 0u64;
+                    if res.code == 0 && auto_pull {
+                        let (cnt, bytes, _) = pad::pull_files_from_pad(
+                            &transport,
+                            &workspace_root,
+                            workdir.as_deref(),
+                            None,
+                        )
+                        .await?;
+                        pulled_files = cnt;
+                        pulled_bytes = bytes;
+                    }
+                    if json_out {
+                        let doc = json!({
+                            "session": s.name,
+                            "transport": tx_kind,
+                            "windows_target": windows_target,
+                            "exit_code": res.code,
+                            "elapsed_ms": t0.elapsed().as_millis() as u64,
+                            "pulled_files": pulled_files,
+                            "pulled_bytes": pulled_bytes,
+                            "stdout": res.stdout,
+                            "stderr": res.stderr,
+                        });
+                        println!("{}", serde_json::to_string_pretty(&doc)?);
+                    } else {
+                        if !res.stdout.is_empty() {
+                            print!("{}", res.stdout);
+                            if !res.stdout.ends_with('\n') {
+                                println!();
+                            }
+                        }
+                        if !res.stderr.is_empty() {
+                            eprint!("{}", res.stderr);
+                            if !res.stderr.ends_with('\n') {
+                                eprintln!();
+                            }
+                        }
+                        if auto_pull && res.code == 0 {
+                            eprintln!(
+                                "[dev] Pulled {pulled_files} file(s) ({pulled_bytes} B) via {tx_kind} in {}ms.",
+                                t0.elapsed().as_millis()
+                            );
+                        }
+                    }
+                    if res.code != 0 {
+                        std::process::exit(res.code);
+                    }
+                }
+                DevAction::Win {
+                    session: sub_session,
+                    json: sub_json,
+                    pull_before,
+                    push_after,
+                    root_mode,
+                    workdir,
+                    sync_subpath,
+                    timeout,
+                    command,
+                } => {
+                    let json_out = json_out || sub_json;
+                    let session = session.or(sub_session);
+                    let t0 = std::time::Instant::now();
+                    let maybe_tx = if pull_before || push_after {
+                        let name = ctx.resolve_session_name(session.as_deref()).await?;
+                        let Some(s) = ctx.get_fresh_session(&name, false).await? else {
+                            eprintln!("[colab] Session '{name}' not found.");
+                            std::process::exit(1);
+                        };
+                        Some(build_dev_transport(&s).await)
+                    } else {
+                        None
+                    };
+                    let cmd_joined = command.join(" ");
+                    let payload = json!({
+                        "command": cmd_joined,
+                        "workdir": workdir,
+                        "root": root_mode,
+                        "sync_from_pad": pull_before,
+                        "sync_to_pad": push_after,
+                        "sync_subpath": sync_subpath,
+                        "timeout_secs": timeout,
+                    })
+                    .to_string();
+                    let (report, summary) = pad::execute_win_tool_with_options(
+                        maybe_tx.as_ref(),
+                        &workspace_root,
+                        &payload,
+                        timeout,
+                        root_mode,
+                    )
+                    .await;
+                    let ok = summary.contains("exit 0");
+                    if json_out {
+                        let doc = json!({
+                            "ok": ok,
+                            "root_mode": root_mode,
+                            "summary": summary,
+                            "elapsed_ms": t0.elapsed().as_millis() as u64,
+                            "report": report,
+                        });
+                        println!("{}", serde_json::to_string_pretty(&doc)?);
+                    } else {
+                        println!("[dev] {summary}\n{report}");
+                    }
+                    if !ok {
+                        std::process::exit(1);
+                    }
+                }
+            }
         }
 
         Commands::Sessions => {
@@ -2396,6 +2763,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
             endpoint,
             think,
             web,
+            dev,
         } => {
             let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
@@ -2461,6 +2829,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                     endpoint,
                     think,
                     web,
+                    dev,
                 },
                 chosen.as_deref(),
                 ctx.auth_provider,
@@ -2473,7 +2842,12 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                     match (ka_session.as_deref(), ka_fb.as_ref()) {
                         (Some(sn), Some(fb)) => {
                             let seed_url = fb.url.clone();
-                            let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
+                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                            if let Ok(Some(fresh)) = ctx.get_fresh_session(sn, true).await {
+                                pad::update_live_session_creds(sn, &seed_url, &fresh.url, &fresh.token);
+                            }
+                            let _ = pad::touch_runtime_keepalive(sn, fb).await;
+                            let mut tick = tokio::time::interval(std::time::Duration::from_secs(240));
                             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                             let _ = tick.tick().await;
                             loop {
@@ -2703,5 +3077,25 @@ mod flag_tests {
 
         assert!(Cli::try_parse_from(["colab", "pad", "use", "zig@latest", "rust@1.85.0"]).is_ok());
         assert!(Cli::try_parse_from(["colab", "pad", "add", "crate:rayon", "npm:zod"]).is_ok());
+        assert!(Cli::try_parse_from(["colab", "chat", "--dev", "-p", "ping"]).is_ok());
+        assert!(Cli::try_parse_from(["colab", "dev", "--json", "status"]).is_ok());
+        assert!(Cli::try_parse_from(["colab", "dev", "status", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["colab", "dev", "status", "-s", "coder-lab", "--json"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "colab", "dev", "-s", "coder-lab", "--json", "exec", "--win", "--pull", "cargo", "build", "--release"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "colab", "dev", "exec", "-s", "coder-lab", "--json", "--win", "--pull", "cargo", "build", "--release"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "colab", "dev", "--json", "win", "--root", "cargo", "check"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "colab", "dev", "win", "--json", "--root", "cargo", "check"
+        ])
+        .is_ok());
     }
 }

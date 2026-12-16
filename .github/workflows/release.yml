@@ -41,16 +41,19 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Documentation command failed: $command" }
           }
 
-      - name: Package release archive and SHA256 checksum
+      - name: Package release archive, SHA256 checksums, and WinGet manifests
         shell: pwsh
         run: |
           $archiveLabel = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:RELEASE_TAG } else { $env:GITHUB_SHA.Substring(0, 12) }
           if ($archiveLabel -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw 'Unsupported release tag' }
-          New-Item -ItemType Directory -Force dist/package | Out-Null
+          New-Item -ItemType Directory -Force dist/package, dist/winget | Out-Null
           Copy-Item target/release/colab.exe, LICENSE, NOTICE, README.md, SKILL.md -Destination dist/package
-          Compress-Archive -Path 'dist/package/*' -DestinationPath "dist/colab-windows-x86_64-$archiveLabel.zip"
+          $zipPath = "dist/colab-windows-x86_64-$archiveLabel.zip"
+          Compress-Archive -Path 'dist/package/*' -DestinationPath $zipPath -Force
           $hash = (Get-FileHash 'dist/package/colab.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  colab.exe" | Set-Content -Encoding ascii dist/colab.exe.sha256
+          $pkgVersion = if ($archiveLabel.StartsWith('v')) { $archiveLabel.Substring(1) } else { '0.5.3' }
+          & ./packaging/update-manifests.ps1 -Version $pkgVersion -ZipPath $zipPath -OutDir dist/winget
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -60,6 +63,7 @@ jobs:
             dist/package/colab.exe
             dist/colab.exe.sha256
             dist/*.zip
+            dist/winget/*.yaml
           if-no-files-found: error
 
       - name: Publish GitHub Release
@@ -71,3 +75,21 @@ jobs:
             dist/package/colab.exe
             dist/colab.exe.sha256
             dist/*.zip
+            dist/winget/*.yaml
+
+  publish-winget:
+    name: Submit to microsoft/winget-pkgs
+    needs: build-windows
+    if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_WINGET_PUBLISH != 'false'
+    runs-on: windows-latest
+    env:
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+    steps:
+      - name: Submit WinGet package update (when WINGET_TOKEN secret is configured)
+        if: env.WINGET_TOKEN != ''
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: DedsecOrg.ColabCli
+          version: ${{ github.ref_name }}
+          installers-regex: '^colab-windows-x86_64-.*\.zip$'
+          token: ${{ secrets.WINGET_TOKEN }}

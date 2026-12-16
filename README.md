@@ -10,7 +10,13 @@ Run Python on Google Colab, move files, and connect over SSH from PowerShell. Th
 
 ## Get started
 
-Put `colab.exe` in a folder on your `PATH`, such as `$env:USERPROFILE\.local\bin`. If you’re running it directly from the download folder, use `.\colab.exe` in place of `colab`.
+Install via **WinGet** (recommended — places `colab` on your `PATH` automatically), or download `colab.exe` and place it in a folder on your `PATH` such as `$env:USERPROFILE\.local\bin`:
+
+```powershell
+winget install DedsecOrg.ColabCli
+```
+
+If you’re running `colab.exe` directly from a download folder, use `.\colab.exe` in place of `colab`.
 
 ```powershell
 colab version
@@ -152,3 +158,16 @@ colab pad run --win --pull cargo build --release
 - /win [on|off] [--save] (or /pad win, env COLAB_WIN_EXEC=0|1): lets the model pull cross-compiled .exe artifacts and execute commands natively on the local host inside .colab/pad via win_exec with bidirectional sync_from_pad / sync_to_pad sync and a 5-minute Colab runtime keepalive (COLAB_KEEPALIVE=0 to disable; win_exec default: on on Windows, off elsewhere).
 - /emoji [on|off] [--save] (env COLAB_EMOJI=0|1): strips emojis and pictographs across live SSE [thinking] / model> streams, clipboard copies, and saved transcripts (default: off / filtered).
 - /hops [unlimited|<N>] [--save] (env COLAB_TOOL_HOPS=unlimited|<N>): configures the per-turn autonomous tool-call round limit (default: unlimited; press Ctrl+C anytime to abort an active turn).
+- **Multi-command chat batching & /win suite**: paste multi-line slash/prompt sequences together, chain slash commands on one line with ; or && (/transcript t1; /clear; /resume t1), separate arbitrary commands/prompts with ;;, and run local .colab/pad tasks via /win [status|on|off|run|pull|push|timeout]. Cross-compiled Windows .dll (cdylib / -shared) and .exe artifacts sync automatically.
+
+### Developer Mode (`colab dev` & `/dev`)
+
+Inspect live multiplexed bridge state, emit per-hop tool latency telemetry inside `colab chat --dev`, or drive headless Linux/CUDA builds and local Windows execution with `--json` output for coding agents:
+
+```powershell
+colab dev status --json
+colab dev -s my-gpu --json exec --win --pull cargo build --release
+colab dev --json win --root cargo test
+```
+
+Inside `colab chat`, run `/dev [status|on|off]` (`--save` or `$env:COLAB_DEV='1'`) for per-hop transport/timing logs, or `/dev root [on|off]` (`--save` or `$env:COLAB_DEV_ROOT='1'`) to permit `win_exec(root=true)` and `/win run --root` against the repository workspace root.

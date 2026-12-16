@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
+
+PackageIdentifier: DedsecOrg.ColabCli
+PackageVersion: 0.5.3
+InstallerLocale: en-US
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: colab.exe
+    PortableCommandAlias: colab
+UpgradeBehavior: install
+Commands:
+  - colab
+ReleaseDate: 2026-12-16
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/dedsecorg/colab-cli-rs/releases/download/v0.5.3/colab-windows-x86_64-v0.5.3.zip
+    InstallerSha256: 624354D707219E410C256F3EF878E91C7EF4C286EF6D05208022E76F5E99E3C8
+ManifestType: installer
+ManifestVersion: 1.10.0

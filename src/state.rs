@@ -82,6 +82,12 @@ pub struct Settings {
     pub chat_emoji: Option<bool>,
     #[serde(default)]
     pub chat_tool_hops: Option<usize>,
+    #[serde(default)]
+    pub chat_win_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_dev_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_dev_root: Option<bool>,
 }
 
 fn default_update_url() -> String {
@@ -114,6 +120,9 @@ impl Default for Settings {
             chat_win_exec: None,
             chat_emoji: None,
             chat_tool_hops: None,
+            chat_win_timeout_secs: None,
+            chat_dev_mode: None,
+            chat_dev_root: None,
         }
     }
 }

@@ -77,6 +77,9 @@ struct SharedClipboardState {
     win_exec_enabled: bool,
     emoji_enabled: bool,
     configured_tool_hops: usize,
+    win_timeout_secs: u64,
+    dev_mode_enabled: bool,
+    dev_root_enabled: bool,
 }
 
 impl SharedClipboardState {
@@ -662,12 +665,21 @@ impl Completer for ChatHelper {
                 "/copy prompt",
                 "/copy reply",
                 "/ctx",
+                "/dev",
+                "/dev help",
+                "/dev off",
+                "/dev on",
+                "/dev root",
+                "/dev root off",
+                "/dev root on",
+                "/dev status",
                 "/endpoint ",
                 "/exit",
                 "/history",
                 "/emoji",
                 "/emoji off",
                 "/emoji on",
+                "/help",
                 "/hops",
                 "/hops unlimited",
                 "/note ",
@@ -691,8 +703,14 @@ impl Completer for ChatHelper {
                 "/pad win on",
                 "/paste",
                 "/win",
+                "/win help",
                 "/win off",
                 "/win on",
+                "/win pull",
+                "/win push",
+                "/win run ",
+                "/win status",
+                "/win timeout ",
                 "/pinned",
                 "/resume ",
                 "/retry",
@@ -1500,6 +1518,82 @@ fn load_win_and_emoji_preferences() -> (bool, bool) {
     (win_pref, emoji_pref)
 }
 
+fn load_win_timeout_preference() -> u64 {
+    let mut secs = crate::pad::DEFAULT_WIN_EXEC_TIMEOUT_SECS;
+    if let Ok(store) = crate::state::SettingsStore::new() {
+        if let Some(saved) = store.load().chat_win_timeout_secs {
+            secs = crate::pad::clamp_tool_timeout_secs(Some(saved), secs);
+        }
+    }
+    if let Ok(env_raw) = std::env::var("COLAB_WIN_TIMEOUT") {
+        if let Ok(parsed) = env_raw.trim().parse::<u64>() {
+            secs = crate::pad::clamp_tool_timeout_secs(Some(parsed), secs);
+        }
+    }
+    secs
+}
+
+fn save_win_timeout_setting(secs: u64) -> Result<PathBuf> {
+    let store = crate::state::SettingsStore::new()?;
+    let mut settings = store.load();
+    settings.chat_win_timeout_secs = Some(secs);
+    store.save(&settings)?;
+    Ok(crate::state::default_colab_dir()?.join("settings.json"))
+}
+
+fn load_dev_preferences(cli_dev: Option<&str>) -> (bool, bool) {
+    let mut dev_mode = false;
+    let mut dev_root = false;
+    if let Ok(store) = crate::state::SettingsStore::new() {
+        let s = store.load();
+        if let Some(d) = s.chat_dev_mode {
+            dev_mode = d;
+        }
+        if let Some(r) = s.chat_dev_root {
+            dev_root = r;
+        }
+    }
+    if let Some(env_d) = parse_env_bool("COLAB_DEV") {
+        dev_mode = env_d;
+    }
+    if let Some(env_r) = parse_env_bool("COLAB_DEV_ROOT") {
+        dev_root = env_r;
+    }
+    if let Some(flag) = cli_dev.and_then(parse_web_mode_flag) {
+        dev_mode = flag;
+    }
+    (dev_mode, dev_root)
+}
+
+fn save_dev_mode_setting(enabled: bool) -> Result<PathBuf> {
+    let store = crate::state::SettingsStore::new()?;
+    let mut settings = store.load();
+    settings.chat_dev_mode = Some(enabled);
+    store.save(&settings)?;
+    Ok(crate::state::default_colab_dir()?.join("settings.json"))
+}
+
+fn save_dev_root_setting(enabled: bool) -> Result<PathBuf> {
+    let store = crate::state::SettingsStore::new()?;
+    let mut settings = store.load();
+    settings.chat_dev_root = Some(enabled);
+    store.save(&settings)?;
+    Ok(crate::state::default_colab_dir()?.join("settings.json"))
+}
+
+fn format_chat_help_overview() -> &'static str {
+    "[colab] Interactive Chat Commands & Multi-Command Chaining:\n\
+     \x20 Multi-cmd:  Paste multiple slash/prompt lines together, chain slash commands with `;` or `&&`\n\
+     \x20             (e.g. `/transcript t1; /clear; /resume t1`), or separate any commands/prompts with `;;`.\n\
+     \x20 Scratchpad: /pad [help|status|use|add|clone|init|run|push|pull|auto|win]\n\
+     \x20 Windows:    /win [help|status|on|off|run|pull|push|timeout] (local .colab/pad sandbox; `--root` for repo root)\n\
+     \x20 Dev Mode:   /dev [help|status|on|off|root] [--save] (per-hop tool telemetry & workspace-root `win_exec`)\n\
+     \x20 Agent/Out:  /hops [unlimited|<N>] [--save], /emoji [on|off] [--save], /think [on|hide|off] [--save]\n\
+     \x20 Web/Cite:   /web [on|off] [--save], /sources, /note <S#> <0-3> [note]\n\
+     \x20 Session:    /ctx, /history [n|all], /transcript [name], /resume [name], /save [--full] <path>\n\
+     \x20             /endpoint [host:port], /retry, /pinned, /copy, /paste, /attach, /system, /clear, /exit"
+}
+
 fn save_win_exec_setting(enabled: bool) -> Result<PathBuf> {
     let store = crate::state::SettingsStore::new()?;
     let mut settings = store.load();
@@ -1606,6 +1700,15 @@ fn build_combined_tool_definitions_all(
     include_pad: bool,
     include_win: bool,
 ) -> Option<Value> {
+    build_combined_tool_definitions_ext(include_web, include_pad, include_win, false)
+}
+
+fn build_combined_tool_definitions_ext(
+    include_web: bool,
+    include_pad: bool,
+    include_win: bool,
+    allow_win_root: bool,
+) -> Option<Value> {
     let mut arr = Vec::new();
     if include_web {
         if let Some(w) = crate::browse::web_tool_definitions().as_array() {
@@ -1618,7 +1721,7 @@ fn build_combined_tool_definitions_all(
         }
     }
     if include_win {
-        if let Some(win) = crate::pad::win_tool_definitions().as_array() {
+        if let Some(win) = crate::pad::win_tool_definitions_for_mode(allow_win_root).as_array() {
             arr.extend(win.iter().cloned());
         }
     }
@@ -1676,6 +1779,28 @@ fn build_completion_wire_body_with_tools(
     include_pad_tools: bool,
     include_win_tools: bool,
 ) -> Value {
+    build_completion_wire_body_with_tools_ext(
+        wire_messages,
+        max_tokens,
+        temperature,
+        thinking_mode,
+        include_web_tools,
+        include_pad_tools,
+        include_win_tools,
+        false,
+    )
+}
+
+fn build_completion_wire_body_with_tools_ext(
+    wire_messages: &[Value],
+    max_tokens: i64,
+    temperature: f64,
+    thinking_mode: ThinkingMode,
+    include_web_tools: bool,
+    include_pad_tools: bool,
+    include_win_tools: bool,
+    allow_win_root: bool,
+) -> Value {
     let mut body = json!({
         "messages": wire_messages,
         "stream": true,
@@ -1689,9 +1814,12 @@ fn build_completion_wire_body_with_tools(
         body["chat_template_kwargs"] = json!({ "enable_thinking": false });
         body["reasoning_budget"] = json!(0);
     }
-    if let Some(tools) =
-        build_combined_tool_definitions_all(include_web_tools, include_pad_tools, include_win_tools)
-    {
+    if let Some(tools) = build_combined_tool_definitions_ext(
+        include_web_tools,
+        include_pad_tools,
+        include_win_tools,
+        allow_win_root,
+    ) {
         body["tools"] = tools;
     }
     body
@@ -1726,6 +1854,7 @@ pub struct ChatOptions {
     pub endpoint: Option<String>,
     pub think: Option<String>,
     pub web: Option<String>,
+    pub dev: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2839,7 +2968,9 @@ pub async fn run_chat_with_kernel_fallback(
         let _ = crate::pad::ensure_ctl_script(tx).await;
     }
     let (mut win_exec_enabled, mut emoji_enabled) = load_win_and_emoji_preferences();
+    let (mut dev_mode_enabled, mut dev_root_enabled) = load_dev_preferences(opts.dev.as_deref());
     let mut configured_tool_hops = load_tool_hops_preference();
+    let mut win_timeout_secs = load_win_timeout_preference();
     if let Ok(mut st) = shared_clip.lock() {
         st.pad_transport = active_pad_transport.clone();
         st.pad_auto_enabled = pad_auto_enabled && active_pad_transport.is_some();
@@ -2847,6 +2978,9 @@ pub async fn run_chat_with_kernel_fallback(
         st.workspace_root = workspace_root.to_path_buf();
         st.emoji_enabled = emoji_enabled;
         st.configured_tool_hops = configured_tool_hops;
+        st.win_timeout_secs = win_timeout_secs;
+        st.dev_mode_enabled = dev_mode_enabled;
+        st.dev_root_enabled = dev_root_enabled;
     }
 
     if pad_autowarm_pref && opts.prompt.is_none() {
@@ -2943,12 +3077,12 @@ pub async fn run_chat_with_kernel_fallback(
     }
 
     eprintln!(
-        "[colab] Interactive LLM Chat (100% in-RAM history | thinking: {} | web: {} | pad: {} | win: {} | emoji: {}).\n\
+        "[colab] Interactive LLM Chat (100% in-RAM history | thinking: {} | web: {} | pad: {} | win: {} | dev: {} | emoji: {}).\n\
          [colab] Context:  Max window: {} | Pinned prefix dir: {}\n\
          [colab] Mentions: Type @file, @folder, @gh:owner/repo, @crate:name, @docs:crate[::Item], @pypi:pkg, @npm:pkg, or @http(s)\n\
          [colab] Keys:     Enter=send | Shift+Enter / Alt+Enter / Ctrl+J / '\\'=newline | Ctrl+V=smart multi-line paste\n\
          [colab]           Alt+S=save transcript | Ctrl+A=copy draft | 2x Ctrl+A=copy all | Alt+C=copy code/reply | Ctrl+Shift+Del=clear | 2x Ctrl+C=exit\n\
-         [colab] Commands: /pad [help|status|use|add|clone|init|run|push|pull|auto|win], /win [on|off] [--save], /emoji [on|off] [--save], /hops [unlimited|<N>] [--save], /ctx, /web [on|off] [--save], /sources, /note <S#> <0-3> [note], /think [on|hide|off] [--save], /history [n|all], /transcript [name], /resume [name], /endpoint [host:port], /retry, /save [--full] <path>, /pinned, /copy, /paste, /attach, /system, /clear, /exit\n",
+         [colab] Commands: /pad [help|status|use|add|clone|init|run|push|pull|auto|win], /win [status|on|off|run|pull|push|timeout], /dev [status|on|off|root], /emoji [on|off], /hops [unlimited|<N>], /help, /ctx, /web [on|off] [--save], /sources, /note <S#> <0-3> [note], /think [on|hide|off] [--save], /history [n|all], /transcript [name], /resume [name], /endpoint [host:port], /retry, /save [--full] <path>, /pinned, /copy, /paste, /attach, /system, /clear, /exit (chain with ;, &&, ;;, or multi-line paste)\n",
         thinking_mode.as_str(),
         if web_enabled { "on" } else { "off" },
         match (&active_pad_transport, pad_auto_enabled) {
@@ -2961,6 +3095,12 @@ pub async fn run_chat_with_kernel_fallback(
             (None, _) => "offline",
         },
         if win_exec_enabled { "on" } else { "off" },
+        match (dev_mode_enabled, dev_root_enabled) {
+            (true, true) => "on+root",
+            (true, false) => "on",
+            (false, true) => "root",
+            (false, false) => "off",
+        },
         if emoji_enabled { "on" } else { "off" },
         server_max_ctx
             .map(|m| format!("{} tokens", format_u64_commas(m)))
@@ -3203,14 +3343,31 @@ pub async fn run_chat_with_kernel_fallback(
             continue;
         }
 
-        if trimmed.eq_ignore_ascii_case("/win") || trimmed.starts_with("/win ") {
-            let tail = trimmed
-                .split_once(char::is_whitespace)
-                .map(|(_, t)| t.trim())
-                .unwrap_or("");
-            match parse_toggle_slash_args(tail, "/win [on|off] [--save]") {
-                Err(e) => eprintln!("[win] {e}"),
-                Ok((enable, save)) => {
+        if trimmed.eq_ignore_ascii_case("/help") || trimmed == "/?" {
+            eprintln!("{}", format_chat_help_overview());
+            continue;
+        }
+
+        if let Some(win_parsed) = crate::pad::WinReplCommand::parse(trimmed) {
+            match win_parsed {
+                Err(e) => {
+                    eprintln!("[win] {e}");
+                    pending_pasted_lines.clear();
+                }
+                Ok(crate::pad::WinReplCommand::Help) => {
+                    eprintln!("{}", crate::pad::format_win_help());
+                }
+                Ok(crate::pad::WinReplCommand::Status) => {
+                    eprintln!(
+                        "{}",
+                        crate::pad::format_local_win_status(
+                            workspace_root,
+                            win_exec_enabled,
+                            win_timeout_secs
+                        )
+                    );
+                }
+                Ok(crate::pad::WinReplCommand::Toggle { enable, save }) => {
                     win_exec_enabled = enable.unwrap_or(!win_exec_enabled);
                     if let Ok(mut st) = shared_clip.lock() {
                         st.win_exec_enabled = win_exec_enabled;
@@ -3228,6 +3385,214 @@ pub async fn run_chat_with_kernel_fallback(
                         eprintln!(
                             "[win] Autonomous local Windows execution (.colab/pad) -> '{}' for this session (append `--save` to persist).",
                             if win_exec_enabled { "on" } else { "off" }
+                        );
+                    }
+                }
+                Ok(crate::pad::WinReplCommand::Timeout { secs, save }) => {
+                    if let Some(s) = secs {
+                        win_timeout_secs = s;
+                        if let Ok(mut st) = shared_clip.lock() {
+                            st.win_timeout_secs = win_timeout_secs;
+                        }
+                    }
+                    if save {
+                        match save_win_timeout_setting(win_timeout_secs) {
+                            Ok(p) => eprintln!(
+                                "[win] Default win_exec timeout -> {}s (saved to {}).",
+                                win_timeout_secs,
+                                p.display()
+                            ),
+                            Err(e) => eprintln!("[win] Failed saving win timeout: {e}"),
+                        }
+                    } else if secs.is_some() {
+                        eprintln!(
+                            "[win] Default win_exec timeout -> {}s for this session (append `--save` to persist).",
+                            win_timeout_secs
+                        );
+                    } else {
+                        eprintln!(
+                            "[win] Current win_exec timeout: {}s (use `/win timeout <10..1800> [--save]`).",
+                            win_timeout_secs
+                        );
+                    }
+                }
+                Ok(crate::pad::WinReplCommand::Pull {
+                    remote_sub,
+                    local_dst,
+                }) => {
+                    if let Some(ref tx) = active_pad_transport {
+                        match crate::pad::pull_files_from_pad(
+                            tx,
+                            workspace_root,
+                            remote_sub.as_deref(),
+                            local_dst.as_deref(),
+                        )
+                        .await
+                        {
+                            Ok((cnt, bytes, dst)) => eprintln!(
+                                "[win] Pulled {cnt} file(s) ({bytes} bytes) -> '{}'.",
+                                dst.display()
+                            ),
+                            Err(e) => {
+                                eprintln!("[win] Pull failed: {e}");
+                                pending_pasted_lines.clear();
+                            }
+                        }
+                    } else {
+                        eprintln!("[win] Remote scratchpad transport is offline; cannot pull.");
+                        pending_pasted_lines.clear();
+                    }
+                }
+                Ok(crate::pad::WinReplCommand::Push { sub }) => {
+                    if let Some(ref tx) = active_pad_transport {
+                        let base_pad = workspace_root.join(".colab").join("pad");
+                        let scan_dir = match sub.as_deref() {
+                            Some(raw_s) => match crate::pad::validate_safe_rel_path(raw_s) {
+                                Ok(clean) if !clean.is_empty() => {
+                                    base_pad.join(clean.replace('/', std::path::MAIN_SEPARATOR_STR))
+                                }
+                                Ok(_) => base_pad.clone(),
+                                Err(e) => {
+                                    eprintln!("[win] Invalid subpath: {e}");
+                                    pending_pasted_lines.clear();
+                                    continue;
+                                }
+                            },
+                            None => base_pad.clone(),
+                        };
+                        match crate::pad::push_local_pad_dir_to_remote(tx, &base_pad, &scan_dir)
+                            .await
+                        {
+                            Ok((cnt, bytes)) => eprintln!(
+                                "[win] Pushed {cnt} file(s) ({bytes} bytes) from '{}' -> /content/scratch/work.",
+                                scan_dir.display()
+                            ),
+                            Err(e) => {
+                                eprintln!("[win] Push failed: {e}");
+                                pending_pasted_lines.clear();
+                            }
+                        }
+                    } else {
+                        eprintln!("[win] Remote scratchpad transport is offline; cannot push.");
+                        pending_pasted_lines.clear();
+                    }
+                }
+                Ok(crate::pad::WinReplCommand::Run {
+                    pull_before,
+                    push_after,
+                    root_mode,
+                    workdir,
+                    timeout_secs,
+                    command,
+                }) => {
+                    let payload = json!({
+                        "command": command,
+                        "workdir": workdir,
+                        "root": root_mode,
+                        "sync_from_pad": pull_before,
+                        "sync_to_pad": push_after,
+                        "timeout_secs": timeout_secs.unwrap_or(win_timeout_secs),
+                    })
+                    .to_string();
+                    let (report, summary) = crate::pad::execute_win_tool_with_options(
+                        active_pad_transport.as_ref(),
+                        workspace_root,
+                        &payload,
+                        win_timeout_secs,
+                        root_mode || dev_root_enabled,
+                    )
+                    .await;
+                    eprintln!("[win] {summary}\n{report}");
+                    if !summary.contains("exit 0") {
+                        pending_pasted_lines.clear();
+                    }
+                }
+            }
+            continue;
+        }
+
+        if let Some(dev_parsed) = crate::pad::DevReplCommand::parse(trimmed) {
+            match dev_parsed {
+                Err(e) => {
+                    eprintln!("[dev] {e}");
+                    pending_pasted_lines.clear();
+                }
+                Ok(crate::pad::DevReplCommand::Help) => {
+                    eprintln!("{}", crate::pad::format_dev_help());
+                }
+                Ok(crate::pad::DevReplCommand::Status) => {
+                    let tx_label = active_pad_transport
+                        .as_ref()
+                        .map(|t| t.kind_label())
+                        .unwrap_or("offline");
+                    let (_, pad_exists, pad_files, pad_bytes, pad_bins) =
+                        crate::pad::inspect_local_pad_sandbox(workspace_root);
+                    eprintln!(
+                        "[dev] Developer Mode: {} | workspace-root win_exec: {} | tool hops: {}\n\
+                         \x20 LLM endpoint: {} | pad transport: {} (local_pad_port={}) | keepalive: {}\n\
+                         \x20 Workspace root: {}\n\
+                         \x20 Local .colab/pad: exists={} | files={} ({} B) | win binaries={}",
+                        if dev_mode_enabled { "on" } else { "off" },
+                        if dev_root_enabled { "on" } else { "off" },
+                        format_tool_hops_label(configured_tool_hops),
+                        active_base_url,
+                        tx_label,
+                        active_local_pad_port
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "none".to_string()),
+                        if crate::pad::is_runtime_keepalive_enabled() {
+                            "on (240s)"
+                        } else {
+                            "off"
+                        },
+                        workspace_root.display(),
+                        if pad_exists { "yes" } else { "no" },
+                        pad_files,
+                        pad_bytes,
+                        if pad_bins.is_empty() {
+                            "none".to_string()
+                        } else {
+                            pad_bins.join(", ")
+                        }
+                    );
+                }
+                Ok(crate::pad::DevReplCommand::Toggle { enable, save }) => {
+                    dev_mode_enabled = enable.unwrap_or(!dev_mode_enabled);
+                    if let Ok(mut st) = shared_clip.lock() {
+                        st.dev_mode_enabled = dev_mode_enabled;
+                    }
+                    let label = if dev_mode_enabled { "on" } else { "off" };
+                    if save {
+                        match save_dev_mode_setting(dev_mode_enabled) {
+                            Ok(p) => eprintln!(
+                                "[dev] Developer Mode telemetry -> '{label}' (saved to {}).",
+                                p.display()
+                            ),
+                            Err(e) => eprintln!("[dev] Failed saving Developer Mode setting: {e}"),
+                        }
+                    } else {
+                        eprintln!(
+                            "[dev] Developer Mode telemetry -> '{label}' for this session (append `--save` to persist)."
+                        );
+                    }
+                }
+                Ok(crate::pad::DevReplCommand::Root { enable, save }) => {
+                    dev_root_enabled = enable.unwrap_or(!dev_root_enabled);
+                    if let Ok(mut st) = shared_clip.lock() {
+                        st.dev_root_enabled = dev_root_enabled;
+                    }
+                    let label = if dev_root_enabled { "on" } else { "off" };
+                    if save {
+                        match save_dev_root_setting(dev_root_enabled) {
+                            Ok(p) => eprintln!(
+                                "[dev] Autonomous workspace-root win_exec(root=true) -> '{label}' (saved to {}).",
+                                p.display()
+                            ),
+                            Err(e) => eprintln!("[dev] Failed saving dev root setting: {e}"),
+                        }
+                    } else {
+                        eprintln!(
+                            "[dev] Autonomous workspace-root win_exec(root=true) -> '{label}' for this session (append `--save` to persist)."
                         );
                     }
                 }
@@ -3906,6 +4271,10 @@ pub async fn run_chat_with_kernel_fallback(
                     }
                     Ok(StreamOutcome::Aborted(partial, _metrics)) => {
                         history.pop();
+                        if !pending_pasted_lines.is_empty() {
+                            pending_pasted_lines.clear();
+                            eprintln!("[colab] Cancelled remaining queued command(s).");
+                        }
                         eprintln!(
                             "\n\x1b[33m[removed from model context — aborted via Ctrl+C]\x1b[0m\n"
                         );
@@ -3927,6 +4296,7 @@ pub async fn run_chat_with_kernel_fallback(
                     }
                     Ok(StreamOutcome::Disconnected(partial, reason)) => {
                         history.pop();
+                        pending_pasted_lines.clear();
                         backend_offline = true;
                         last_failed_user_msg = Some(full_user_msg.clone());
                         eprintln!(
@@ -4048,28 +4418,48 @@ async fn stream_completion(
         .map(|m| json!({ "role": m.role, "content": m.content }))
         .collect();
 
-    let (pad_runner, win_tools_enabled, local_ws_root, emoji_enabled, configured_tool_hops) =
-        match shared_state.lock() {
-            Ok(st) => {
-                let pr = if st.pad_auto_enabled {
-                    st.pad_transport.clone()
+    let (
+        pad_runner,
+        win_tools_enabled,
+        local_ws_root,
+        emoji_enabled,
+        configured_tool_hops,
+        win_timeout_secs,
+        dev_mode_enabled,
+        dev_root_enabled,
+    ) = match shared_state.lock() {
+        Ok(st) => {
+            let pr = if st.pad_auto_enabled {
+                st.pad_transport.clone()
+            } else {
+                None
+            };
+            (
+                pr,
+                st.win_exec_enabled,
+                if st.workspace_root.as_os_str().is_empty() {
+                    PathBuf::from(".")
                 } else {
-                    None
-                };
-                (
-                    pr,
-                    st.win_exec_enabled,
-                    if st.workspace_root.as_os_str().is_empty() {
-                        PathBuf::from(".")
-                    } else {
-                        st.workspace_root.clone()
-                    },
-                    st.emoji_enabled,
-                    st.configured_tool_hops,
-                )
-            }
-            Err(_) => (None, false, PathBuf::from("."), false, 0),
-        };
+                    st.workspace_root.clone()
+                },
+                st.emoji_enabled,
+                st.configured_tool_hops,
+                st.win_timeout_secs,
+                st.dev_mode_enabled,
+                st.dev_root_enabled,
+            )
+        }
+        Err(_) => (
+            None,
+            false,
+            PathBuf::from("."),
+            false,
+            0,
+            crate::pad::DEFAULT_WIN_EXEC_TIMEOUT_SECS,
+            false,
+            false,
+        ),
+    };
     let pad_tools_enabled = pad_runner.is_some();
 
     if web_enabled || pad_tools_enabled || win_tools_enabled || !emoji_enabled {
@@ -4087,7 +4477,11 @@ async fn stream_completion(
                     notes.push("Remote Colab Linux/CUDA scratchpad tools active (pad_write, pad_exec, pad_read in /content/scratch/work with prebuilt Rust/Cargo, Zig/zig-cc-win/zig-cxx-win C+C++ Windows FFI shims, GCC/CMake/NVCC, Node/npm, Python/uv, Git): batch shell inspection/build/test commands into single pad_exec calls, and pass windows_target=true on pad_exec when cross-compiling Rust/C to Windows x86_64 .exe.");
                 }
                 if win_tools_enabled {
-                    notes.push("Local Windows host tool active (win_exec in .colab/pad): set sync_from_pad=true to pull & run cross-compiled Windows .exe binaries natively on Windows, and set sync_to_pad=true to push locally generated/edited files in .colab/pad back up to /content/scratch/work on Colab.");
+                    if dev_root_enabled {
+                        notes.push("Local Windows host tool active (win_exec in .colab/pad, or repo workspace root when root=true): set sync_from_pad=true to pull & run cross-compiled Windows .exe/.dll binaries natively on Windows, set sync_to_pad=true to push .colab/pad files up to Colab, or pass root=true to inspect/test the local repository root.");
+                    } else {
+                        notes.push("Local Windows host tool active (win_exec in .colab/pad): set sync_from_pad=true to pull & run cross-compiled Windows .exe binaries natively on Windows, and set sync_to_pad=true to push locally generated/edited files in .colab/pad back up to /content/scratch/work on Colab.");
+                    }
                 }
                 if !emoji_enabled {
                     notes.push("Output plain text and Markdown without emojis.");
@@ -4132,7 +4526,7 @@ async fn stream_completion(
         let mut emoji_think_filter = crate::pad::EmojiStreamFilter::new();
         let mut emoji_content_filter = crate::pad::EmojiStreamFilter::new();
         let allow_tools = tools_supported_on_backend;
-        let body = build_completion_wire_body_with_tools(
+        let body = build_completion_wire_body_with_tools_ext(
             &wire_messages,
             max_tokens,
             temperature,
@@ -4140,6 +4534,7 @@ async fn stream_completion(
             allow_tools && web_enabled,
             allow_tools && pad_tools_enabled,
             allow_tools && win_tools_enabled,
+            dev_root_enabled,
         );
 
         let mut resp = tokio::select! {
@@ -4427,8 +4822,19 @@ async fn stream_completion(
 
         let is_last_fetch_hop = hop + 1 == max_tool_hops;
         for call in resolved_calls {
+            let call_t0 = Instant::now();
             let is_win_call = call.name == "win_exec";
             let is_pad_call = matches!(call.name.as_str(), "pad_write" | "pad_exec" | "pad_read");
+            let tx_kind = if is_win_call {
+                "local-win"
+            } else if is_pad_call {
+                pad_runner
+                    .as_ref()
+                    .map(|r| r.kind_label())
+                    .unwrap_or("offline")
+            } else {
+                "https"
+            };
             let (mut tool_out, _summary) = if is_win_call {
                 eprintln!(
                     "\x1b[2m[win] {}({})\x1b[0m",
@@ -4437,7 +4843,7 @@ async fn stream_completion(
                 );
                 if win_tools_enabled {
                     let res = tokio::select! {
-                        r = crate::pad::execute_win_tool(pad_runner.as_ref(), &local_ws_root, &call.arguments) => r,
+                        r = crate::pad::execute_win_tool_with_options(pad_runner.as_ref(), &local_ws_root, &call.arguments, win_timeout_secs, dev_root_enabled) => r,
                         _ = tokio::signal::ctrl_c() => {
                             metrics.elapsed_secs = first_token_at.unwrap_or(started).elapsed().as_secs_f64();
                             return Ok(StreamOutcome::Aborted(String::new(), metrics));
@@ -4494,6 +4900,17 @@ async fn stream_completion(
                 }
                 res
             };
+
+            if dev_mode_enabled {
+                eprintln!(
+                    "\x1b[2m[dev] hop #{} tool={} transport={} elapsed={}ms payload={}B\x1b[0m",
+                    hop + 1,
+                    call.name,
+                    tx_kind,
+                    call_t0.elapsed().as_millis(),
+                    tool_out.len()
+                );
+            }
 
             if is_last_fetch_hop {
                 tool_out.push_str(&format!(
@@ -5148,6 +5565,22 @@ mod tests {
         assert!(whits.iter().any(|p| p.replacement == "/win"));
         let (_, hhits) = helper.complete("/ho", 3, &ctx).unwrap();
         assert!(hhits.iter().any(|p| p.replacement == "/hops"));
+        let (_, dhits) = helper.complete("/de", 3, &ctx).unwrap();
+        assert!(dhits.iter().any(|p| p.replacement == "/dev"));
+        assert!(dhits.iter().any(|p| p.replacement == "/dev root on"));
+        let dev_root_body = build_completion_wire_body_with_tools_ext(
+            &msgs,
+            -1,
+            0.2,
+            ThinkingMode::On,
+            false,
+            false,
+            true,
+            true,
+        );
+        assert!(
+            dev_root_body["tools"][0]["function"]["parameters"]["properties"]["root"].is_object()
+        );
         assert_eq!(parse_hops_slash_args("unlimited --save").unwrap(), (Some(0), true));
         assert_eq!(parse_hops_slash_args("25").unwrap(), (Some(25), false));
     }
