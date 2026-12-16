@@ -105,6 +105,7 @@ jobs:
         uses: vedantmgoyal9/winget-releaser@v2
         with:
           identifier: dedsecorg.ColabCli
-          version: ${{ github.ref_name }}
+          release-tag: ${{ github.ref_name }}
           installers-regex: '^colab-windows-x86_64-.*\.zip$'
+          fork-user: dedsecorg
           token: ${{ secrets.WINGET_TOKEN }}
