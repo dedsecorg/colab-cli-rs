@@ -27,10 +27,13 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Run test suite
+        run: cargo test --locked
+
       - name: Build optimized release binary
         run: cargo build --release --locked
 
-      - name: Verify bundled documentation
+      - name: Verify bundled documentation and update CLI
         shell: pwsh
         run: |
           $exe = 'target/release/colab.exe'
@@ -40,19 +43,31 @@ jobs:
             & $exe $command | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "Documentation command failed: $command" }
           }
+          $statusJson = & $exe update status --json | ConvertFrom-Json
+          if (-not $statusJson.current_version) { throw 'Update status JSON check failed' }
 
       - name: Package release archive, SHA256 checksums, and WinGet manifests
         shell: pwsh
         run: |
+          $cargoToml = Get-Content Cargo.toml -Raw
+          $verMatch = [regex]::Match($cargoToml, '(?m)^version\s*=\s*"([^"]+)"')
+          if (-not $verMatch.Success) { throw 'Could not parse version from Cargo.toml' }
+          $cargoVersion = $verMatch.Groups[1].Value
           $archiveLabel = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:RELEASE_TAG } else { $env:GITHUB_SHA.Substring(0, 12) }
           if ($archiveLabel -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw 'Unsupported release tag' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $archiveLabel.StartsWith('v')) {
+            $tagVersion = $archiveLabel.Substring(1)
+            if ($tagVersion -ne $cargoVersion) {
+              throw "Release tag '$archiveLabel' does not match Cargo.toml version '$cargoVersion'"
+            }
+          }
           New-Item -ItemType Directory -Force dist/package, dist/winget | Out-Null
           Copy-Item target/release/colab.exe, LICENSE, NOTICE, README.md, SKILL.md -Destination dist/package
           $zipPath = "dist/colab-windows-x86_64-$archiveLabel.zip"
           Compress-Archive -Path 'dist/package/*' -DestinationPath $zipPath -Force
           $hash = (Get-FileHash 'dist/package/colab.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  colab.exe" | Set-Content -Encoding ascii dist/colab.exe.sha256
-          $pkgVersion = if ($archiveLabel.StartsWith('v')) { $archiveLabel.Substring(1) } else { '0.5.3' }
+          $pkgVersion = if ($archiveLabel.StartsWith('v')) { $archiveLabel.Substring(1) } else { $cargoVersion }
           & ./packaging/update-manifests.ps1 -Version $pkgVersion -ZipPath $zipPath -OutDir dist/winget
 
       - name: Upload build artifacts

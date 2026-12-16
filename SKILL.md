@@ -9,8 +9,7 @@ Operate Google Colab environments via the `colab` CLI: provision CPU, GPU or TPU
 
 ## Installation
 
-If the user does not already have the `colab` tool installed, it can be acquired
-by running `uv tool install google-colab-cli` or `pip install google-colab-cli`.
+On Windows (native Rust single-binary `colab.exe`), install via `winget install dedsecorg.ColabCli` (or upgrade in place anytime with `colab update` / `colab update auto on`). On other platforms without the native binary, the upstream Python CLI can be acquired via `uv tool install google-colab-cli` or `pip install google-colab-cli`.
 
 ## When to activate
 - Creating or managing CPU, GPU or TPU sessions.
@@ -107,3 +106,4 @@ Use colab chat to talk to an OpenAI-compatible server (/health + /v1/chat/comple
 - /hops [unlimited|<N>] [--save] (env COLAB_TOOL_HOPS=unlimited|<N>): configures the per-turn autonomous tool-call round limit (default: unlimited; press Ctrl+C anytime to abort an active turn).
 - **Multi-command chat batching & /win suite**: paste multi-line slash/prompt sequences together, chain slash commands on one line with ; or && (/transcript t1; /clear; /resume t1), separate arbitrary commands/prompts with ;;, and run local .colab/pad tasks via /win [status|on|off|run|pull|push|timeout]. Cross-compiled Windows .dll (cdylib / -shared) and .exe artifacts sync automatically.
 - **Developer Mode (`colab dev` & `/dev`)**: run `colab dev status --json`, `colab dev -s <session> --json exec [--win] [--pull] <cmd...>`, or `colab dev --json win [--root] [--pull] [--push] <cmd...>` for headless coding-agent workflows. Inside `colab chat` (`--dev` or `COLAB_DEV=1`), use `/dev [status|on|off]` (`--save`) for per-hop tool latency telemetry and `/dev root [on|off]` (`--save`, `COLAB_DEV_ROOT=1`) to allow `win_exec(root=true)` and `/win run --root` against the repository workspace root.
+- **Self-Update & Auto-Update (`colab update` & `/update`)**: run `colab update status --json`, `colab update --check [--json]`, `colab update [--force] [--target <tag>] [--json]`, `colab update --winget`, or persist background settings in `~/.config/colab-cli/settings.json` via `colab update auto <on|off|toggle>` (`COLAB_AUTO_UPDATE=0|1`) and `colab update check <on|off|toggle>` (`COLAB_UPDATE_CHECK=0|1`). Inside `colab chat`, use `/update [help|status|check|now|auto <on|off|toggle>|winget]`. Background update hooks are automatically suppressed on `--json` commands, `ssh --proxy-mode`, and `ssh -- <cmd>` calls to keep agent stdout/stderr streams clean.

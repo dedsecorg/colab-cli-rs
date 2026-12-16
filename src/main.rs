@@ -6,6 +6,7 @@ mod client;
 mod runtime;
 mod ssh;
 mod state;
+mod update;
 
 use anyhow::{Context, Result};
 use auth::{clear_oauth_token, get_access_token, AuthProvider};
@@ -230,6 +231,49 @@ enum DevAction {
         command: Vec<String>,
     },
 }
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateToggleMode {
+    On,
+    Off,
+    Toggle,
+}
+
+impl UpdateToggleMode {
+    fn as_option_bool(self) -> Option<bool> {
+        match self {
+            Self::On => Some(true),
+            Self::Off => Some(false),
+            Self::Toggle => None,
+        }
+    }
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+enum UpdateAction {
+    /// Show current version, auto-update toggle, last check timestamp, and binary path
+    Status {
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable, disable, or inspect persistent automatic background updates in ~/.config/colab-cli/settings.json
+    Auto {
+        #[arg(value_enum)]
+        mode: Option<UpdateToggleMode>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check for updates now, or toggle periodic 6h background update checks in ~/.config/colab-cli/settings.json
+    Check {
+        #[arg(value_enum)]
+        mode: Option<UpdateToggleMode>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Create a new Colab session
@@ -477,6 +521,27 @@ enum Commands {
     },
     /// Open the Colab signup page to manage compute units
     Pay,
+    /// Check for updates, self-update colab.exe with SHA-256 verification, or toggle persistent auto-update
+    #[command(visible_alias = "self-update")]
+    Update {
+        /// Only check whether a newer release is available without modifying colab.exe
+        #[arg(long)]
+        check: bool,
+        /// Reinstall even if the target release matches the current version
+        #[arg(short = 'f', long)]
+        force: bool,
+        /// Install or check a specific release tag (e.g. v0.5.3) instead of the latest release
+        #[arg(long)]
+        target: Option<String>,
+        /// Upgrade via `winget upgrade --id dedsecorg.ColabCli` instead of in-place self-swap
+        #[arg(long)]
+        winget: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<UpdateAction>,
+    },
     /// Sign out by clearing local OAuth2 credentials
     Logout,
     /// Show the version of Colab CLI
@@ -1050,12 +1115,178 @@ fn real_main() -> Result<()> {
         .block_on(Box::pin(run_async(cli, use_public_api)))
 }
 
+fn should_run_background_update_hook(cmd: &Commands) -> bool {
+    match cmd {
+        Commands::Version
+        | Commands::Pay
+        | Commands::Readme
+        | Commands::Skill
+        | Commands::Update { .. } => false,
+        Commands::Ssh {
+            proxy_mode, cmd, ..
+        } => !*proxy_mode && cmd.is_empty(),
+        Commands::Dev { json, action, .. } => {
+            if *json {
+                return false;
+            }
+            !matches!(
+                action,
+                Some(
+                    DevAction::Status { json: true, .. }
+                        | DevAction::Exec { json: true, .. }
+                        | DevAction::Win { json: true, .. }
+                )
+            )
+        }
+        _ => true,
+    }
+}
+
 async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
     let ctx = AppContext::new(&cli, use_public_api)?;
+
+    if should_run_background_update_hook(&cli.command) {
+        update::maybe_run_background_update(&ctx.settings_store).await;
+    }
 
     match cli.command {
         Commands::Version | Commands::Pay | Commands::Readme | Commands::Skill => {
             unreachable!("handled in main")
+        }
+
+        Commands::Update {
+            check,
+            force,
+            target,
+            winget,
+            json: top_json,
+            action,
+        } => {
+            update::cleanup_stale_old_binaries(&ctx.settings_store);
+
+            if winget {
+                let code = update::run_winget_upgrade()?;
+                if top_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "method": "winget",
+                            "package_id": update::WINGET_PACKAGE_ID,
+                            "exit_code": code,
+                            "ok": code == 0,
+                        }))?
+                    );
+                }
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                return Ok(());
+            }
+
+            match action {
+                Some(UpdateAction::Status { json: sub_json }) => {
+                    let snap = update::snapshot_status(&ctx.settings_store);
+                    if top_json || sub_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&update::serialize_status_json(&snap))?
+                        );
+                    } else {
+                        println!("{}", update::format_status_human(&snap));
+                    }
+                    return Ok(());
+                }
+                Some(UpdateAction::Auto {
+                    mode,
+                    json: sub_json,
+                }) => {
+                    let want_json = top_json || sub_json;
+                    if let Some(m) = mode {
+                        let (_, enabled) =
+                            update::set_auto_update(&ctx.settings_store, m.as_option_bool())?;
+                        if !want_json {
+                            println!(
+                                "[colab] Persistent automatic updates -> '{}' (saved to {}).",
+                                if enabled { "on" } else { "off" },
+                                ctx.settings_store.path().display()
+                            );
+                        }
+                    }
+                    let snap = update::snapshot_status(&ctx.settings_store);
+                    if want_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&update::serialize_status_json(&snap))?
+                        );
+                    } else if mode.is_none() {
+                        println!("{}", update::format_status_human(&snap));
+                    }
+                    return Ok(());
+                }
+                Some(UpdateAction::Check {
+                    mode: Some(m),
+                    json: sub_json,
+                }) => {
+                    let want_json = top_json || sub_json;
+                    let (_, enabled) =
+                        update::set_update_check(&ctx.settings_store, m.as_option_bool())?;
+                    if want_json {
+                        let snap = update::snapshot_status(&ctx.settings_store);
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&update::serialize_status_json(&snap))?
+                        );
+                    } else {
+                        println!(
+                            "[colab] Periodic background update checks -> '{}' (saved to {}).",
+                            if enabled { "on" } else { "off" },
+                            ctx.settings_store.path().display()
+                        );
+                    }
+                    return Ok(());
+                }
+                Some(UpdateAction::Check {
+                    mode: None,
+                    json: sub_json,
+                }) => {
+                    let want_json = top_json || sub_json;
+                    let outcome = update::perform_update(
+                        &ctx.http,
+                        &ctx.settings_store,
+                        &update::UpdateOptions {
+                            check_only: true,
+                            force: false,
+                            target_tag: target,
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                    if want_json {
+                        println!("{}", serde_json::to_string_pretty(&outcome)?);
+                    } else {
+                        println!("{}", update::format_outcome_human(&outcome));
+                    }
+                    return Ok(());
+                }
+                None => {}
+            }
+
+            let outcome = update::perform_update(
+                &ctx.http,
+                &ctx.settings_store,
+                &update::UpdateOptions {
+                    check_only: check,
+                    force,
+                    target_tag: target,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            if top_json {
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
+            } else {
+                println!("{}", update::format_outcome_human(&outcome));
+            }
         }
 
         Commands::Logout => {
@@ -3097,5 +3328,69 @@ mod flag_tests {
             "colab", "dev", "win", "--json", "--root", "cargo", "check"
         ])
         .is_ok());
+    }
+
+    #[test]
+    fn update_cli_subcommands_and_background_hook_rules_work() {
+        let parsed = Cli::try_parse_from([
+            "colab",
+            "update",
+            "--force",
+            "--target",
+            "v0.5.3",
+            "--json",
+        ])
+        .expect("colab update flags should parse");
+        assert!(!should_run_background_update_hook(&parsed.command));
+        match parsed.command {
+            Commands::Update {
+                check,
+                force,
+                target,
+                winget,
+                json,
+                action,
+            } => {
+                assert!(!check);
+                assert!(force);
+                assert_eq!(target.as_deref(), Some("v0.5.3"));
+                assert!(!winget);
+                assert!(json);
+                assert!(action.is_none());
+            }
+            _ => panic!("expected Commands::Update"),
+        }
+
+        let auto_on = Cli::try_parse_from(["colab", "update", "auto", "on"]).unwrap();
+        match auto_on.command {
+            Commands::Update {
+                action:
+                    Some(UpdateAction::Auto {
+                        mode: Some(UpdateToggleMode::On),
+                        json: false,
+                    }),
+                ..
+            } => {}
+            _ => panic!("expected Commands::Update Auto On"),
+        }
+
+        assert!(Cli::try_parse_from(["colab", "self-update", "--check"]).is_ok());
+        assert!(Cli::try_parse_from(["colab", "update", "--winget"]).is_ok());
+        assert!(Cli::try_parse_from(["colab", "update", "status", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["colab", "update", "auto", "off", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["colab", "update", "check", "toggle"]).is_ok());
+        assert!(Cli::try_parse_from(["colab", "update", "check"]).is_ok());
+
+        // Background hook must skip protocol / JSON / update commands and allow interactive commands
+        let ssh_proxy = Cli::try_parse_from(["colab", "ssh", "--proxy-mode", "-s", "vm"]).unwrap();
+        assert!(!should_run_background_update_hook(&ssh_proxy.command));
+        let ssh_cmd = Cli::try_parse_from(["colab", "ssh", "-s", "vm", "--", "uname", "-a"]).unwrap();
+        assert!(!should_run_background_update_hook(&ssh_cmd.command));
+        let ssh_repl = Cli::try_parse_from(["colab", "ssh", "-s", "vm"]).unwrap();
+        assert!(should_run_background_update_hook(&ssh_repl.command));
+        let dev_json = Cli::try_parse_from(["colab", "dev", "status", "--json"]).unwrap();
+        assert!(!should_run_background_update_hook(&dev_json.command));
+        let sessions = Cli::try_parse_from(["colab", "sessions"]).unwrap();
+        assert!(should_run_background_update_hook(&sessions.command));
     }
 }

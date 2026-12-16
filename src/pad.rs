@@ -321,6 +321,7 @@ pub fn is_known_chat_slash_cmd(word_lower: &str) -> bool {
         "/pad"
             | "/win"
             | "/dev"
+            | "/update"
             | "/emoji"
             | "/emojis"
             | "/hops"
@@ -4023,6 +4024,10 @@ mod tests {
         .unwrap();
         assert_eq!(split.0, "/pad auto on");
         assert_eq!(split.1, "Write a standalone Zig CLI in src/fast_hash.zig");
+        assert_eq!(
+            expand_chat_command_batch("/update auto on; /update status"),
+            vec!["/update auto on", "/update status"]
+        );
         assert!(split_multiline_leading_slash_cmd("/system line1\nline2").is_none());
         let launch = build_remote_bridge_launch_cmd(9932, "abc123def");
         assert!(!launch.contains('"'));

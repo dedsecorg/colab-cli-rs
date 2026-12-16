@@ -16,6 +16,13 @@ Install via **WinGet** (recommended — places `colab` on your `PATH` automatica
 winget install dedsecorg.ColabCli
 ```
 
+To upgrade an existing installation in place (with SHA-256 + Windows PE verification) or enable automatic background updates:
+
+```powershell
+colab update
+colab update auto on
+```
+
 If you’re running `colab.exe` directly from a download folder, use `.\colab.exe` in place of `colab`.
 
 ```powershell
@@ -140,6 +147,7 @@ colab chat -p "Review error handling in @src/ssh.rs and suggest improvements"
 | /transcript [name] / /resume [name] / /history [n\|all] | Save or reload a structured Markdown transcript in .colab/transcripts/ (preserves active vs removed turns) |
 | /endpoint [host:port] / /retry | Hot-swap to a local or external OpenAI-compatible server mid-chat (carrying all in-RAM turns over) and retry an interrupted prompt |
 | /pinned / /system <text> / /clear | Inspect pinned KV-prefix stats, update system prompt (preserving token-0 prefix), or reset conversation turns |
+| /update [status\|check\|now\|auto <on\|off>\|winget] | Check GitHub Releases, self-update `colab.exe` with SHA-256 verification, or toggle persistent background auto-updates in `settings.json` |
 
 ### Remote Linux/CUDA Coding Scratchpad (`colab pad` & `/pad`)
 
@@ -171,3 +179,25 @@ colab dev --json win --root cargo test
 ```
 
 Inside `colab chat`, run `/dev [status|on|off]` (`--save` or `$env:COLAB_DEV='1'`) for per-hop transport/timing logs, or `/dev root [on|off]` (`--save` or `$env:COLAB_DEV_ROOT='1'`) to permit `win_exec(root=true)` and `/win run --root` against the repository workspace root.
+
+### Self-Update & Persistent Auto-Update (`colab update` & `/update`)
+
+Keep `colab.exe` current directly from GitHub Releases without reinstalling manually. Every download streams into a staged temporary file, validates the Windows `MZ` PE header and 64-character `colab.exe.sha256` digest before activation, resolves WinGet `Links\colab.exe` symlinks to their real binary target, and swaps atomically via `.exe.old` backup rollback:
+
+```powershell
+# Check or install the latest verified release in place
+colab update --check
+colab update
+colab update --target v0.5.3 --force
+colab update --winget
+
+# Inspect settings or toggle persistent background auto-updates (~/.config/colab-cli/settings.json)
+colab update status --json
+colab update auto on
+colab update auto off
+colab update check off
+```
+
+- **Environment overrides:** `COLAB_AUTO_UPDATE=0|1` overrides `auto_update`, `COLAB_UPDATE_CHECK=0|1` overrides periodic 6-hour release checks, and `COLAB_UPDATE_URL` overrides the release metadata endpoint.
+- **Stream-safe background hook:** Periodic 6-hour checks and background auto-updates automatically skip `ssh --proxy-mode`, one-shot `ssh -- <cmd>`, and `dev --json` invocations so stdio tunnels and machine-parsed JSON outputs stay clean.
+- **In-chat control:** Run `/update`, `/update check`, `/update now [--force]`, `/update auto <on|off|toggle>`, or `/update winget` inside `colab chat`.

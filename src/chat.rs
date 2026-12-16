@@ -723,6 +723,19 @@ impl Completer for ChatHelper {
                 "/transcript",
                 "/transcript ",
                 "/system ",
+                "/update",
+                "/update auto",
+                "/update auto off",
+                "/update auto on",
+                "/update auto toggle",
+                "/update check",
+                "/update check off",
+                "/update check on",
+                "/update help",
+                "/update now",
+                "/update now --force",
+                "/update status",
+                "/update winget",
                 "/web",
                 "/web off",
                 "/web on",
@@ -1588,6 +1601,7 @@ fn format_chat_help_overview() -> &'static str {
      \x20 Scratchpad: /pad [help|status|use|add|clone|init|run|push|pull|auto|win]\n\
      \x20 Windows:    /win [help|status|on|off|run|pull|push|timeout] (local .colab/pad sandbox; `--root` for repo root)\n\
      \x20 Dev Mode:   /dev [help|status|on|off|root] [--save] (per-hop tool telemetry & workspace-root `win_exec`)\n\
+     \x20 Updates:    /update [help|status|check|now|auto <on|off>|winget] (SHA-256 self-update & persistent auto-update)\n\
      \x20 Agent/Out:  /hops [unlimited|<N>] [--save], /emoji [on|off] [--save], /think [on|hide|off] [--save]\n\
      \x20 Web/Cite:   /web [on|off] [--save], /sources, /note <S#> <0-3> [note]\n\
      \x20 Session:    /ctx, /history [n|all], /transcript [name], /resume [name], /save [--full] <path>\n\
@@ -3507,6 +3521,27 @@ pub async fn run_chat_with_kernel_fallback(
                         pending_pasted_lines.clear();
                     }
                 }
+            }
+            continue;
+        }
+
+        if let Some(upd_parsed) = crate::update::ChatUpdateCommand::parse(trimmed) {
+            let _ = rl.add_history_entry(trimmed);
+            match upd_parsed {
+                Err(e) => {
+                    eprintln!("[update] {e}");
+                    pending_pasted_lines.clear();
+                }
+                Ok(cmd) => match crate::state::SettingsStore::new() {
+                    Ok(store) => {
+                        let msg = crate::update::execute_chat_update_command(cmd, &store).await;
+                        eprintln!("{msg}");
+                    }
+                    Err(e) => {
+                        eprintln!("[update] Could not open settings store: {e}");
+                        pending_pasted_lines.clear();
+                    }
+                },
             }
             continue;
         }
@@ -5568,6 +5603,9 @@ mod tests {
         let (_, dhits) = helper.complete("/de", 3, &ctx).unwrap();
         assert!(dhits.iter().any(|p| p.replacement == "/dev"));
         assert!(dhits.iter().any(|p| p.replacement == "/dev root on"));
+        let (_, uhits) = helper.complete("/up", 3, &ctx).unwrap();
+        assert!(uhits.iter().any(|p| p.replacement == "/update"));
+        assert!(uhits.iter().any(|p| p.replacement == "/update auto on"));
         let dev_root_body = build_completion_wire_body_with_tools_ext(
             &msgs,
             -1,

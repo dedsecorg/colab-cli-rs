@@ -48,6 +48,10 @@ pub struct UpdateNotice {
     pub message: String,
 }
 
+pub const DEFAULT_GITHUB_UPDATE_URL: &str =
+    "https://api.github.com/repos/dedsecorg/colab-cli-rs/releases/latest";
+const LEGACY_PYPI_UPDATE_URL: &str = "https://pypi.org/pypi/google-colab-cli/json";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default = "default_update_url")]
@@ -59,7 +63,11 @@ pub struct Settings {
     #[serde(default = "default_true")]
     pub enable_update_check: bool,
     #[serde(default)]
+    pub auto_update: bool,
+    #[serde(default)]
     pub latest_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_cleanup_exe: Option<String>,
     #[serde(default)]
     pub update_notices: Vec<UpdateNotice>,
     #[serde(default)]
@@ -91,7 +99,7 @@ pub struct Settings {
 }
 
 fn default_update_url() -> String {
-    "https://pypi.org/pypi/google-colab-cli/json".to_string()
+    DEFAULT_GITHUB_UPDATE_URL.to_string()
 }
 fn default_notices_url() -> String {
     "https://raw.githubusercontent.com/googlecolab/google-colab-cli/refs/tags/notices/notices.json"
@@ -101,6 +109,15 @@ fn default_true() -> bool {
     true
 }
 
+impl Settings {
+    pub fn normalize(&mut self) {
+        let trimmed = self.update_url.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(LEGACY_PYPI_UPDATE_URL) {
+            self.update_url = DEFAULT_GITHUB_UPDATE_URL.to_string();
+        }
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -108,7 +125,9 @@ impl Default for Settings {
             notices_url: default_notices_url(),
             last_check: None,
             enable_update_check: true,
+            auto_update: false,
             latest_version: None,
+            pending_cleanup_exe: None,
             update_notices: Vec::new(),
             use_public_api: false,
             public_api_supported: None,
@@ -270,23 +289,54 @@ pub struct SettingsStore {
 impl SettingsStore {
     pub fn new() -> Result<Self> {
         let path = default_colab_dir()?.join("settings.json");
+        Self::with_path(path)
+    }
+
+    pub fn with_path(path: PathBuf) -> Result<Self> {
         Ok(Self {
             inner: LockedFile::new(path)?,
         })
     }
 
+    pub fn path(&self) -> &Path {
+        &self.inner.path
+    }
+
     pub fn load(&self) -> Settings {
-        self.inner
+        let mut settings: Settings = self
+            .inner
             .read_locked()
             .ok()
             .flatten()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        settings.normalize();
+        settings
     }
 
     pub fn save(&self, settings: &Settings) -> Result<()> {
+        let mut clean = settings.clone();
+        clean.normalize();
         self.inner
-            .update_locked(|_| Ok(serde_json::to_string_pretty(settings)?))
+            .update_locked(|_| Ok(serde_json::to_string_pretty(&clean)?))
+    }
+
+    pub fn update<F>(&self, f: F) -> Result<Settings>
+    where
+        F: FnOnce(&mut Settings) -> Result<()>,
+    {
+        let mut out = Settings::default();
+        self.inner.update_locked(|raw| {
+            let mut settings: Settings = raw
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            settings.normalize();
+            f(&mut settings)?;
+            settings.normalize();
+            out = settings.clone();
+            Ok(serde_json::to_string_pretty(&settings)?)
+        })?;
+        Ok(out)
     }
 }
 
