@@ -585,6 +585,13 @@ impl AppContext {
         })
     }
 
+    fn proxy_forward_flags(&self) -> ssh::ProxyForwardFlags {
+        ssh::ProxyForwardFlags {
+            oauth_config_path: self.oauth_cfg_path.clone(),
+            use_public_api: self.use_public_api_flag,
+        }
+    }
+
     async fn client(&self) -> Result<ColabClient> {
         let token = get_access_token(
             &self.http,
@@ -651,6 +658,7 @@ impl AppContext {
 
     async fn resolve_session_name(&self, explicit: Option<&str>) -> Result<String> {
         if let Some(s) = explicit {
+            state::validate_session_name(s)?;
             return Ok(s.to_string());
         }
         let local = self.store.list();
@@ -712,12 +720,20 @@ impl AppContext {
         Ok(s_opt)
     }
 
+    async fn require_fresh_session(&self, name: &str) -> Result<SessionState> {
+        match self.get_fresh_session(name, false).await? {
+            Some(s) => Ok(s),
+            None => anyhow::bail!("Session '{name}' not found."),
+        }
+    }
+
     async fn create_session(
         &self,
         name: String,
         hardware: &HardwareArgs,
         via: Option<&str>,
     ) -> Result<SessionState> {
+        state::validate_session_name(&name)?;
         let targets = hardware.targets();
         if hardware.high_mem {
             for target in targets
@@ -886,6 +902,95 @@ fn exit_on_kernel_error(outputs: &[Value]) {
     if code != 0 {
         std::process::exit(code);
     }
+}
+
+struct SessionRunningGuard<'a> {
+    store: &'a StateStore,
+    session_name: String,
+}
+
+impl<'a> SessionRunningGuard<'a> {
+    fn new(store: &'a StateStore, session_name: &str) -> Self {
+        Self {
+            store,
+            session_name: session_name.to_string(),
+        }
+    }
+}
+
+impl Drop for SessionRunningGuard<'_> {
+    fn drop(&mut self) {
+        self.store.clear_running(&self.session_name);
+    }
+}
+
+fn join_remote_shell_argv(words: &[String]) -> String {
+    if words.len() == 1 {
+        return words[0].clone();
+    }
+    words
+        .iter()
+        .map(|w| {
+            if matches!(w.as_str(), "&&" | "||" | ";" | "|") {
+                w.clone()
+            } else {
+                ssh::quote_posix_shell_word(w)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn join_powershell_argv(words: &[String]) -> String {
+    if words.len() == 1 {
+        return words[0].clone();
+    }
+    words
+        .iter()
+        .map(|w| {
+            if !w.is_empty() && !w.contains([' ', '\t', '"', '\'']) {
+                w.clone()
+            } else {
+                format!("'{}'", w.replace('\'', "''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn split_editor_command(raw: &str) -> Result<(String, Vec<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Editor command cannot be empty");
+    }
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in trimmed.chars() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    if tokens.is_empty() {
+        anyhow::bail!("Editor command cannot be empty");
+    }
+    let prog = tokens.remove(0);
+    Ok((prog, tokens))
 }
 
 fn strip_bom(s: &str) -> &str {
@@ -1174,6 +1279,31 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
         } => {
             update::cleanup_stale_old_binaries(&ctx.settings_store);
 
+            if winget && (check || force || target.is_some() || action.is_some()) {
+                anyhow::bail!(
+                    "--winget cannot be combined with --check, --force, --target, or update subcommands."
+                );
+            }
+            if action.is_some() && (check || force) {
+                anyhow::bail!(
+                    "--check and --force cannot be combined with 'colab update <status|auto|check>' subcommands."
+                );
+            }
+            if target.is_some()
+                && matches!(
+                    action,
+                    Some(
+                        UpdateAction::Status { .. }
+                            | UpdateAction::Auto { .. }
+                            | UpdateAction::Check { mode: Some(_), .. }
+                    )
+                )
+            {
+                anyhow::bail!(
+                    "--target can only be used with 'colab update' or 'colab update check'."
+                );
+            }
+
             if winget {
                 let code = update::run_winget_upgrade()?;
                 if top_json {
@@ -1315,10 +1445,11 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                     "[colab] Already logged out."
                 }
             );
-            let mut settings = ctx.settings_store.load();
-            settings.public_api_supported = None;
-            settings.tunnel_api_supported = None;
-            let _ = ctx.settings_store.save(&settings);
+            let _ = ctx.settings_store.update(|settings| {
+                settings.public_api_supported = None;
+                settings.tunnel_api_supported = None;
+                Ok(())
+            });
 
             let active = ctx.store.list();
             for mut s in active.values().cloned() {
@@ -1344,14 +1475,17 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
             .await?;
             let info: Value = ctx
                 .http
-                .get("https://oauth2.googleapis.com/tokeninfo")
-                .query(&[("access_token", token.as_str())])
+                .post("https://oauth2.googleapis.com/tokeninfo")
+                .form(&[("access_token", token.as_str())])
                 .send()
-                .await?
+                .await
+                .map_err(|e| e.without_url())?
                 .error_for_status()
+                .map_err(|e| e.without_url())
                 .context("tokeninfo lookup failed")?
                 .json()
-                .await?;
+                .await
+                .map_err(|e| e.without_url())?;
 
             let email = info["email"]
                 .as_str()
@@ -1409,6 +1543,12 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
         Commands::New { session, hardware } => {
             let name =
                 session.unwrap_or_else(|| Uuid::new_v4().simple().to_string()[..6].to_string());
+            state::validate_session_name(&name)?;
+            if ctx.get_fresh_session(&name, true).await?.is_some() {
+                anyhow::bail!(
+                    "Session '{name}' already exists and is active. Stop it first with 'colab stop -s {name}' or choose a different session name."
+                );
+            }
             ctx.create_session(name, &hardware, None).await?;
             println!("[colab] Session READY.");
         }
@@ -1439,12 +1579,13 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 } else if which::which("ssh").is_ok()
                     && ssh::resolve_pubkey(identity.as_deref()).is_ok()
                 {
-                    match ssh::build_proxy_command_line(
+                    match ssh::build_proxy_command_line_ext(
                         &s.name,
                         identity.as_deref(),
                         "cmd",
                         ctx.auth_provider,
                         ctx.config_override.as_deref(),
+                        &ctx.proxy_forward_flags(),
                     ) {
                         Ok(proxy_cmd) => pad::PadTransport::Ssh {
                             session_name: s.name.clone(),
@@ -1503,7 +1644,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                     auto_pull,
                     command,
                 } => pad::PadReplCommand::Run {
-                    command: command.join(" "),
+                    command: join_remote_shell_argv(&command),
                     windows_target,
                     auto_pull,
                 },
@@ -1573,6 +1714,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 let id_cl = identity.clone();
                 let auth_p = ctx.auth_provider;
                 let cfg_ov = ctx.config_override.clone();
+                let p_flags = ctx.proxy_forward_flags();
                 let s_cl = s.clone();
                 async move {
                     let kernel_params = pad::KernelFallbackParams {
@@ -1591,12 +1733,13 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                     } else if which::which("ssh").is_ok()
                         && ssh::resolve_pubkey(id_cl.as_deref()).is_ok()
                     {
-                        match ssh::build_proxy_command_line(
+                        match ssh::build_proxy_command_line_ext(
                             &s_cl.name,
                             id_cl.as_deref(),
                             "cmd",
                             auth_p,
                             cfg_ov.as_deref(),
+                            &p_flags,
                         ) {
                             Ok(proxy_cmd) => pad::PadTransport::Ssh {
                                 session_name: s_cl.name.clone(),
@@ -1717,7 +1860,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                     let transport = build_dev_transport(&s).await;
                     let tx_kind = transport.kind_label();
                     let _ = pad::ensure_ctl_script(&transport).await;
-                    let cmd_joined = command.join(" ");
+                    let cmd_joined = join_remote_shell_argv(&command);
                     let sh = pad::build_pad_run_shell_cmd(
                         &cmd_joined,
                         workdir.as_deref(),
@@ -1802,7 +1945,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                     } else {
                         None
                     };
-                    let cmd_joined = command.join(" ");
+                    let cmd_joined = join_powershell_argv(&command);
                     let payload = json!({
                         "command": cmd_joined,
                         "workdir": workdir,
@@ -1813,7 +1956,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                         "timeout_secs": timeout,
                     })
                     .to_string();
-                    let (report, summary) = pad::execute_win_tool_with_options(
+                    let (report, summary, exit_code) = pad::execute_win_tool_detailed(
                         maybe_tx.as_ref(),
                         &workspace_root,
                         &payload,
@@ -1821,10 +1964,11 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                         root_mode,
                     )
                     .await;
-                    let ok = summary.contains("exit 0");
+                    let ok = exit_code == Some(0);
                     if json_out {
                         let doc = json!({
                             "ok": ok,
+                            "exit_code": exit_code,
                             "root_mode": root_mode,
                             "summary": summary,
                             "elapsed_ms": t0.elapsed().as_millis() as u64,
@@ -1835,7 +1979,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                         println!("[dev] {summary}\n{report}");
                     }
                     if !ok {
-                        std::process::exit(1);
+                        std::process::exit(exit_code.unwrap_or(1));
                     }
                 }
             }
@@ -1994,11 +2138,16 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 }
             }
 
-            let name = ctx.resolve_session_name(session.as_deref()).await?;
-            if let Some(s) = ctx.get_fresh_session(&name, true).await? {
-                ctx.stop_one(&name, &s, "user_requested").await?;
-                println!("[colab] Session terminated.");
-                return Ok(());
+            let name = match session.as_deref() {
+                Some(explicit) => explicit.to_string(),
+                None => ctx.resolve_session_name(None).await?,
+            };
+            if state::validate_session_name(&name).is_ok() {
+                if let Some(s) = ctx.get_fresh_session(&name, true).await? {
+                    ctx.stop_one(&name, &s, "user_requested").await?;
+                    println!("[colab] Session terminated.");
+                    return Ok(());
+                }
             }
 
             let client = ctx.client().await?;
@@ -2033,7 +2182,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
 
         Commands::RestartKernel { session } => {
             let name = ctx.resolve_session_name(session.as_deref()).await?;
-            let mut s = ctx.get_fresh_session(&name, false).await?.unwrap();
+            let mut s = ctx.require_fresh_session(&name).await?;
             let mut rt = ColabRuntime::new(
                 ctx.http.clone(),
                 &s.url,
@@ -2070,7 +2219,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
 
         Commands::Ls { session, path } => {
             let name = ctx.resolve_session_name(session.as_deref()).await?;
-            let s = ctx.get_fresh_session(&name, false).await?.unwrap();
+            let s = ctx.require_fresh_session(&name).await?;
             let contents = ContentsClient::new(ctx.http.clone(), &s);
             let data = contents.list_dir(&path).await?;
             ctx.history
@@ -2098,7 +2247,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
 
         Commands::Rm { session, path } => {
             let name = ctx.resolve_session_name(session.as_deref()).await?;
-            let s = ctx.get_fresh_session(&name, false).await?.unwrap();
+            let s = ctx.require_fresh_session(&name).await?;
             let contents = ContentsClient::new(ctx.http.clone(), &s);
             contents.rm(&path).await?;
             ctx.history
@@ -2112,7 +2261,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
             remote_path,
         } => {
             let name = ctx.resolve_session_name(session.as_deref()).await?;
-            let s = ctx.get_fresh_session(&name, false).await?.unwrap();
+            let s = ctx.require_fresh_session(&name).await?;
             if !local_path.is_file() {
                 eprintln!("[colab] Local file '{}' not found.", local_path.display());
                 std::process::exit(1);
@@ -2136,7 +2285,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
             local_path,
         } => {
             let name = ctx.resolve_session_name(session.as_deref()).await?;
-            let s = ctx.get_fresh_session(&name, false).await?.unwrap();
+            let s = ctx.require_fresh_session(&name).await?;
             let contents = ContentsClient::new(ctx.http.clone(), &s);
             contents.download(&remote_path, &local_path).await?;
             ctx.history.log_event(
@@ -2155,7 +2304,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
             remote_path,
         } => {
             let name = ctx.resolve_session_name(session.as_deref()).await?;
-            let s = ctx.get_fresh_session(&name, false).await?.unwrap();
+            let s = ctx.require_fresh_session(&name).await?;
             let contents = ContentsClient::new(ctx.http.clone(), &s);
 
             let ext = Path::new(&remote_path)
@@ -2178,11 +2327,15 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
             }
             let hash_before = Sha256::digest(fs::read(&tmp_path)?);
 
-            let editor = std::env::var("VISUAL")
+            let editor_raw = std::env::var("VISUAL")
                 .or_else(|_| std::env::var("EDITOR"))
                 .unwrap_or_else(|_| "notepad.exe".to_string());
+            let (editor_prog, editor_args) = split_editor_command(&editor_raw)?;
 
-            let status = Command::new(&editor).arg(&tmp_path).status()?;
+            let status = Command::new(&editor_prog)
+                .args(&editor_args)
+                .arg(&tmp_path)
+                .status()?;
             anyhow::ensure!(status.success(), "Editor exited with {status}");
 
             let hash_after = Sha256::digest(fs::read(&tmp_path)?);
@@ -2209,7 +2362,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
             let envs = parse_env_vars(&env);
             let env_prelude = build_env_prelude(&envs);
             let name = ctx.resolve_session_name(session.as_deref()).await?;
-            let mut s = ctx.get_fresh_session(&name, false).await?.unwrap();
+            let mut s = ctx.require_fresh_session(&name).await?;
 
             let mut notebook_json: Option<Value> = None;
             // (cell_index_in_nb, code_str, optional_id)
@@ -2293,6 +2446,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 .unwrap_or_else(|| "stdin".to_string());
             s.running = Some(format!("exec({label})"));
             ctx.store.add(&s)?;
+            let _running_guard = SessionRunningGuard::new(&ctx.store, &name);
 
             let title_re = Regex::new(r"(?m)^\s*#\s*@title\s+(.*)").unwrap();
             let mut final_exit = 0;
@@ -2328,9 +2482,12 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
 
                 let img_ref = output_image.as_deref();
                 let mut hook = |out: &Value| render_output_item(out, img_ref, true);
-                let outputs = rt
-                    .execute_code(&full_code, false, Some(timeout), Some(&mut hook), None)
-                    .await?;
+                let outputs = tokio::select! {
+                    res = rt.execute_code(&full_code, false, Some(timeout), Some(&mut hook), None) => res?,
+                    _ = tokio::signal::ctrl_c() => {
+                        anyhow::bail!("Execution interrupted by Ctrl+C");
+                    }
+                };
 
                 if let (Some(nb), Some(cidx)) = (notebook_json.as_mut(), nb_cell_idx) {
                     nb["cells"][*cidx]["outputs"] = Value::Array(outputs.clone());
@@ -2356,6 +2513,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
 
             s.running = None;
             ctx.store.add(&s)?;
+            drop(_running_guard);
 
             if let (Some(nb), Some(fpath)) = (notebook_json, file.as_ref()) {
                 let stem = fpath.file_stem().unwrap_or_default().to_string_lossy();
@@ -2377,7 +2535,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
             output_image,
         } => {
             let name = ctx.resolve_session_name(session.as_deref()).await?;
-            let mut s = ctx.get_fresh_session(&name, false).await?.unwrap();
+            let mut s = ctx.require_fresh_session(&name).await?;
             let mut rt = ColabRuntime::new(
                 ctx.http.clone(),
                 &s.url,
@@ -2431,6 +2589,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
 
             s.running = Some("repl".to_string());
             ctx.store.add(&s)?;
+            let _running_guard = SessionRunningGuard::new(&ctx.store, &name);
             ctx.history.log_event(&name, "repl_started", json!({}));
 
             println!("Python 3 (Google Colab Runtime)\nType /quit to exit.");
@@ -2640,7 +2799,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 eprintln!("[colab] No packages or requirements specified.");
                 std::process::exit(1);
             }
-            let mut s = ctx.get_fresh_session(&name, false).await?.unwrap();
+            let mut s = ctx.require_fresh_session(&name).await?;
             let mut cmd_items = Vec::new();
 
             if let Some(req_file) = requirement {
@@ -2679,6 +2838,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
             println!("[colab] Installing packages on {name} (preferring uv)...");
             s.running = Some("automation(install)".to_string());
             ctx.store.add(&s)?;
+            let _running_guard = SessionRunningGuard::new(&ctx.store, &name);
             ctx.history.log_event(
                 &name,
                 "automation",
@@ -2712,13 +2872,14 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
 
         Commands::Drivemount { session, path } => {
             let name = ctx.resolve_session_name(session.as_deref()).await?;
-            let mut s = ctx.get_fresh_session(&name, false).await?.unwrap();
+            let mut s = ctx.require_fresh_session(&name).await?;
             let client = ctx.client().await?;
             let code = format!("from google.colab import drive\ndrive.mount({path:?})");
 
             println!("[colab] Mounting Google Drive to '{path}' on {name}...");
             s.running = Some("automation(drivemount)".to_string());
             ctx.store.add(&s)?;
+            let _running_guard = SessionRunningGuard::new(&ctx.store, &name);
             ctx.history.log_event(
                 &name,
                 "automation",
@@ -2758,7 +2919,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
 
         Commands::Auth { session } => {
             let name = ctx.resolve_session_name(session.as_deref()).await?;
-            let mut s = ctx.get_fresh_session(&name, false).await?.unwrap();
+            let mut s = ctx.require_fresh_session(&name).await?;
             let code = "import os\nos.environ['USE_AUTH_EPHEM'] = '0'\nfrom google.colab import auth\nauth.authenticate_user()";
             println!("[colab] Starting Google Auth flow on {name}...");
             let mut rt = ColabRuntime::new(
@@ -2805,6 +2966,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
             }
 
             let mut events = if let Some(name) = &session {
+                state::validate_session_name(name)?;
                 anyhow::ensure!(
                     ctx.history.has_history(name)? || ctx.store.get(name).is_some(),
                     "No session or recorded history found for '{name}'."
@@ -2900,7 +3062,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
             // 1. Remote one-off command mode: `colab ssh [-s S] -- CMD`
             if !cmd.is_empty() {
                 let name = ctx.resolve_session_name(session.as_deref()).await?;
-                let s = ctx.get_fresh_session(&name, false).await?.unwrap();
+                let s = ctx.require_fresh_session(&name).await?;
                 if force {
                     ssh::kill_stale_sshd(ctx.http.clone(), &s).await;
                 }
@@ -2912,12 +3074,13 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 if rm {
                     eprintln!("[colab] --rm ignored with -- CMD.");
                 }
-                let proxy_cmd = ssh::build_proxy_command_line(
+                let proxy_cmd = ssh::build_proxy_command_line_ext(
                     &s.name,
                     identity.as_deref(),
                     "cmd",
                     ctx.auth_provider,
                     ctx.config_override.as_deref(),
+                    &ctx.proxy_forward_flags(),
                 )?;
                 let code = ssh::spawn_remote_cmd_ssh(&proxy_cmd, identity.as_deref(), &cmd);
                 std::process::exit(code);
@@ -2927,22 +3090,20 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
             if proxy_mode {
                 let (s, created) = if ssh_mode == "cmd" {
                     let name = ctx.resolve_session_name(session.as_deref()).await?;
-                    (ctx.get_fresh_session(&name, false).await?.unwrap(), false)
+                    (ctx.require_fresh_session(&name).await?, false)
                 } else if let Some(ref req_name) = session {
+                    state::validate_session_name(req_name)?;
                     if ctx.store.get(req_name).is_none() {
                         let created_s = ctx
                             .create_session(req_name.clone(), &hardware, Some("ssh"))
                             .await?;
                         (created_s, true)
                     } else {
-                        (
-                            ctx.get_fresh_session(req_name, false).await?.unwrap(),
-                            false,
-                        )
+                        (ctx.require_fresh_session(req_name).await?, false)
                     }
                 } else {
                     let name = ctx.resolve_session_name(None).await?;
-                    (ctx.get_fresh_session(&name, false).await?.unwrap(), false)
+                    (ctx.require_fresh_session(&name).await?, false)
                 };
 
                 if (hardware.allocation_options_set()) && !created && ssh_mode != "cmd" {
@@ -2974,7 +3135,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 (created_s, true)
             } else {
                 let name = ctx.resolve_session_name(session.as_deref()).await?;
-                (ctx.get_fresh_session(&name, false).await?.unwrap(), false)
+                (ctx.require_fresh_session(&name).await?, false)
             };
 
             if (hardware.allocation_options_set()) && !created {
@@ -2996,12 +3157,13 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 std::process::exit(code);
             }
 
-            let proxy_cmd = ssh::build_proxy_command_line(
+            let proxy_cmd = ssh::build_proxy_command_line_ext(
                 &s.name,
                 identity.as_deref(),
                 "interactive",
                 ctx.auth_provider,
                 ctx.config_override.as_deref(),
+                &ctx.proxy_forward_flags(),
             )?;
             let exit_code = ssh::spawn_interactive_ssh(&proxy_cmd, identity.as_deref());
 
@@ -3043,18 +3205,10 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                     }
                 }
 
-                let picked = chat::pick_or_bootstrap_session(
-                    &refreshed,
-                    session.as_deref(),
-                    &workspace_root,
-                )?;
-
-                if let Some(ref sname) = picked {
-                    if let Ok(Some(fresh)) = ctx.get_fresh_session(sname, false).await {
-                        ssh::kill_stale_sshd(ctx.http.clone(), &fresh).await;
-                    }
+                if let Some(ref sname) = session {
+                    state::validate_session_name(sname)?;
                 }
-                picked
+                chat::pick_or_bootstrap_session(&refreshed, session.as_deref(), &workspace_root)?
             };
 
             let pad_kernel_fb = match chosen.as_deref() {
@@ -3093,6 +3247,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                         think,
                         web,
                         dev,
+                        proxy_flags: ctx.proxy_forward_flags(),
                     },
                     chosen.as_deref(),
                     ctx.auth_provider,
@@ -3465,5 +3620,14 @@ mod flag_tests {
         assert!(should_run_background_update_hook(&sessions.command));
         let comp = Cli::try_parse_from(["colab", "completions", "powershell"]).unwrap();
         assert!(!should_run_background_update_hook(&comp.command));
+
+        assert_eq!(
+            join_remote_shell_argv(&["python3".into(), "-c".into(), "print('hello world')".into()]),
+            "python3 -c 'print('\\''hello world'\\'')'"
+        );
+        let (ed_prog, ed_args) =
+            split_editor_command("\"C:\\Program Files\\VS Code\\Code.exe\" --wait -n").unwrap();
+        assert_eq!(ed_prog, "C:\\Program Files\\VS Code\\Code.exe");
+        assert_eq!(ed_args, vec!["--wait", "-n"]);
     }
 }

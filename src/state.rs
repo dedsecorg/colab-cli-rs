@@ -1,12 +1,58 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use fs2::FileExt;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+
+pub fn validate_session_name(raw: &str) -> Result<&str> {
+    if raw.is_empty()
+        || raw.len() > 128
+        || raw == "."
+        || raw == ".."
+        || raw.contains("..")
+        || !raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        bail!(
+            "Invalid session name {raw:?}: use 1..=128 ASCII letters, digits, '.', '-', or '_' (no '..' or path separators)."
+        );
+    }
+    let stem = raw.split('.').next().unwrap_or(raw);
+    if matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        bail!("Invalid session name {raw:?}: reserved Windows device name.");
+    }
+    Ok(raw)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionState {
@@ -202,6 +248,9 @@ impl LockedFile {
     where
         F: FnOnce(Option<&str>) -> Result<String>,
     {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         let lock_file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -210,29 +259,68 @@ impl LockedFile {
             .open(&self.lock_path)?;
         lock_file.lock_exclusive()?;
 
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&self.path)?;
-
-        let mut existing = String::new();
-        file.read_to_string(&mut existing)?;
+        let existing = match fs::read_to_string(&self.path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                let _ = lock_file.unlock();
+                return Err(e.into());
+            }
+        };
         let input = if existing.trim().is_empty() {
             None
         } else {
             Some(existing.as_str())
         };
 
-        let updated = f_mut(input)?;
-        file.set_len(0)?;
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(updated.as_bytes())?;
-        file.sync_all()?;
+        let updated = match f_mut(input) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = lock_file.unlock();
+                return Err(e);
+            }
+        };
 
+        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)
+            .context("Failed creating temporary state file")?;
+        if let Err(e) = tmp
+            .write_all(updated.as_bytes())
+            .and_then(|()| tmp.flush())
+            .and_then(|()| tmp.as_file().sync_all())
+        {
+            let _ = lock_file.unlock();
+            return Err(e.into());
+        }
+
+        let persist_res = tmp.persist(&self.path);
         let _ = lock_file.unlock();
-        Ok(())
+        persist_res.map(|_| ()).map_err(|e| {
+            anyhow::anyhow!(
+                "Failed atomically persisting '{}': {}",
+                self.path.display(),
+                e.error
+            )
+        })
+    }
+
+    fn parse_or_backup_corrupt<T: DeserializeOwned + Default>(&self, raw: Option<&str>) -> T {
+        let Some(text) = raw.filter(|s| !s.trim().is_empty()) else {
+            return T::default();
+        };
+        match serde_json::from_str::<T>(text) {
+            Ok(val) => val,
+            Err(err) => {
+                let backup = PathBuf::from(format!("{}.corrupt.bak", self.path.display()));
+                let _ = fs::write(&backup, text.as_bytes());
+                eprintln!(
+                    "[colab] Warning: Corrupt JSON in '{}' ({err}); backed up to '{}' and reset.",
+                    self.path.display(),
+                    backup.display()
+                );
+                T::default()
+            }
+        }
     }
 }
 
@@ -266,9 +354,7 @@ impl StateStore {
 
     pub fn add(&self, state: &SessionState) -> Result<()> {
         self.inner.update_locked(|raw| {
-            let mut map: HashMap<String, SessionState> = raw
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or_default();
+            let mut map: HashMap<String, SessionState> = self.inner.parse_or_backup_corrupt(raw);
             map.insert(state.name.clone(), state.clone());
             Ok(serde_json::to_string_pretty(&map)?)
         })
@@ -276,12 +362,20 @@ impl StateStore {
 
     pub fn remove(&self, name: &str) -> Result<()> {
         self.inner.update_locked(|raw| {
-            let mut map: HashMap<String, SessionState> = raw
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or_default();
+            let mut map: HashMap<String, SessionState> = self.inner.parse_or_backup_corrupt(raw);
             map.remove(name);
             Ok(serde_json::to_string_pretty(&map)?)
         })
+    }
+
+    pub fn clear_running(&self, name: &str) {
+        let _ = self.inner.update_locked(|raw| {
+            let mut map: HashMap<String, SessionState> = self.inner.parse_or_backup_corrupt(raw);
+            if let Some(entry) = map.get_mut(name) {
+                entry.running = None;
+            }
+            Ok(serde_json::to_string_pretty(&map)?)
+        });
     }
 }
 
@@ -317,6 +411,7 @@ impl SettingsStore {
         settings
     }
 
+    #[allow(dead_code)]
     pub fn save(&self, settings: &Settings) -> Result<()> {
         let mut clean = settings.clone();
         clean.normalize();
@@ -330,9 +425,7 @@ impl SettingsStore {
     {
         let mut out = Settings::default();
         self.inner.update_locked(|raw| {
-            let mut settings: Settings = raw
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or_default();
+            let mut settings: Settings = self.inner.parse_or_backup_corrupt(raw);
             settings.normalize();
             f(&mut settings)?;
             settings.normalize();
@@ -340,6 +433,21 @@ impl SettingsStore {
             Ok(serde_json::to_string_pretty(&settings)?)
         })?;
         Ok(out)
+    }
+
+    pub fn try_acquire_update_lock(&self) -> Option<File> {
+        let parent = self.inner.path.parent().unwrap_or_else(|| Path::new("."));
+        let _ = fs::create_dir_all(parent);
+        let lock_path = parent.join("self-update.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(lock_path)
+            .ok()?;
+        file.try_lock_exclusive().ok()?;
+        Some(file)
     }
 }
 
@@ -356,11 +464,15 @@ impl HistoryLogger {
         Ok(Self { log_dir })
     }
 
-    fn log_path(&self, session_name: &str) -> PathBuf {
-        self.log_dir.join(format!("{session_name}.jsonl"))
+    fn log_path(&self, session_name: &str) -> Result<PathBuf> {
+        let clean = validate_session_name(session_name)?;
+        Ok(self.log_dir.join(format!("{clean}.jsonl")))
     }
 
     pub fn log_event(&self, session_name: &str, event_type: &str, data: Value) {
+        let Ok(path) = self.log_path(session_name) else {
+            return;
+        };
         let mut obj = match data {
             Value::Object(m) => m,
             _ => serde_json::Map::new(),
@@ -373,11 +485,7 @@ impl HistoryLogger {
             "event_type".to_string(),
             Value::String(event_type.to_string()),
         );
-        if let Ok(mut f) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.log_path(session_name))
-        {
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
             if let Ok(line) = serde_json::to_string(&Value::Object(obj)) {
                 let _ = writeln!(f, "{line}");
             }
@@ -407,13 +515,13 @@ impl HistoryLogger {
     }
 
     pub fn has_history(&self, session_name: &str) -> Result<bool> {
-        self.log_path(session_name)
+        self.log_path(session_name)?
             .try_exists()
             .context("Could not check session history")
     }
 
     pub fn read_history(&self, session_name: &str) -> Result<Vec<Value>> {
-        let path = self.log_path(session_name);
+        let path = self.log_path(session_name)?;
         let raw = match fs::read_to_string(&path) {
             Ok(raw) => raw,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -427,5 +535,59 @@ impl HistoryLogger {
             .filter(|l| !l.trim().is_empty())
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_session_name_blocks_path_traversal_and_accepts_safe_ids() {
+        for valid in [
+            "coder-lab",
+            "run-a1b2c3",
+            "vm_01.gpu",
+            "test-550e8400-e29b-41d4-a716-446655440000",
+        ] {
+            assert_eq!(validate_session_name(valid).unwrap(), valid);
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../evil",
+            "..\\evil",
+            "a/b",
+            "a\\b",
+            "C:vm",
+            "bad..name",
+            "bad name",
+        ] {
+            assert!(validate_session_name(bad).is_err(), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn atomic_state_and_settings_stores_preserve_backups_on_corrupt_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("settings.json");
+        fs::write(&settings_path, "{ broken json ").unwrap();
+
+        let store = SettingsStore::with_path(settings_path.clone()).unwrap();
+        let updated = store
+            .update(|s| {
+                s.auto_update = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(updated.auto_update);
+        assert!(dir.path().join("settings.json.corrupt.bak").is_file());
+
+        let guard1 = store.try_acquire_update_lock();
+        assert!(guard1.is_some());
+        assert!(store.try_acquire_update_lock().is_none());
+        drop(guard1);
+        assert!(store.try_acquire_update_lock().is_some());
     }
 }

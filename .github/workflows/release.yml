@@ -37,11 +37,19 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+          components: rustfmt, clippy
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
         with:
           prefix-key: release-${{ matrix.arch }}
+
+      - name: Check Rust formatting
+        if: matrix.arch == 'x86_64'
+        run: cargo fmt --all -- --check
+
+      - name: Lint with Clippy (${{ matrix.target }})
+        run: cargo clippy --all-targets --target ${{ matrix.target }} --locked -- -D warnings
 
       - name: Run test suite (${{ matrix.target }})
         run: cargo test --target ${{ matrix.target }} --locked
@@ -181,35 +189,54 @@ jobs:
     needs: package-release
     if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_WINGET_PUBLISH != 'false'
     runs-on: windows-latest
+    permissions:
+      contents: read
     env:
       WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+      RELEASE_TAG: ${{ github.ref_name }}
     steps:
-      - name: Check if dedsecorg.ColabCli exists on microsoft/winget-pkgs default branch
+      - name: Check microsoft/winget-pkgs default branch and open PRs
         id: check_winget
         if: env.WINGET_TOKEN != ''
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Net.Http
-          $url = 'https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/d/dedsecorg/ColabCli'
+          $pkgVersion = $env:RELEASE_TAG.TrimStart('v')
           $client = [System.Net.Http.HttpClient]::new()
           $client.DefaultRequestHeaders.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $env:WINGET_TOKEN)
           $client.DefaultRequestHeaders.Accept.ParseAdd('application/vnd.github+json')
           $client.DefaultRequestHeaders.UserAgent.ParseAdd('colab-cli-rs-release')
-          $resp = $client.GetAsync($url).GetAwaiter().GetResult()
+
+          $contentsUrl = 'https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/d/dedsecorg/ColabCli'
+          $resp = $client.GetAsync($contentsUrl).GetAwaiter().GetResult()
           $code = [int]$resp.StatusCode
-          if ($code -eq 200) {
-            Write-Host '[winget] dedsecorg.ColabCli found on microsoft/winget-pkgs default branch.'
-            'exists=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          } elseif ($code -eq 404) {
+          if ($code -eq 404) {
             Write-Host '[winget] Initial package PR not yet merged in microsoft/winget-pkgs (HTTP 404); skipping automated winget-releaser update.'
-            'exists=false' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          } else {
+            'should_submit=false' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            exit 0
+          } elseif ($code -ne 200) {
             $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
             throw "Unexpected HTTP $code checking microsoft/winget-pkgs: $body"
           }
 
+          $q = [System.Uri]::EscapeDataString("repo:microsoft/winget-pkgs is:pr is:open dedsecorg.ColabCli $pkgVersion")
+          $searchUrl = "https://api.github.com/search/issues?q=$q"
+          $sResp = $client.GetAsync($searchUrl).GetAwaiter().GetResult()
+          if ([int]$sResp.StatusCode -eq 200) {
+            $sJson = $sResp.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+            if ($sJson.total_count -gt 0) {
+              $prUrl = $sJson.items[0].html_url
+              Write-Host "[winget] Open PR already exists for dedsecorg.ColabCli $pkgVersion ($prUrl); skipping duplicate submission."
+              'should_submit=false' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+              exit 0
+            }
+          }
+
+          Write-Host "[winget] dedsecorg.ColabCli found on default branch and no open PR for $pkgVersion; ready to submit."
+          'should_submit=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - name: Submit WinGet package update (when WINGET_TOKEN secret is configured)
-        if: env.WINGET_TOKEN != '' && steps.check_winget.outputs.exists == 'true'
+        if: env.WINGET_TOKEN != '' && steps.check_winget.outputs.should_submit == 'true'
         uses: vedantmgoyal9/winget-releaser@v2
         with:
           identifier: dedsecorg.ColabCli

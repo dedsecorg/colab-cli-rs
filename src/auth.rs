@@ -4,14 +4,17 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{DateTime, Duration, Utc};
 use clap::ValueEnum;
 use keyring::Entry;
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::{timeout, Duration as TokioDuration};
 use url::Url;
 use uuid::Uuid;
@@ -164,11 +167,21 @@ fn load_client_config(config_path: Option<&str>) -> Result<InstalledClientConfig
         .context("Invalid client OAuth JSON config")
 }
 
-async fn refresh_user_token(http: &Client, creds: &mut AuthorizedUserToken) -> Result<()> {
-    let refresh_token = creds
-        .refresh_token
-        .as_deref()
-        .context("Missing refresh_token")?;
+#[derive(Debug)]
+enum TokenRefreshError {
+    PermanentRejection(String),
+    Transient(anyhow::Error),
+}
+
+async fn refresh_user_token(
+    http: &Client,
+    creds: &mut AuthorizedUserToken,
+) -> std::result::Result<(), TokenRefreshError> {
+    let Some(refresh_token) = creds.refresh_token.as_deref().filter(|s| !s.is_empty()) else {
+        return Err(TokenRefreshError::PermanentRejection(
+            "Missing refresh_token".to_string(),
+        ));
+    };
 
     let form = [
         ("client_id", creds.client_id.as_str()),
@@ -177,21 +190,42 @@ async fn refresh_user_token(http: &Client, creds: &mut AuthorizedUserToken) -> R
         ("grant_type", "refresh_token"),
     ];
 
-    let resp: TokenExchangeResponse = http
+    let resp = http
         .post(&creds.token_uri)
         .form(&form)
         .send()
-        .await?
-        .error_for_status()
-        .context("Token refresh HTTP error")?
-        .json()
-        .await?;
+        .await
+        .map_err(|e| {
+            TokenRefreshError::Transient(anyhow::anyhow!(
+                "Token refresh transport error: {}",
+                e.without_url()
+            ))
+        })?;
 
-    creds.token = Some(resp.access_token);
-    if let Some(rt) = resp.refresh_token {
+    let status = resp.status();
+    if matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED) {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(TokenRefreshError::PermanentRejection(format!(
+            "Token refresh rejected ({status}): {}",
+            body.chars().take(160).collect::<String>()
+        )));
+    }
+    if !status.is_success() {
+        return Err(TokenRefreshError::Transient(anyhow::anyhow!(
+            "Token refresh temporary HTTP error ({status})"
+        )));
+    }
+
+    let parsed: TokenExchangeResponse = resp
+        .json()
+        .await
+        .map_err(|e| TokenRefreshError::Transient(e.into()))?;
+
+    creds.token = Some(parsed.access_token);
+    if let Some(rt) = parsed.refresh_token {
         creds.refresh_token = Some(rt);
     }
-    if let Some(secs) = resp.expires_in {
+    if let Some(secs) = parsed.expires_in {
         creds.expiry = Some(Utc::now() + Duration::seconds(secs));
     }
     Ok(())
@@ -320,11 +354,14 @@ async fn run_oauth_flow(http: &Client, cfg: &InstalledClientConfig) -> Result<Au
         .post(&cfg.token_uri)
         .form(&form)
         .send()
-        .await?
+        .await
+        .map_err(|e| e.without_url())?
         .error_for_status()
+        .map_err(|e| e.without_url())
         .context("Failed exchanging authorization code")?
         .json()
-        .await?;
+        .await
+        .map_err(|e| e.without_url())?;
 
     Ok(AuthorizedUserToken {
         token: Some(tok.access_token),
@@ -387,15 +424,21 @@ async fn get_oauth2_access_token(
 
     let final_creds = match creds.filter(|c| matches_client_config(config_path, &cfg, c)) {
         Some(c) if is_valid(&c) => c,
-        Some(mut c) => {
-            if refresh_user_token(http, &mut c).await.is_ok() {
+        Some(mut c) => match refresh_user_token(http, &mut c).await {
+            Ok(()) => {
                 needs_save = true;
                 c
-            } else {
+            }
+            Err(TokenRefreshError::PermanentRejection(_)) => {
                 needs_save = true;
                 run_oauth_flow(http, &cfg).await?
             }
-        }
+            Err(TokenRefreshError::Transient(err)) => {
+                return Err(err.context(
+                    "Could not refresh OAuth2 access token due to a transient network/server error (cached refresh token preserved)",
+                ));
+            }
+        },
         None => {
             needs_save = true;
             run_oauth_flow(http, &cfg).await?
@@ -474,23 +517,54 @@ fn nonempty_project(value: String) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-async fn get_adc_access_token(http: &Client) -> Result<String> {
+type AdcTokenCache = HashMap<PathBuf, (String, DateTime<Utc>)>;
+
+fn adc_token_cache() -> &'static AsyncMutex<AdcTokenCache> {
+    static CACHE: OnceLock<AsyncMutex<AdcTokenCache>> = OnceLock::new();
+    CACHE.get_or_init(|| AsyncMutex::new(HashMap::new()))
+}
+
+async fn get_adc_access_token(http: &Client, force_refresh: bool) -> Result<String> {
     let Some(adc_path) = discover_windows_adc_file() else {
-        eprintln!(
+        bail!(
             "No valid default credentials found. To authenticate, run:\n\n\
            \x20 gcloud auth application-default login \\\n\
            \x20     --scopes=openid,https://www.googleapis.com/auth/cloud-platform,\
            https://www.googleapis.com/auth/userinfo.email,\
-           https://www.googleapis.com/auth/colaboratory\n"
+           https://www.googleapis.com/auth/colaboratory"
         );
-        std::process::exit(1);
     };
+
+    if !force_refresh {
+        let guard = adc_token_cache().lock().await;
+        if let Some((tok, exp)) = guard.get(&adc_path) {
+            if !tok.is_empty() && *exp > Utc::now() + Duration::seconds(60) {
+                return Ok(tok.clone());
+            }
+        }
+    }
 
     let raw = fs::read_to_string(&adc_path)?;
     let mut creds: AuthorizedUserToken =
         serde_json::from_str(&raw).context("ADC file is not an authorized_user JSON credential")?;
-    refresh_user_token(http, &mut creds).await?;
-    creds.token.context("Failed minting access token from ADC")
+    match refresh_user_token(http, &mut creds).await {
+        Ok(()) => {}
+        Err(TokenRefreshError::PermanentRejection(msg)) => {
+            bail!("ADC credential refresh rejected: {msg}")
+        }
+        Err(TokenRefreshError::Transient(err)) => return Err(err),
+    }
+    let tok = creds
+        .token
+        .context("Failed minting access token from ADC")?;
+    let exp = creds
+        .expiry
+        .unwrap_or_else(|| Utc::now() + Duration::minutes(55));
+    adc_token_cache()
+        .lock()
+        .await
+        .insert(adc_path, (tok.clone(), exp));
+    Ok(tok)
 }
 
 pub async fn get_access_token(
@@ -501,7 +575,7 @@ pub async fn get_access_token(
 ) -> Result<String> {
     match provider {
         AuthProvider::Oauth2 => get_oauth2_access_token(http, config_path, force_refresh).await,
-        AuthProvider::Adc => get_adc_access_token(http).await,
+        AuthProvider::Adc => get_adc_access_token(http, force_refresh).await,
     }
 }
 
@@ -531,5 +605,42 @@ mod client_config_tests {
         assert!(matches_client_config(None, &cfg, &creds));
         creds.client_id = cfg.client_id.clone();
         assert!(matches_client_config(Some(raw_path), &cfg, &creds));
+    }
+
+    #[tokio::test]
+    async fn transient_refresh_failure_preserves_refresh_token_and_permanent_400_classifies_cleanly(
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for status in ["503 Service Unavailable", "400 Bad Request"] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let pkt = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{{\"error\":\"invalid_grant\"}}  "
+                );
+                let _ = sock.write_all(pkt.as_bytes()).await;
+            }
+        });
+
+        let http = Client::builder().no_proxy().build().unwrap();
+        let mut creds = AuthorizedUserToken {
+            token: None,
+            refresh_token: Some("keep-me".to_string()),
+            token_uri: format!("http://{addr}/token"),
+            client_id: "cid".to_string(),
+            client_secret: "csec".to_string(),
+            scopes: None,
+            expiry: None,
+        };
+
+        let err_503 = refresh_user_token(&http, &mut creds).await.unwrap_err();
+        assert!(matches!(err_503, TokenRefreshError::Transient(_)));
+        assert_eq!(creds.refresh_token.as_deref(), Some("keep-me"));
+
+        let err_400 = refresh_user_token(&http, &mut creds).await.unwrap_err();
+        assert!(matches!(err_400, TokenRefreshError::PermanentRejection(_)));
+        srv.await.unwrap();
     }
 }

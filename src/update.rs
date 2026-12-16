@@ -160,11 +160,7 @@ pub fn normalize_version_str(raw: &str) -> String {
 pub fn is_remote_newer(current: &str, candidate: &str) -> bool {
     match (SemVer::parse(current), SemVer::parse(candidate)) {
         (Ok(cur), Ok(cand)) => cand > cur,
-        _ => {
-            let c_norm = normalize_version_str(current);
-            let r_norm = normalize_version_str(candidate);
-            !r_norm.is_empty() && r_norm != c_norm
-        }
+        _ => false,
     }
 }
 
@@ -331,6 +327,22 @@ fn is_safe_release_tag(tag: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
 }
 
+fn validate_update_endpoint_url(raw: &str) -> Result<()> {
+    let parsed = Url::parse(raw).with_context(|| format!("Invalid update URL '{raw}'"))?;
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            let host = parsed.host_str().unwrap_or("").trim_matches(['[', ']']);
+            if matches!(host, "127.0.0.1" | "::1" | "localhost") {
+                Ok(())
+            } else {
+                bail!("Insecure HTTP update URL '{raw}' is blocked; use https://")
+            }
+        }
+        other => bail!("Unsupported update URL scheme '{other}' in '{raw}'"),
+    }
+}
+
 pub fn build_release_api_urls(
     base_update_url: &str,
     target_tag: Option<&str>,
@@ -339,6 +351,7 @@ pub fn build_release_api_urls(
     if base.is_empty() {
         bail!("Update URL cannot be empty");
     }
+    validate_update_endpoint_url(base)?;
     let Some(raw_tag) = target_tag else {
         return Ok(vec![base.to_string()]);
     };
@@ -490,7 +503,6 @@ pub fn parse_sha256_checksum(raw: &str, expected_filename: &str) -> Result<Strin
                 {
                     return Ok(candidate);
                 }
-                fallback_hex.get_or_insert(candidate);
                 continue;
             }
         }
@@ -537,6 +549,7 @@ fn ambient_github_token_for_url(url: &str) -> Option<String> {
 }
 
 async fn github_get(http: &Client, url: &str, accept_json: bool) -> Result<reqwest::Response> {
+    validate_update_endpoint_url(url)?;
     let build_req = |token: Option<&str>| {
         let mut req = http.get(url).header("User-Agent", UPDATE_USER_AGENT);
         if accept_json {
@@ -1014,6 +1027,10 @@ pub async fn maybe_run_background_update(store: &SettingsStore) {
         return;
     }
 
+    let Some(_update_lock) = store.try_acquire_update_lock() else {
+        return;
+    };
+
     let Ok(check_http) = Client::builder()
         .user_agent(UPDATE_USER_AGENT)
         .connect_timeout(StdDuration::from_millis(BG_CHECK_TIMEOUT_MS))
@@ -1452,6 +1469,13 @@ mod tests {
             digest
         );
         assert!(parse_sha256_checksum("not-a-valid-sha256  colab.exe", "colab.exe").is_err());
+        assert!(parse_sha256_checksum(
+            &format!("SHA256 (colab.exe) = {digest}"),
+            "colab-arm64.exe"
+        )
+        .is_err());
+        assert!(!is_remote_newer("0.5.5", "notices"));
+        assert!(build_release_api_urls("http://evil.example.com/releases/latest", None).is_err());
     }
 
     #[test]

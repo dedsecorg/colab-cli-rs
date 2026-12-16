@@ -86,3 +86,49 @@ fn history_exports_empty_saved_session_and_rejects_unknown_session() {
     assert_success(log().args(["--type", &unknown]).output().unwrap());
     assert_eq!(std::fs::read(&export).unwrap(), b"");
 }
+
+#[test]
+fn cli_rejects_traversal_and_reserved_session_names_and_conflicting_update_flags() {
+    let home = tempfile::tempdir().unwrap();
+    for bad_session in ["../evil", "..\\evil", "CON", "NUL", "COM1"] {
+        let out = colab(home.path())
+            .args(["log", "-s", bad_session])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "expected session {bad_session:?} to fail"
+        );
+    }
+
+    for bad_update in [
+        &["update", "--winget", "--check"][..],
+        &["update", "--check", "status"][..],
+        &["update", "--target", "v0.5.5", "status"][..],
+    ] {
+        let out = colab(home.path()).args(bad_update).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "expected update args {bad_update:?} to fail"
+        );
+    }
+}
+
+#[test]
+fn dev_win_json_propagates_real_exit_code() {
+    let home = tempfile::tempdir().unwrap();
+    let ok_out = colab(home.path())
+        .args(["dev", "--json", "win", "Write-Output 'exit 7'"])
+        .output()
+        .unwrap();
+    assert_success(ok_out);
+
+    let fail_out = colab(home.path())
+        .args(["dev", "--json", "win", "exit 7"])
+        .output()
+        .unwrap();
+    assert_eq!(fail_out.status.code(), Some(7));
+    let doc: serde_json::Value = serde_json::from_slice(&fail_out.stdout).unwrap();
+    assert_eq!(doc["ok"], false);
+    assert_eq!(doc["exit_code"], 7);
+}

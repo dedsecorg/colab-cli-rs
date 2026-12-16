@@ -392,8 +392,20 @@ impl ColabClient {
     async fn issue_raw(
         &self,
         method: Method,
+        url: Url,
+        extra_headers: Option<Vec<(&str, &str)>>,
+        settings_store: Option<&SettingsStore>,
+    ) -> std::result::Result<String, HttpStatusError> {
+        self.issue_raw_with_body(method, url, extra_headers, None, settings_store)
+            .await
+    }
+
+    async fn issue_raw_with_body(
+        &self,
+        method: Method,
         mut url: Url,
         extra_headers: Option<Vec<(&str, &str)>>,
+        json_body: Option<&Value>,
         settings_store: Option<&SettingsStore>,
     ) -> std::result::Result<String, HttpStatusError> {
         if url.host_str() == Some("colab.research.google.com") {
@@ -431,7 +443,9 @@ impl ColabClient {
         }
 
         // Prevent HTTP 411 Length Required on Google Frontends
-        if method == Method::POST {
+        if let Some(body_val) = json_body {
+            req = req.json(body_val);
+        } else if method == Method::POST {
             req = req.body("{}");
         }
 
@@ -452,32 +466,62 @@ impl ColabClient {
 
         if !status.is_success() {
             let mut hint = String::new();
-            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            if status == StatusCode::FORBIDDEN {
                 if let Some(store) = settings_store {
-                    let mut s = store.load();
-                    if url.host_str() == Some("colaboratory.googleapis.com") {
-                        s.public_api_supported = Some(false);
-                        let _ = store.save(&s);
-                        if s.tunnel_api_supported == Some(true) {
-                            hint = " (Public API access denied; pass --no-public-api)".to_string();
-                        }
-                    } else if url.host_str() == Some("colab.research.google.com") {
-                        s.tunnel_api_supported = Some(false);
-                        let _ = store.save(&s);
-                        if s.public_api_supported == Some(true) {
-                            hint = " (Tunnel API access denied; pass --public-api)".to_string();
-                        }
+                    let s = store
+                        .update(|st| {
+                            if url.host_str() == Some("colaboratory.googleapis.com") {
+                                st.public_api_supported = Some(false);
+                            } else if url.host_str() == Some("colab.research.google.com") {
+                                st.tunnel_api_supported = Some(false);
+                            }
+                            Ok(())
+                        })
+                        .unwrap_or_else(|_| store.load());
+                    if url.host_str() == Some("colaboratory.googleapis.com")
+                        && s.tunnel_api_supported == Some(true)
+                    {
+                        hint = " (Public API access denied; pass --no-public-api)".to_string();
+                    } else if url.host_str() == Some("colab.research.google.com")
+                        && s.public_api_supported == Some(true)
+                    {
+                        hint = " (Tunnel API access denied; pass --public-api)".to_string();
                     }
                 }
             }
             if is_public_api && status == StatusCode::FORBIDDEN {
                 hint.push_str(" Check Public API access and API enablement on your quota project, and verify serviceusage.services.use. Set COLAB_QUOTA_PROJECT if applicable, or try --no-public-api.");
             }
+            let safe_endpoint = format!(
+                "{}://{}{}",
+                url.scheme(),
+                url.host_str().unwrap_or(""),
+                url.path()
+            );
             return Err(HttpStatusError {
                 status: Some(status),
                 transient_transport: false,
-                message: format!("Failed {method} {url}: {status}{hint}"),
+                message: format!("Failed {method} {safe_endpoint}: {status}{hint}"),
             });
+        }
+
+        if let Some(store) = settings_store {
+            let cur = store.load();
+            if url.host_str() == Some("colaboratory.googleapis.com")
+                && cur.public_api_supported == Some(false)
+            {
+                let _ = store.update(|st| {
+                    st.public_api_supported = Some(true);
+                    Ok(())
+                });
+            } else if url.host_str() == Some("colab.research.google.com")
+                && cur.tunnel_api_supported == Some(false)
+            {
+                let _ = store.update(|st| {
+                    st.tunnel_api_supported = Some(true);
+                    Ok(())
+                });
+            }
         }
 
         let text = resp.text().await.map_err(transport_error)?;
@@ -509,10 +553,11 @@ impl ColabClient {
     pub async fn check_api_access(&self, settings_store: &SettingsStore) -> (bool, bool) {
         let pub_ok = self.list_assignments_public(None).await.is_ok();
         let tun_ok = self.list_assignments_tunnel(None).await.is_ok();
-        let mut s = settings_store.load();
-        s.public_api_supported = Some(pub_ok);
-        s.tunnel_api_supported = Some(tun_ok);
-        let _ = settings_store.save(&s);
+        let _ = settings_store.update(|s| {
+            s.public_api_supported = Some(pub_ok);
+            s.tunnel_api_supported = Some(tun_ok);
+            Ok(())
+        });
         (pub_ok, tun_ok)
     }
 
@@ -631,7 +676,15 @@ impl ColabClient {
     }
 
     pub async fn unassign(&self, endpoint: &str) -> Result<()> {
-        let url = Url::parse(&format!("{COLAB_DOMAIN}/tun/m/unassign/{endpoint}"))?;
+        let clean_ep = urlencoding::encode(endpoint);
+        if self.use_public_api {
+            let clean_id = endpoint.strip_prefix("runtimes/").unwrap_or(endpoint);
+            let encoded_id = urlencoding::encode(clean_id);
+            let pub_url = Url::parse(&format!("{COLAB_PUBLIC_API}/v1beta/runtimes/{encoded_id}"))?;
+            let _ = self.issue_raw(Method::DELETE, pub_url, None, None).await?;
+            return Ok(());
+        }
+        let url = Url::parse(&format!("{COLAB_DOMAIN}/tun/m/unassign/{clean_ep}"))?;
         let get_val: Value = self
             .issue_json(Method::GET, url.clone(), None, None)
             .await?;
@@ -677,6 +730,12 @@ impl ColabClient {
         targets: &[AllocationTarget],
         policy: AssignPolicy,
     ) -> Result<((String, RuntimeProxyInfo), AllocationTarget)> {
+        if self.use_public_api {
+            return allocate(targets, policy, |idx, budget| {
+                self.try_assign_public(&targets[idx], budget)
+            })
+            .await;
+        }
         // Keep one notebook ID per target so a timed-out POST can be reconciled by GET.
         let urls = targets
             .iter()
@@ -693,6 +752,88 @@ impl ColabClient {
             self.try_assign(&urls[idx], budget)
         })
         .await
+    }
+
+    async fn try_assign_public(
+        &self,
+        target: &AllocationTarget,
+        budget: StdDuration,
+    ) -> Result<(String, RuntimeProxyInfo), AttemptError> {
+        let pub_url = Url::parse(&format!("{COLAB_PUBLIC_API}/v1beta/runtimes"))
+            .map_err(|e| AttemptError::Fatal(e.into()))?;
+        let variant_enum = match target.variant {
+            Variant::Default => "VARIANT_DEFAULT",
+            Variant::Gpu => "VARIANT_GPU",
+            Variant::Tpu => "VARIANT_TPU",
+        };
+        let shape_enum = match target.shape {
+            Shape::Standard => "SHAPE_STANDARD",
+            Shape::HighRam => "SHAPE_HIGHMEM",
+        };
+        let mut spec = serde_json::json!({
+            "variant": variant_enum,
+            "shape": shape_enum,
+        });
+        if target.accelerator != Accelerator::NONE {
+            spec["accelerator"] = Value::String(target.accelerator.as_str().to_string());
+        }
+        let payload = serde_json::json!({ "runtimeSpec": spec });
+        let fut = self.issue_raw_with_body(Method::POST, pub_url, None, Some(&payload), None);
+        let raw = match tokio::time::timeout(budget, fut).await {
+            Ok(Ok(body)) => body,
+            Ok(Err(err)) => return Err(AttemptError::from(err)),
+            Err(_) => {
+                return Err(AttemptError::Transient(
+                    "public API runtime allocation timed out".into(),
+                ))
+            }
+        };
+        let r: Value = serde_json::from_str(&raw)
+            .context("Malformed Public API runtime response")
+            .map_err(AttemptError::Fatal)?;
+        let conn = &r["connectionInfo"];
+        let name = r["name"].as_str().unwrap_or("");
+        let endpoint = conn["endpoint"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| name.strip_prefix("runtimes/").filter(|s| !s.is_empty()))
+            .ok_or_else(|| {
+                AttemptError::Fatal(anyhow::anyhow!(
+                    "Public API allocation response missing runtime endpoint"
+                ))
+            })?
+            .to_string();
+        let url = conn["url"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AttemptError::Fatal(anyhow::anyhow!(
+                    "Public API allocation response missing proxy URL"
+                ))
+            })?
+            .to_string();
+        let token = conn["token"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AttemptError::Fatal(anyhow::anyhow!(
+                    "Public API allocation response missing proxy token"
+                ))
+            })?
+            .to_string();
+        let expires_in = conn["expireTime"]
+            .as_str()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| (dt.with_timezone(&Utc) - Utc::now()).num_seconds().max(0))
+            .unwrap_or(3600);
+        Ok((
+            endpoint,
+            RuntimeProxyInfo {
+                token,
+                token_expires_in_seconds: expires_in,
+                url,
+            },
+        ))
     }
 
     async fn try_assign(
@@ -799,9 +940,11 @@ impl ColabClient {
             .bearer_auth(&self.access_token)
             .query(&params_dry)
             .send()
-            .await?
+            .await
+            .map_err(|e| e.without_url())?
             .text()
-            .await?;
+            .await
+            .map_err(|e| e.without_url())?;
 
         let get_json: Value = serde_json::from_str(Self::strip_xssi(&get_text)).unwrap_or_default();
         let Some(xsrf) = get_json.get("token").and_then(|v| v.as_str()) else {
@@ -817,9 +960,11 @@ impl ColabClient {
             .header("x-goog-colab-token", xsrf)
             .multipart(form)
             .send()
-            .await?
+            .await
+            .map_err(|e| e.without_url())?
             .text()
-            .await?;
+            .await
+            .map_err(|e| e.without_url())?;
 
         let dry_json: Value = serde_json::from_str(Self::strip_xssi(&dry_resp)).unwrap_or_default();
 
@@ -862,7 +1007,8 @@ impl ColabClient {
             .header("x-goog-colab-token", xsrf)
             .multipart(form2)
             .send()
-            .await?;
+            .await
+            .map_err(|e| e.without_url())?;
 
         if !final_resp.status().is_success() {
             bail!(
@@ -929,11 +1075,23 @@ impl ContentsClient {
 
     pub async fn list_dir(&self, remote_path: &str) -> Result<Value> {
         let url = self.build_url(remote_path, None)?;
-        let resp = self.http.get(url).send().await?;
+        let resp = self
+            .http
+            .get(url)
+            .header("X-Colab-Client-Agent", COLAB_CLIENT_AGENT)
+            .header("X-Colab-Runtime-Proxy-Token", &self.token)
+            .send()
+            .await
+            .map_err(|e| e.without_url())?;
         if resp.status() == StatusCode::NOT_FOUND {
             bail!("File or directory not found: {remote_path}");
         }
-        Ok(resp.error_for_status()?.json().await?)
+        Ok(resp
+            .error_for_status()
+            .map_err(|e| e.without_url())?
+            .json()
+            .await
+            .map_err(|e| e.without_url())?)
     }
 
     pub async fn upload(&self, local_path: &Path, remote_path: &str) -> Result<()> {
@@ -951,16 +1109,27 @@ impl ContentsClient {
         let url = self.build_url(remote_path, None)?;
         self.http
             .put(url)
+            .header("X-Colab-Client-Agent", COLAB_CLIENT_AGENT)
+            .header("X-Colab-Runtime-Proxy-Token", &self.token)
             .json(&payload)
             .send()
-            .await?
-            .error_for_status()?;
+            .await
+            .map_err(|e| e.without_url())?
+            .error_for_status()
+            .map_err(|e| e.without_url())?;
         Ok(())
     }
 
     pub async fn download(&self, remote_path: &str, local_path: &Path) -> Result<()> {
         let url = self.build_url(remote_path, Some("1"))?;
-        let resp = self.http.get(url).send().await?;
+        let resp = self
+            .http
+            .get(url)
+            .header("X-Colab-Client-Agent", COLAB_CLIENT_AGENT)
+            .header("X-Colab-Runtime-Proxy-Token", &self.token)
+            .send()
+            .await
+            .map_err(|e| e.without_url())?;
         if resp.status() == StatusCode::NOT_FOUND {
             return Err(HttpStatusError {
                 status: Some(StatusCode::NOT_FOUND),
@@ -969,7 +1138,12 @@ impl ContentsClient {
             }
             .into());
         }
-        let data: Value = resp.error_for_status()?.json().await?;
+        let data: Value = resp
+            .error_for_status()
+            .map_err(|e| e.without_url())?
+            .json()
+            .await
+            .map_err(|e| e.without_url())?;
         if data["type"].as_str() == Some("directory") {
             bail!("Cannot download a directory: {remote_path}");
         }
@@ -990,11 +1164,18 @@ impl ContentsClient {
 
     pub async fn rm(&self, remote_path: &str) -> Result<()> {
         let url = self.build_url(remote_path, None)?;
-        let resp = self.http.delete(url).send().await?;
+        let resp = self
+            .http
+            .delete(url)
+            .header("X-Colab-Client-Agent", COLAB_CLIENT_AGENT)
+            .header("X-Colab-Runtime-Proxy-Token", &self.token)
+            .send()
+            .await
+            .map_err(|e| e.without_url())?;
         if resp.status() == StatusCode::NOT_FOUND {
             bail!("File or directory not found: {remote_path}");
         }
-        resp.error_for_status()?;
+        resp.error_for_status().map_err(|e| e.without_url())?;
         Ok(())
     }
 }

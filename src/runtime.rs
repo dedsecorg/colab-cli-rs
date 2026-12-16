@@ -1,4 +1,4 @@
-use crate::client::{ColabClient, COLAB_CLIENT_AGENT};
+use crate::client::{ColabClient, HttpStatusError, COLAB_CLIENT_AGENT};
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use chrono::Utc;
@@ -58,7 +58,8 @@ impl ColabRuntime {
                 .header("X-Colab-Client-Agent", COLAB_CLIENT_AGENT)
                 .header("X-Colab-Runtime-Proxy-Token", &self.token)
                 .send()
-                .await?;
+                .await
+                .map_err(|e| e.without_url())?;
 
             if resp.status().is_success() {
                 return Ok(existing.clone());
@@ -89,7 +90,9 @@ impl ColabRuntime {
                     }
                     let val: Value = resp
                         .error_for_status()
-                        .context("POST /api/kernels failed")?
+                        .map_err(|e| {
+                            anyhow::anyhow!("POST /api/kernels failed: {}", e.without_url())
+                        })?
                         .json()
                         .await?;
                     let id = val["id"]
@@ -100,14 +103,16 @@ impl ColabRuntime {
                     return Ok(id);
                 }
                 Err(e) => {
-                    last_err = Some(e);
+                    last_err = Some(e.without_url());
                     if attempt < 2 {
                         tokio::time::sleep(Duration::from_secs(2u64.pow(attempt + 1))).await;
                     }
                 }
             }
         }
-        Err(last_err.unwrap().into())
+        Err(last_err
+            .map(anyhow::Error::from)
+            .unwrap_or_else(|| anyhow::anyhow!("Failed starting remote kernel")))
     }
 
     pub async fn restart_kernel(&mut self) -> Result<()> {
@@ -119,8 +124,10 @@ impl ColabRuntime {
             .header("X-Colab-Runtime-Proxy-Token", &self.token)
             .body("{}")
             .send()
-            .await?
-            .error_for_status()?;
+            .await
+            .map_err(|e| e.without_url())?
+            .error_for_status()
+            .map_err(|e| e.without_url())?;
         Ok(())
     }
 
@@ -193,7 +200,7 @@ impl ColabRuntime {
         code: &str,
         allow_stdin: bool,
         idle_timeout_secs: Option<f64>,
-        mut on_output: Option<&mut dyn FnMut(&Value)>,
+        mut on_output: Option<&mut (dyn FnMut(&Value) + Send)>,
         drive_hook_ctx: Option<(&ColabClient, &str)>,
     ) -> Result<Vec<Value>> {
         let kid = self.ensure_kernel().await?;
@@ -277,7 +284,12 @@ impl ColabRuntime {
                     let _ = ws.send(Message::Pong(p)).await;
                     continue;
                 }
-                Message::Close(_) => break,
+                Message::Close(_) => {
+                    if saw_idle && reply_content.is_some() {
+                        break;
+                    }
+                    bail!("Kernel WebSocket closed unexpectedly before execution completed.");
+                }
                 _ => continue,
             };
 
@@ -365,8 +377,32 @@ impl ColabRuntime {
                     let prompt = msg["content"]["prompt"].as_str().unwrap_or("");
                     print!("{prompt}");
                     io::stdout().flush()?;
-                    let mut line = String::new();
-                    if io::stdin().read_line(&mut line)? == 0 {
+                    let mut stdin_fut =
+                        tokio::task::spawn_blocking(|| -> io::Result<(usize, String)> {
+                            let mut line = String::new();
+                            let n = io::stdin().read_line(&mut line)?;
+                            Ok((n, line))
+                        });
+
+                    let (n_read, line) = loop {
+                        tokio::select! {
+                            res = &mut stdin_fut => {
+                                break res.context("stdin reader task failed")??;
+                            }
+                            maybe_ws = ws.next() => {
+                                match maybe_ws {
+                                    Some(Ok(Message::Ping(p))) => {
+                                        let _ = ws.send(Message::Pong(p)).await;
+                                    }
+                                    Some(Ok(Message::Close(_))) | None => {
+                                        bail!("Kernel WebSocket closed while waiting for stdin.");
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    };
+                    if n_read == 0 {
                         let _ = ws.close(None).await;
                         bail!("Kernel requested input, but stdin is closed.");
                     }
@@ -378,6 +414,12 @@ impl ColabRuntime {
                         msg["header"].clone(),
                     );
                     ws.send(Message::Text(reply.to_string())).await?;
+                }
+                "input_request" => {
+                    let _ = ws.close(None).await;
+                    bail!(
+                        "Kernel requested interactive stdin input (`input()`), which is disabled in non-interactive execution."
+                    );
                 }
                 "status" => {
                     if msg["content"]["execution_state"].as_str() == Some("idle") {
@@ -418,8 +460,26 @@ impl ColabRuntime {
 }
 
 pub fn is_terminal_error(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(http_err) = cause.downcast_ref::<HttpStatusError>() {
+            if matches!(
+                http_err.status,
+                Some(StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED)
+            ) {
+                return true;
+            }
+        }
+        if let Some(req_err) = cause.downcast_ref::<reqwest::Error>() {
+            if matches!(
+                req_err.status(),
+                Some(StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED)
+            ) {
+                return true;
+            }
+        }
+    }
     let s = err.to_string();
-    s.contains("404") || s.contains("401")
+    s.contains("HTTP 404") || s.contains("HTTP 401")
 }
 
 pub fn is_system_exit(out: &Value) -> bool {
@@ -526,5 +586,26 @@ pub fn render_output_item(out: &Value, output_image: Option<&Path>, script_mode:
             eprintln!("{ename}: {evalue}");
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_error_detector_matches_http_401_404_without_false_positive_substrings() {
+        assert!(is_terminal_error(&anyhow::anyhow!(
+            "HTTP 401: Runtime proxy token expired or invalid"
+        )));
+        assert!(is_terminal_error(&anyhow::anyhow!(
+            "HTTP 404: Runtime session lost"
+        )));
+        assert!(!is_terminal_error(&anyhow::anyhow!(
+            "Timeout waiting for kernel output: no message for 404s. Use --timeout 0 to disable."
+        )));
+        assert!(!is_terminal_error(&anyhow::anyhow!(
+            "Connection refused on 127.0.0.1:14040"
+        )));
     }
 }

@@ -21,7 +21,14 @@ pub const REMOTE_PAD_READY: &str = "/content/scratch/.toolchains/.ready";
 pub const REMOTE_PAD_SCRIPT: &str = "/content/scratch/.toolchains/pad-ctl.sh";
 pub const REMOTE_PAD_LOG: &str = "/content/scratch/.toolchains/bootstrap.log";
 pub const REMOTE_PAD_BRIDGE_PORT: u16 = 9932;
-pub const PAD_BRIDGE_DEFAULT_TOKEN: &str = "colab-pad-mux-v1";
+
+pub fn generate_pad_bridge_token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
 
 type LiveCredMap = std::collections::HashMap<String, (String, String)>;
 static LIVE_CRED_BY_URL: std::sync::OnceLock<std::sync::Mutex<LiveCredMap>> =
@@ -88,42 +95,37 @@ pub async fn touch_runtime_keepalive(session_name: &str, params: &KernelFallback
     let kid_cl = params.kernel_id.lock().ok().and_then(|g| g.clone());
     let sid_cl = params.session_id.clone();
 
-    let res = tokio::task::spawn_blocking(move || -> Result<String> {
-        let rt_loop = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        rt_loop.block_on(async move {
-            let mut rt = ColabRuntime::new(
-                http_cl.clone(),
-                &url_cl,
-                &tok_cl,
-                kid_cl.clone(),
-                sid_cl.clone(),
-            );
-            match rt.ensure_kernel().await {
-                Ok(active_kid) => {
-                    if rt
-                        .execute_code("pass", true, Some(15.0), None, None)
-                        .await
-                        .is_ok()
-                    {
-                        return Ok(active_kid);
-                    }
+    let res: Result<String> = async {
+        let mut rt = ColabRuntime::new(
+            http_cl.clone(),
+            &url_cl,
+            &tok_cl,
+            kid_cl.clone(),
+            sid_cl.clone(),
+        );
+        match rt.ensure_kernel().await {
+            Ok(active_kid) => {
+                if rt
+                    .execute_code("pass", true, Some(15.0), None, None)
+                    .await
+                    .is_ok()
+                {
+                    return Ok(active_kid);
                 }
-                Err(_) if kid_cl.is_some() => {}
-                Err(e) => return Err(e),
             }
-            let mut fresh_rt = ColabRuntime::new(http_cl, &url_cl, &tok_cl, None, sid_cl);
-            let new_kid = fresh_rt.ensure_kernel().await?;
-            let _ = fresh_rt
-                .execute_code("pass", true, Some(15.0), None, None)
-                .await?;
-            Ok(new_kid)
-        })
-    })
+            Err(_) if kid_cl.is_some() => {}
+            Err(e) => return Err(e),
+        }
+        let mut fresh_rt = ColabRuntime::new(http_cl, &url_cl, &tok_cl, None, sid_cl);
+        let new_kid = fresh_rt.ensure_kernel().await?;
+        let _ = fresh_rt
+            .execute_code("pass", true, Some(15.0), None, None)
+            .await?;
+        Ok(new_kid)
+    }
     .await;
 
-    if let Ok(Ok(valid_kid)) = res {
+    if let Ok(valid_kid) = res {
         if let Ok(mut guard) = params.kernel_id.lock() {
             *guard = Some(valid_kid);
         }
@@ -605,6 +607,7 @@ pub fn split_multiline_leading_slash_cmd(input: &str) -> Option<(String, String)
 fn is_safe_version_token(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 40
+        && !s.starts_with('-')
         && !s.contains("..")
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
@@ -613,6 +616,7 @@ fn is_safe_version_token(s: &str) -> bool {
 fn is_safe_pkg_token(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
+        && !s.starts_with('-')
         && !s.contains("..")
         && s.chars().all(|c| {
             c.is_ascii_alphanumeric() || matches!(c, '@' | '/' | '.' | '-' | '_' | '+' | '=' | '~')
@@ -620,13 +624,15 @@ fn is_safe_pkg_token(s: &str) -> bool {
 }
 
 pub fn build_remote_bridge_launch_cmd(port: u16, token: &str) -> String {
-    let py_bridge = r#"import base64, http.server, json, os, signal, socketserver, subprocess, sys, time, urllib.request
+    let py_bridge = r#"import base64, hmac, http.server, json, os, signal, socketserver, subprocess, sys, time, urllib.request
 
 PORT = int(sys.argv[1])
 TOKEN = sys.argv[2]
+MAX_BODY_BYTES = 64 * 1024 * 1024
 TC_DIR = "/content/scratch/.toolchains"
 WORK_DIR = "/content/scratch/work"
 PID_FILE = TC_DIR + "/.bridge.pid"
+TOK_FILE = TC_DIR + "/.bridge.token"
 os.makedirs(TC_DIR, exist_ok=True)
 os.makedirs(WORK_DIR, exist_ok=True)
 
@@ -660,6 +666,13 @@ try:
 except Exception:
     pass
 
+with open(TOK_FILE, "w") as tf:
+    tf.write(TOKEN)
+try:
+    os.chmod(TOK_FILE, 0o600)
+except Exception:
+    pass
+
 with open(PID_FILE, "w") as f:
     f.write(str(os.getpid()))
 
@@ -681,7 +694,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _check_auth(self):
-        if self.headers.get("Origin") or self.headers.get("X-Colab-Pad-Token", "") != TOKEN:
+        provided = self.headers.get("X-Colab-Pad-Token", "")
+        if self.headers.get("Origin") or not hmac.compare_digest(provided, TOKEN):
             self._send_json(403, {"error": "forbidden"})
             return False
         return True
@@ -701,6 +715,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send_json(404, {"error": "not_found"})
             return
         length = int(self.headers.get("Content-Length", "0"))
+        if length < 0 or length > MAX_BODY_BYTES:
+            self._send_json(413, {"error": "payload_too_large"})
+            return
         body = json.loads(self.rfile.read(length).decode("utf-8"))
         cmd = body.get("cmd", "")
         in_b64 = body.get("stdin_b64", "")
@@ -772,6 +789,23 @@ fn bridge_state_file_path(session_name: &str) -> Option<PathBuf> {
     crate::state::default_colab_dir()
         .ok()
         .map(|d| d.join(format!("pad-bridge-{safe}.json")))
+}
+
+pub fn load_or_generate_pad_bridge_token(session_name: &str) -> String {
+    if let Some(path) = bridge_state_file_path(session_name) {
+        if let Ok(raw) = fs::read_to_string(path) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if let Some(tok) = val
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .filter(|s| s.len() >= 32 && s.chars().all(|c| c.is_ascii_alphanumeric()))
+                {
+                    return tok.to_string();
+                }
+            }
+        }
+    }
+    generate_pad_bridge_token()
 }
 
 pub fn save_local_pad_bridge_info(session_name: &str, endpoint: &str, token: &str) {
@@ -897,8 +931,14 @@ async fn exec_via_kernel_params(
         "import base64, json, subprocess\n\
          _cmd = base64.b64decode('{cmd_b64}').decode('utf-8')\n\
          _inp = base64.b64decode('{in_b64}') if '{in_b64}' else None\n\
-         _p = subprocess.run(['/bin/bash', '-c', _cmd], input=_inp, capture_output=True, timeout={timeout_secs})\n\
-         _res = json.dumps({{'code': _p.returncode, 'stdout': _p.stdout.decode('utf-8', 'replace'), 'stderr': _p.stderr.decode('utf-8', 'replace')}})\n\
+         try:\n\
+             _p = subprocess.run(['/bin/bash', '-c', _cmd], input=_inp, capture_output=True, timeout={timeout_secs})\n\
+             _code, _out_b, _err_b = _p.returncode, _p.stdout, _p.stderr\n\
+         except subprocess.TimeoutExpired as _e:\n\
+             _code = 124\n\
+             _out_b = _e.stdout if isinstance(_e.stdout, bytes) else b''\n\
+             _err_b = (_e.stderr if isinstance(_e.stderr, bytes) else b'') + b'\\nCommand timed out after {timeout_secs}s'\n\
+         _res = json.dumps({{'code': _code, 'stdout': _out_b.decode('utf-8', 'replace'), 'stderr': _err_b.decode('utf-8', 'replace')}})\n\
          print('__COLAB_PAD_B64__:' + base64.b64encode(_res.encode('utf-8')).decode('ascii') + ':__END_PAD_B64__')\n"
     );
     let http_cl = params.http.clone();
@@ -906,21 +946,11 @@ async fn exec_via_kernel_params(
     let kid_cl = params.kernel_id.lock().ok().and_then(|g| g.clone());
     let sid_cl = params.session_id.clone();
     let t_budget = timeout_secs as f64 + 15.0;
-    let (used_kid, msgs) = tokio::task::spawn_blocking(move || -> Result<(String, Vec<Value>)> {
-        let rt_loop = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        rt_loop.block_on(async move {
-            let mut rt = ColabRuntime::new(http_cl, &url_cl, &tok_cl, kid_cl, sid_cl);
-            let active_kid = rt.ensure_kernel().await?;
-            let out = rt
-                .execute_code(&py, false, Some(t_budget), None, None)
-                .await?;
-            Ok((active_kid, out))
-        })
-    })
-    .await
-    .context("Scratchpad kernel worker task panicked")??;
+    let mut rt = ColabRuntime::new(http_cl, &url_cl, &tok_cl, kid_cl, sid_cl);
+    let used_kid = rt.ensure_kernel().await?;
+    let msgs = rt
+        .execute_code(&py, false, Some(t_budget), None, None)
+        .await?;
     if let Ok(mut guard) = params.kernel_id.lock() {
         *guard = Some(used_kid);
     }
@@ -1035,19 +1065,35 @@ impl PadTransport {
                 let mut child = cmd
                     .spawn()
                     .context("Failed launching OpenSSH client for scratchpad")?;
-                if let Some(input) = stdin_bytes {
-                    if let Some(mut sin) = child.stdin.take() {
-                        let _ = sin.write_all(input).await;
-                        let _ = sin.shutdown().await;
-                    }
-                }
-                let out = tokio::time::timeout(
+                let stdin_task = if let Some(input) = stdin_bytes {
+                    child.stdin.take().map(|mut sin| {
+                        let owned = input.to_vec();
+                        tokio::spawn(async move {
+                            let _ = sin.write_all(&owned).await;
+                            let _ = sin.shutdown().await;
+                        })
+                    })
+                } else {
+                    None
+                };
+                let wait_res = tokio::time::timeout(
                     Duration::from_secs(timeout_secs),
                     child.wait_with_output(),
                 )
-                .await
-                .map_err(|_| anyhow!("Remote scratchpad command timed out after {timeout_secs}s"))?
-                .context("SSH scratchpad execution failed")?;
+                .await;
+                if let Some(ref t) = stdin_task {
+                    if wait_res.is_err() {
+                        t.abort();
+                    }
+                }
+                let out = wait_res
+                    .map_err(|_| {
+                        anyhow!("Remote scratchpad command timed out after {timeout_secs}s")
+                    })?
+                    .context("SSH scratchpad execution failed")?;
+                if let Some(t) = stdin_task {
+                    let _ = t.await;
+                }
 
                 let code = out.status.code().unwrap_or(1);
                 let stdout = String::from_utf8_lossy(&out.stdout).to_string();
@@ -1107,11 +1153,23 @@ impl PadTransport {
                     })
                 });
 
-                let status = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait())
-                    .await
-                    .map_err(|_| {
-                        anyhow!("Remote scratchpad command timed out after {timeout_secs}s")
-                    })??;
+                let status =
+                    match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait())
+                        .await
+                    {
+                        Ok(res) => res?,
+                        Err(_) => {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            if let Some(t) = stdout_task {
+                                t.abort();
+                            }
+                            if let Some(t) = stderr_task {
+                                t.abort();
+                            }
+                            bail!("Remote scratchpad command timed out after {timeout_secs}s");
+                        }
+                    };
 
                 if let Some(t) = stdout_task {
                     let _ = t.await;
@@ -1339,23 +1397,23 @@ impl PadPackageSpec {
             Self::CargoAdd(spec) => {
                 let q = shell_single_quote(spec);
                 format!(
-                    "if [ ! -f Cargo.toml ]; then cargo init --bin --name pad_app .; fi && cargo add {q}"
+                    "if [ ! -f Cargo.toml ]; then cargo init --bin --name pad_app .; fi && cargo add -- {q}"
                 )
             }
             Self::CargoBinstall(spec) => {
                 let q = shell_single_quote(spec);
-                format!("cargo-binstall -y --no-symlinks {q}")
+                format!("cargo-binstall -y --no-symlinks -- {q}")
             }
             Self::NpmInstall(spec) => {
                 let q = shell_single_quote(spec);
                 format!(
-                    "if [ ! -f package.json ]; then npm init -y >/dev/null; fi && npm install {q}"
+                    "if [ ! -f package.json ]; then npm init -y >/dev/null; fi && npm install -- {q}"
                 )
             }
             Self::UvPipInstall(spec) => {
                 let q = shell_single_quote(spec);
                 format!(
-                    "if [ ! -d .venv ]; then uv venv .venv; fi && uv pip install --python .venv/bin/python {q}"
+                    "if [ ! -d .venv ]; then uv venv .venv; fi && uv pip install --python .venv/bin/python -- {q}"
                 )
             }
             Self::GitClone { repo, git_ref, dir } => {
@@ -1372,10 +1430,10 @@ impl PadPackageSpec {
                     Some(r) => {
                         let q_ref = shell_single_quote(r);
                         format!(
-                            "rm -rf {q_dir} && git clone --depth 1 --branch {q_ref} {q_url} {q_dir}"
+                            "rm -rf -- {q_dir} && git clone --depth 1 --branch {q_ref} -- {q_url} {q_dir}"
                         )
                     }
-                    None => format!("rm -rf {q_dir} && git clone --depth 1 {q_url} {q_dir}"),
+                    None => format!("rm -rf -- {q_dir} && git clone --depth 1 -- {q_url} {q_dir}"),
                 }
             }
             Self::ZigFetch(url) => {
@@ -2070,12 +2128,24 @@ install_python() {
 
 start_bridge() {
   local bport="${1:-9932}"
-  local btok="${2:-colab-pad-mux-v1}"
+  local btok="${2:-}"
+  if [ -z "$btok" ]; then
+    if [ -s "$PAD_TC/.bridge.token" ]; then
+      btok="$(cat "$PAD_TC/.bridge.token")"
+    else
+      btok="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+    fi
+  fi
+  umask 077
+  printf '%s' "$btok" > "$PAD_TC/.bridge.token"
+  chmod 600 "$PAD_TC/.bridge.token" 2>/dev/null || true
+  umask 022
   cat > "$PAD_TC/pad-bridge.py" <<'PYBRIDGE'
-import base64, http.server, json, os, signal, socketserver, subprocess, sys, time
+import base64, hmac, http.server, json, os, signal, socketserver, subprocess, sys, time
 
 PORT = int(sys.argv[1])
 TOKEN = sys.argv[2]
+MAX_BODY_BYTES = 64 * 1024 * 1024
 TC_DIR = "/content/scratch/.toolchains"
 WORK_DIR = "/content/scratch/work"
 PID_FILE = TC_DIR + "/.bridge.pid"
@@ -2115,7 +2185,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _check_auth(self):
-        if self.headers.get("Origin") or self.headers.get("X-Colab-Pad-Token", "") != TOKEN:
+        provided = self.headers.get("X-Colab-Pad-Token", "")
+        if self.headers.get("Origin") or not hmac.compare_digest(provided, TOKEN):
             self._send_json(403, {"error": "forbidden"})
             return False
         return True
@@ -2135,6 +2206,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send_json(404, {"error": "not_found"})
             return
         length = int(self.headers.get("Content-Length", "0"))
+        if length < 0 or length > MAX_BODY_BYTES:
+            self._send_json(413, {"error": "payload_too_large"})
+            return
         body = json.loads(self.rfile.read(length).decode("utf-8"))
         cmd = body.get("cmd", "")
         in_b64 = body.get("stdin_b64", "")
@@ -2181,11 +2255,11 @@ case "$cmd" in
     ensure_win_shims
     ;;
   bridge)
-    start_bridge "${1:-9932}" "${2:-colab-pad-mux-v1}"
+    start_bridge "${1:-9932}" "${2:-}"
     ;;
   warm)
     ensure_win_shims
-    start_bridge 9932 colab-pad-mux-v1
+    start_bridge 9932 ""
     if [ -f "$PAD_TC/.ready" ]; then exit 0; fi
     install_zig latest &
     p_zig=$!
@@ -2265,21 +2339,20 @@ pub async fn bootstrap_remote_bridge_via_kernel(
     session_name: &str,
     params: &KernelFallbackParams,
     autowarm: bool,
-) -> Result<()> {
+) -> Result<String> {
     let ktx = PadTransport::Kernel {
         session_name: session_name.to_string(),
         params: params.clone(),
     };
     ensure_ctl_script(&ktx).await?;
+    let bridge_tok = generate_pad_bridge_token();
     let cmd = if autowarm {
         format!(
-            "/bin/bash {REMOTE_PAD_SCRIPT} bridge {REMOTE_PAD_BRIDGE_PORT} {PAD_BRIDGE_DEFAULT_TOKEN} && {}",
+            "/bin/bash {REMOTE_PAD_SCRIPT} bridge {REMOTE_PAD_BRIDGE_PORT} {bridge_tok} && {}",
             build_autowarm_shell_cmd()
         )
     } else {
-        format!(
-            "/bin/bash {REMOTE_PAD_SCRIPT} bridge {REMOTE_PAD_BRIDGE_PORT} {PAD_BRIDGE_DEFAULT_TOKEN}"
-        )
+        format!("/bin/bash {REMOTE_PAD_SCRIPT} bridge {REMOTE_PAD_BRIDGE_PORT} {bridge_tok}")
     };
     let res = ktx.exec_bash_captured(&cmd, None, 20).await?;
     if res.code != 0 {
@@ -2289,7 +2362,7 @@ pub async fn bootstrap_remote_bridge_via_kernel(
             res.stderr.trim()
         );
     }
-    Ok(())
+    Ok(bridge_tok)
 }
 
 pub async fn trigger_autowarm(transport: &PadTransport) -> Result<()> {
@@ -2908,8 +2981,9 @@ pub fn summarize_pad_tool_args(raw_args: &str) -> String {
         }
     }
     let trimmed = raw_args.trim();
-    if trimmed.len() > 72 {
-        format!("{}...", &trimmed[..72])
+    if trimmed.chars().count() > 72 {
+        let head: String = trimmed.chars().take(72).collect();
+        format!("{head}...")
     } else {
         trimmed.to_string()
     }
@@ -3464,7 +3538,7 @@ pub fn format_local_win_status(
         format!("\n    {}", binaries.join("\n    "))
     };
     format!(
-        "[win] Local sandbox: {} (exists={})\n\
+        "[win] Local working dir: {} (exists={})\n\
          \x20 auto tool: {} | default timeout: {}s | files: {} ({} bytes)\n\
          \x20 Windows binaries (.exe/.dll): {}",
         base.display(),
@@ -3730,6 +3804,35 @@ pub async fn execute_win_tool_with_timeout(
     .await
 }
 
+fn kill_windows_process_tree_by_pid(pid: Option<u32>) {
+    #[cfg(windows)]
+    if let Some(p) = pid {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &p.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+    }
+}
+
+struct ChildTreeKillGuard {
+    pid: Option<u32>,
+    disarmed: bool,
+}
+
+impl Drop for ChildTreeKillGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            kill_windows_process_tree_by_pid(self.pid);
+        }
+    }
+}
+
 pub async fn execute_win_tool_with_options(
     pad_transport: Option<&PadTransport>,
     workspace_root: &Path,
@@ -3737,21 +3840,39 @@ pub async fn execute_win_tool_with_options(
     default_timeout_secs: u64,
     allow_workspace_root: bool,
 ) -> (String, String) {
+    let (rep, sum, _) = execute_win_tool_detailed(
+        pad_transport,
+        workspace_root,
+        raw_args,
+        default_timeout_secs,
+        allow_workspace_root,
+    )
+    .await;
+    (rep, sum)
+}
+
+pub async fn execute_win_tool_detailed(
+    pad_transport: Option<&PadTransport>,
+    workspace_root: &Path,
+    raw_args: &str,
+    default_timeout_secs: u64,
+    allow_workspace_root: bool,
+) -> (String, String, Option<i32>) {
     let args: Value = match serde_json::from_str(raw_args) {
         Ok(v) => v,
         Err(e) => {
             let msg = format!("Invalid JSON tool arguments: {e}");
-            return (msg.clone(), msg);
+            return (msg.clone(), msg, None);
         }
     };
     let Some(command) = args.get("command").and_then(Value::as_str) else {
         let msg = "Missing required 'command' parameter for win_exec.".to_string();
-        return (msg.clone(), msg);
+        return (msg.clone(), msg, None);
     };
     let use_root = args.get("root").and_then(Value::as_bool).unwrap_or(false);
     if use_root && !allow_workspace_root {
         let msg = "win_exec root=true is disabled; enable Developer Mode workspace-root access via `/dev root on` or `colab dev win --root`.".to_string();
-        return (msg.clone(), msg);
+        return (msg.clone(), msg, None);
     }
     let sync_from_pad = args
         .get("sync_from_pad")
@@ -3771,7 +3892,7 @@ pub async fn execute_win_tool_with_options(
             Ok(s) => Some(s),
             Err(e) => {
                 let msg = format!("win_exec invalid sync_subpath: {e}");
-                return (msg.clone(), msg);
+                return (msg.clone(), msg, None);
             }
         },
         _ => None,
@@ -3787,7 +3908,7 @@ pub async fn execute_win_tool_with_options(
                 }
                 Err(e) => {
                     let msg = format!("win_exec sync_from_pad failed: {e}");
-                    return (msg.clone(), msg);
+                    return (msg.clone(), msg, None);
                 }
             }
         }
@@ -3804,7 +3925,7 @@ pub async fn execute_win_tool_with_options(
             Ok(s) => s,
             Err(e) => {
                 let msg = format!("win_exec invalid workdir: {e}");
-                return (msg.clone(), msg);
+                return (msg.clone(), msg, None);
             }
         },
         None => String::new(),
@@ -3816,7 +3937,7 @@ pub async fn execute_win_tool_with_options(
     };
     if let Err(e) = fs::create_dir_all(&exec_dir) {
         let msg = format!("win_exec failed creating '{}': {e}", exec_dir.display());
-        return (msg.clone(), msg);
+        return (msg.clone(), msg, None);
     }
 
     let mut child_cmd = if cfg!(windows) {
@@ -3829,6 +3950,8 @@ pub async fn execute_win_tool_with_options(
             "-Command",
             command,
         ]);
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        c.creation_flags(CREATE_NEW_PROCESS_GROUP);
         c
     } else {
         let mut c = tokio::process::Command::new("/bin/sh");
@@ -3842,19 +3965,46 @@ pub async fn execute_win_tool_with_options(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let child = match child_cmd.spawn() {
+    let mut child = match child_cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             let msg = format!("win_exec spawn failed: {e}");
-            return (msg.clone(), msg);
+            return (msg.clone(), msg, None);
         }
     };
 
-    match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await {
-        Ok(Ok(out)) => {
-            let code = out.status.code().unwrap_or(1);
-            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let mut tree_guard = ChildTreeKillGuard {
+        pid: child.id(),
+        disarmed: false,
+    };
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let read_out = async {
+        let mut buf = Vec::new();
+        if let Some(ref mut s) = stdout_pipe {
+            let _ = tokio::io::AsyncReadExt::read_to_end(s, &mut buf).await;
+        }
+        buf
+    };
+    let read_err = async {
+        let mut buf = Vec::new();
+        if let Some(ref mut s) = stderr_pipe {
+            let _ = tokio::io::AsyncReadExt::read_to_end(s, &mut buf).await;
+        }
+        buf
+    };
+
+    let timed_res = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+        tokio::join!(child.wait(), read_out, read_err)
+    })
+    .await;
+
+    match timed_res {
+        Ok((Ok(status), stdout_bytes, stderr_bytes)) => {
+            tree_guard.disarmed = true;
+            let code = status.code().unwrap_or(1);
+            let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
+            let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
 
             if sync_to_pad {
                 if let Some(tx) = pad_transport {
@@ -3873,7 +4023,7 @@ pub async fn execute_win_tool_with_options(
                             let msg = format!(
                                 "win_exec sync_to_pad failed after command exit {code}: {e}"
                             );
-                            return (msg.clone(), msg);
+                            return (msg.clone(), msg, None);
                         }
                     }
                 }
@@ -3905,15 +4055,23 @@ pub async fn execute_win_tool_with_options(
                 exec_dir.display(),
                 timeout_secs
             );
-            (report, summary)
+            (report, summary, Some(code))
         }
-        Ok(Err(e)) => {
+        Ok((Err(e), _, _)) => {
+            kill_windows_process_tree_by_pid(tree_guard.pid);
+            tree_guard.disarmed = true;
+            let _ = child.kill().await;
+            let _ = child.wait().await;
             let msg = format!("win_exec wait failed: {e}");
-            (msg.clone(), msg)
+            (msg.clone(), msg, None)
         }
         Err(_) => {
+            kill_windows_process_tree_by_pid(tree_guard.pid);
+            tree_guard.disarmed = true;
+            let _ = child.kill().await;
+            let _ = child.wait().await;
             let msg = format!("win_exec timed out after {timeout_secs}s.");
-            (msg.clone(), msg)
+            (msg.clone(), msg, None)
         }
     }
 }
@@ -3959,6 +4117,13 @@ mod tests {
         assert!(gh.to_shell_snippet().contains("--depth 1 --branch 'b5000'"));
 
         assert!(PadPackageSpec::parse("crate:bad;whoami").is_err());
+        assert!(PadPackageSpec::parse("npm:--eval=evil").is_err());
+        assert!(PadPackageSpec::parse("binstall:--root=/tmp").is_err());
+        assert!(PadPackageSpec::parse("gh:owner/repo@--upload-pack=evil").is_err());
+        assert!(ToolchainSpec::parse("rust@--help").is_err());
+        assert_eq!(generate_pad_bridge_token().len(), 64);
+        let utf8_pad_args = "æøå—".repeat(40);
+        assert!(summarize_pad_tool_args(&utf8_pad_args).ends_with("..."));
         assert!(validate_safe_rel_path("../etc/passwd").is_err());
         assert!(validate_safe_rel_path("/abs/path").is_err());
         assert_eq!(

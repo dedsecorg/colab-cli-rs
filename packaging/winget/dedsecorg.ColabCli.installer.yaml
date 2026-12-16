@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
 
 PackageIdentifier: dedsecorg.ColabCli
-PackageVersion: 0.5.4
+PackageVersion: 0.5.5
 InstallerLocale: en-US
 InstallerType: zip
 NestedInstallerType: portable
@@ -14,7 +14,10 @@ Commands:
 ReleaseDate: 2026-12-16
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/dedsecorg/colab-cli-rs/releases/download/v0.5.4/colab-windows-x86_64-v0.5.4.zip
-    InstallerSha256: 2401880042FCF355C8191E40F7F33FFA3C970F44D05E8A2F119A4CB95F1B3440
+    InstallerUrl: https://github.com/dedsecorg/colab-cli-rs/releases/download/v0.5.5/colab-windows-x86_64-v0.5.5.zip
+    InstallerSha256: 7175C6B954F84B23EE29D2DA936C9AED8BB88C50965A8E9C54408972AE02E26F
+  - Architecture: arm64
+    InstallerUrl: https://github.com/dedsecorg/colab-cli-rs/releases/download/v0.5.5/colab-windows-arm64-v0.5.5.zip
+    InstallerSha256: 4FA660F81FDC384433ED1F000F1EFF5E594F07F2E5A2D9C4AF55142B0CC1E791
 ManifestType: installer
 ManifestVersion: 1.10.0

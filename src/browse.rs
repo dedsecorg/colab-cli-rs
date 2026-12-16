@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use anyhow::{anyhow, bail, Context, Result};
+use futures_util::StreamExt;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -398,6 +399,56 @@ pub enum GitHubTarget {
     },
 }
 
+fn is_safe_gh_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 100
+        && s != "."
+        && s != ".."
+        && !s.contains("..")
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn is_safe_gh_ref(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s != "."
+        && s != ".."
+        && !s.contains("..")
+        && !s.starts_with('-')
+        && !s
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '?' | '#' | '\\' | ' '))
+}
+
+fn is_safe_gh_commit_sha(s: &str) -> bool {
+    (7..=40).contains(&s.len()) && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn sanitize_gh_rel_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '?' | '#'))
+    {
+        return None;
+    }
+    let mut clean = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        clean.push(seg);
+    }
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.join("/"))
+    }
+}
+
 impl GitHubTarget {
     pub fn parse(raw: &str) -> Option<Self> {
         let trimmed = raw.trim().trim_start_matches('@');
@@ -433,10 +484,18 @@ impl GitHubTarget {
 
         let (repo, git_ref) = match repo_and_ref.split_once('@') {
             Some((r, rf)) if !r.is_empty() && !rf.is_empty() => {
-                (r.trim_end_matches(".git"), Some(rf.to_string()))
+                let clean_rf = rf.trim();
+                if !is_safe_gh_ref(clean_rf) {
+                    return None;
+                }
+                (r.trim_end_matches(".git"), Some(clean_rf.to_string()))
             }
-            _ => (repo_and_ref.trim_end_matches(".git"), None),
+            Some(_) => return None,
+            None => (repo_and_ref.trim_end_matches(".git"), None),
         };
+        if !is_safe_gh_ident(owner) || !is_safe_gh_ident(repo) {
+            return None;
+        }
 
         if subpath.is_empty() {
             if let Some(f) = frag {
@@ -449,7 +508,7 @@ impl GitHubTarget {
                 }
             }
             if let Some(ref rf) = git_ref {
-                if rf.len() >= 7 && rf.len() <= 40 && rf.chars().all(|c| c.is_ascii_hexdigit()) {
+                if is_safe_gh_commit_sha(rf) {
                     return Some(Self::Commit {
                         owner: owner.to_string(),
                         repo: repo.to_string(),
@@ -463,12 +522,13 @@ impl GitHubTarget {
             });
         }
 
+        let clean_path = sanitize_gh_rel_path(subpath)?;
         let line_range = frag.and_then(parse_line_range);
         Some(Self::FileOrDir {
             owner: owner.to_string(),
             repo: repo.to_string(),
             git_ref,
-            path: subpath.to_string(),
+            path: clean_path,
             line_range,
         })
     }
@@ -481,6 +541,9 @@ impl GitHubTarget {
         }
         let owner = segs[0].to_string();
         let repo = segs[1].trim_end_matches(".git").to_string();
+        if !is_safe_gh_ident(&owner) || !is_safe_gh_ident(&repo) {
+            return None;
+        }
 
         if segs.len() == 2 {
             return Some(Self::RepoOverview { owner, repo });
@@ -495,21 +558,30 @@ impl GitHubTarget {
                     number,
                 })
             }
-            "commit" if segs.len() >= 4 => Some(Self::Commit {
-                owner,
-                repo,
-                sha: segs[3].to_string(),
-            }),
+            "commit" if segs.len() >= 4 => {
+                if !is_safe_gh_commit_sha(segs[3]) {
+                    return None;
+                }
+                Some(Self::Commit {
+                    owner,
+                    repo,
+                    sha: segs[3].to_string(),
+                })
+            }
             "blob" | "tree" if segs.len() >= 4 => {
+                if !is_safe_gh_ref(segs[3]) {
+                    return None;
+                }
                 let git_ref = Some(segs[3].to_string());
-                let path = if segs.len() > 4 {
+                let raw_path = if segs.len() > 4 {
                     segs[4..].join("/")
                 } else {
                     String::new()
                 };
-                if path.is_empty() {
+                if raw_path.is_empty() {
                     Some(Self::RepoOverview { owner, repo })
                 } else {
+                    let path = sanitize_gh_rel_path(&raw_path)?;
                     Some(Self::FileOrDir {
                         owner,
                         repo,
@@ -531,19 +603,23 @@ impl GitHubTarget {
         }
         let owner = segs[0].to_string();
         let repo = segs[1].to_string();
-        let (git_ref, path) =
-            if segs.len() >= 6 && segs[2] == "refs" && matches!(segs[3], "heads" | "tags") {
-                (Some(segs[4].to_string()), segs[5..].join("/"))
-            } else {
-                (Some(segs[2].to_string()), segs[3..].join("/"))
-            };
-        if path.is_empty() {
+        if !is_safe_gh_ident(&owner) || !is_safe_gh_ident(&repo) {
             return None;
         }
+        let (ref_raw, raw_path) =
+            if segs.len() >= 6 && segs[2] == "refs" && matches!(segs[3], "heads" | "tags") {
+                (segs[4], segs[5..].join("/"))
+            } else {
+                (segs[2], segs[3..].join("/"))
+            };
+        if !is_safe_gh_ref(ref_raw) {
+            return None;
+        }
+        let path = sanitize_gh_rel_path(&raw_path)?;
         Some(Self::FileOrDir {
             owner,
             repo,
-            git_ref,
+            git_ref: Some(ref_raw.to_string()),
             path,
             line_range: frag.and_then(parse_line_range),
         })
@@ -629,18 +705,53 @@ pub fn slice_lines_numbered(text: &str, range: Option<(usize, usize)>) -> String
     out.trim_end_matches('\n').to_string()
 }
 
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    cut
+}
+
 pub fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> (String, bool) {
     if text.len() <= max_bytes {
         return (text.to_string(), false);
     }
-    let mut cut = max_bytes;
-    while cut > 0 && !text.is_char_boundary(cut) {
-        cut -= 1;
-    }
+    let cut = floor_char_boundary(text, max_bytes);
     (
         format!("{}\n\n[... truncated at {} bytes ...]", &text[..cut], cut),
         true,
     )
+}
+
+fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || oct[0] == 0
+                || (oct[0] == 100 && (oct[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_blocked_ip(IpAddr::V4(mapped_v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
 }
 
 pub fn validate_autonomous_url(url: &Url) -> Result<()> {
@@ -650,6 +761,9 @@ pub fn validate_autonomous_url(url: &Url) -> Result<()> {
             url.scheme()
         );
     }
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("Autonomous web tool blocked URL containing userinfo credentials.");
+    }
     let host = url
         .host_str()
         .ok_or_else(|| anyhow!("URL is missing a valid host."))?
@@ -657,6 +771,7 @@ pub fn validate_autonomous_url(url: &Url) -> Result<()> {
         .to_ascii_lowercase();
 
     if host == "localhost"
+        || host == "metadata"
         || host.ends_with(".localhost")
         || host.ends_with(".local")
         || host.ends_with(".internal")
@@ -665,24 +780,36 @@ pub fn validate_autonomous_url(url: &Url) -> Result<()> {
     }
 
     if let Ok(ip) = host.parse::<IpAddr>() {
-        let blocked = match ip {
-            IpAddr::V4(v4) => {
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.octets()[0] == 0
-            }
-            IpAddr::V6(v6) => {
-                let seg0 = v6.segments()[0];
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || (seg0 & 0xfe00) == 0xfc00
-                    || (seg0 & 0xffc0) == 0xfe80
-            }
-        };
-        if blocked {
+        if is_blocked_ip(ip) {
             bail!("Autonomous web tool blocked private/loopback IP '{ip}'.");
+        }
+    }
+    Ok(())
+}
+
+async fn validate_autonomous_url_resolved(url: &Url) -> Result<()> {
+    validate_autonomous_url(url)?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow!("URL is missing a valid host."))?
+        .trim_matches(['[', ']']);
+    if host.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addrs: Vec<_> = tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("DNS lookup failed for '{host}'"))?
+        .collect();
+    if addrs.is_empty() {
+        bail!("DNS lookup returned no addresses for '{host}'.");
+    }
+    for addr in addrs {
+        if is_blocked_ip(addr.ip()) {
+            bail!(
+                "Autonomous web tool blocked host '{host}' resolving to private/loopback IP '{}'.",
+                addr.ip()
+            );
         }
     }
     Ok(())
@@ -966,6 +1093,23 @@ fn github_auth_token() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+const MAX_EXTERNAL_HTML_DOWNLOAD_BYTES: usize = 512 * 1024;
+
+async fn read_response_text_capped(resp: reqwest::Response, max_bytes: usize) -> Result<String> {
+    let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| anyhow!("Network read error: {}", e.without_url()))?;
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if chunk.len() >= remaining {
+            buf.extend_from_slice(&chunk[..remaining]);
+            break;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 fn external_http_client(fallback: &Client) -> &Client {
     static EXT_CLIENT: OnceLock<Option<Client>> = OnceLock::new();
     EXT_CLIENT
@@ -973,6 +1117,15 @@ fn external_http_client(fallback: &Client) -> &Client {
             Client::builder()
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    if attempt.previous().len() >= 5 {
+                        attempt.error("too many HTTP redirects")
+                    } else if let Err(e) = validate_autonomous_url(attempt.url()) {
+                        attempt.error(e.to_string())
+                    } else {
+                        attempt.follow()
+                    }
+                }))
                 .build()
                 .ok()
         })
@@ -1133,7 +1286,13 @@ pub async fn fetch_github_target(
             line_range,
         } => {
             let (spdx, _) = ensure_repo_meta(http, ledger, owner, repo).await?;
-            let base_contents = format!("{GH_API_BASE}/repos/{owner}/{repo}/contents/{path}");
+            let encoded_path = path
+                .split('/')
+                .map(|seg| urlencoding::encode(seg).into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            let base_contents =
+                format!("{GH_API_BASE}/repos/{owner}/{repo}/contents/{encoded_path}");
             let api_url = match git_ref {
                 Some(rf) => {
                     Url::parse_with_params(&base_contents, &[("ref", rf.as_str())])?.to_string()
@@ -1147,7 +1306,7 @@ pub async fn fetch_github_target(
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_string();
-            let text = resp.text().await?;
+            let text = read_response_text_capped(resp, MAX_EXTERNAL_HTML_DOWNLOAD_BYTES).await?;
 
             if ct.contains("application/json") && text.trim_start().starts_with('[') {
                 if let Ok(arr) = serde_json::from_str::<Vec<Value>>(&text) {
@@ -2634,7 +2793,7 @@ pub async fn fetch_url_target(
 
     let parsed = Url::parse(raw_url.trim()).with_context(|| format!("Invalid URL '{raw_url}'"))?;
     if autonomous {
-        validate_autonomous_url(&parsed)?;
+        validate_autonomous_url_resolved(&parsed).await?;
     } else if !matches!(parsed.scheme(), "http" | "https") {
         bail!("Only http and https URLs are supported.");
     }
@@ -2675,7 +2834,7 @@ pub async fn fetch_url_target(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let raw_text = resp.text().await?;
+    let raw_text = read_response_text_capped(resp, MAX_EXTERNAL_HTML_DOWNLOAD_BYTES).await?;
 
     let cleaned = if ct.contains("text/html")
         || raw_text.trim_start().starts_with("<!DOCTYPE")
@@ -2819,8 +2978,9 @@ pub fn summarize_tool_args(raw_args: &str) -> String {
         }
     }
     let compact = raw_args.trim();
-    if compact.len() > 72 {
-        format!("{}...", &compact[..72])
+    if compact.chars().count() > 72 {
+        let head: String = compact.chars().take(72).collect();
+        format!("{head}...")
     } else {
         compact.to_string()
     }
@@ -2923,7 +3083,7 @@ pub fn parse_ddg_lite_results(html: &str, limit: usize) -> Vec<(String, String, 
                     .find("</a>")
                     .or_else(|| s_body.find("</div>"))
                     .or_else(|| s_body.find("</span>"))
-                    .unwrap_or(s_body.len().min(320));
+                    .unwrap_or_else(|| floor_char_boundary(s_body, 320));
                 snippet = strip_html_preserving_code(&s_body[..s_end]);
             }
         }
@@ -3307,6 +3467,33 @@ mod tests {
         assert!(validate_autonomous_url(&Url::parse(lo_host).unwrap()).is_err());
         assert!(validate_autonomous_url(&Url::parse(meta_ip).unwrap()).is_err());
         assert!(validate_autonomous_url(&Url::parse(lan_ip).unwrap()).is_err());
+
+        let mapped_lo = concat!("http", "://", "[::ffff:127.0.0.1]:9931/props");
+        let mapped_meta = concat!("http", "://", "[::ffff:169.254.169.254]/latest");
+        let cgnat = concat!("http", "://", "100.64.1.20/api");
+        let creds_url = concat!("https", "://", "user:secret@docs.rs/tokio");
+        assert!(validate_autonomous_url(&Url::parse(mapped_lo).unwrap()).is_err());
+        assert!(validate_autonomous_url(&Url::parse(mapped_meta).unwrap()).is_err());
+        assert!(validate_autonomous_url(&Url::parse(cgnat).unwrap()).is_err());
+        assert!(validate_autonomous_url(&Url::parse(creds_url).unwrap()).is_err());
+
+        // GitHub API path traversal defense
+        assert!(GitHubTarget::parse("gh:torvalds/linux/../../../user/repos").is_none());
+        assert!(GitHubTarget::parse("gh:../evil/repo").is_none());
+        assert!(GitHubTarget::parse("gh:owner/repo@--bad-ref/src/lib.rs").is_none());
+
+        // Multibyte UTF-8 boundary safety across 72-byte and 320-byte windows
+        let utf8_args = "æøå—".repeat(40);
+        let summary = summarize_tool_args(&utf8_args);
+        assert!(summary.ends_with("..."));
+        let ddg_host = concat!("duckduckgo", ".", "com");
+        let pub_target = concat!("https", "%3A%2F%2F", "docs.rs%2Ftokio");
+        let long_utf8_snip = "æøå—".repeat(120);
+        let unclosed_ddg = format!(
+            r#"<a class="result__a" href="//{ddg_host}/l/?uddg={pub_target}">Tokio</a><div class="result__snippet">{long_utf8_snip}"#
+        );
+        let parsed_ddg = parse_ddg_lite_results(&unclosed_ddg, 3);
+        assert_eq!(parsed_ddg.len(), 1);
     }
 
     #[test]
