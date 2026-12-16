@@ -184,8 +184,32 @@ jobs:
     env:
       WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
     steps:
-      - name: Submit WinGet package update (when WINGET_TOKEN secret is configured)
+      - name: Check if dedsecorg.ColabCli exists on microsoft/winget-pkgs default branch
+        id: check_winget
         if: env.WINGET_TOKEN != ''
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Net.Http
+          $url = 'https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/d/dedsecorg/ColabCli'
+          $client = [System.Net.Http.HttpClient]::new()
+          $client.DefaultRequestHeaders.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $env:WINGET_TOKEN)
+          $client.DefaultRequestHeaders.Accept.ParseAdd('application/vnd.github+json')
+          $client.DefaultRequestHeaders.UserAgent.ParseAdd('colab-cli-rs-release')
+          $resp = $client.GetAsync($url).GetAwaiter().GetResult()
+          $code = [int]$resp.StatusCode
+          if ($code -eq 200) {
+            Write-Host '[winget] dedsecorg.ColabCli found on microsoft/winget-pkgs default branch.'
+            'exists=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } elseif ($code -eq 404) {
+            Write-Host '[winget] Initial package PR not yet merged in microsoft/winget-pkgs (HTTP 404); skipping automated winget-releaser update.'
+            'exists=false' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+            throw "Unexpected HTTP $code checking microsoft/winget-pkgs: $body"
+          }
+
+      - name: Submit WinGet package update (when WINGET_TOKEN secret is configured)
+        if: env.WINGET_TOKEN != '' && steps.check_winget.outputs.exists == 'true'
         uses: vedantmgoyal9/winget-releaser@v2
         with:
           identifier: dedsecorg.ColabCli
