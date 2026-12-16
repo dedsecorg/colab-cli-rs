@@ -72,6 +72,8 @@ struct SharedClipboardState {
     user_system_override: Option<String>,
     last_saved_transcript_len: usize,
     source_ledger: crate::browse::SourceLedger,
+    pad_transport: Option<crate::pad::PadTransport>,
+    pad_auto_enabled: bool,
 }
 
 impl SharedClipboardState {
@@ -661,6 +663,21 @@ impl Completer for ChatHelper {
                 "/exit",
                 "/history",
                 "/note ",
+                "/pad",
+                "/pad add ",
+                "/pad auto",
+                "/pad auto off",
+                "/pad auto on",
+                "/pad clean",
+                "/pad clone ",
+                "/pad help",
+                "/pad init ",
+                "/pad ls",
+                "/pad pull",
+                "/pad push",
+                "/pad run ",
+                "/pad status",
+                "/pad use ",
                 "/paste",
                 "/pinned",
                 "/resume ",
@@ -1418,12 +1435,70 @@ fn save_web_mode_to_profile(enabled: bool) -> Result<PathBuf> {
     Ok(crate::state::default_colab_dir()?.join("settings.json"))
 }
 
+fn load_pad_preferences(config_override: Option<&Path>) -> (bool, bool) {
+    let _ = config_override;
+    if let Ok(store) = crate::state::SettingsStore::new() {
+        let s = store.load();
+        return (
+            s.pad_autowarm.unwrap_or(true),
+            s.chat_pad_auto.unwrap_or(false),
+        );
+    }
+    (true, false)
+}
+
+fn save_pad_auto_setting(enabled: bool, config_override: Option<&Path>) -> Result<PathBuf> {
+    let _ = config_override;
+    let store = crate::state::SettingsStore::new()?;
+    let mut settings = store.load();
+    settings.chat_pad_auto = Some(enabled);
+    store.save(&settings)?;
+    Ok(crate::state::default_colab_dir()?.join("settings.json"))
+}
+
+fn build_combined_tool_definitions(include_web: bool, include_pad: bool) -> Option<Value> {
+    let mut arr = Vec::new();
+    if include_web {
+        if let Some(w) = crate::browse::web_tool_definitions().as_array() {
+            arr.extend(w.iter().cloned());
+        }
+    }
+    if include_pad {
+        if let Some(p) = crate::pad::pad_tool_definitions().as_array() {
+            arr.extend(p.iter().cloned());
+        }
+    }
+    if arr.is_empty() {
+        None
+    } else {
+        Some(Value::Array(arr))
+    }
+}
+
 fn build_completion_wire_body(
     wire_messages: &[Value],
     max_tokens: i64,
     temperature: f64,
     thinking_mode: ThinkingMode,
     include_web_tools: bool,
+) -> Value {
+    build_completion_wire_body_with_pad(
+        wire_messages,
+        max_tokens,
+        temperature,
+        thinking_mode,
+        include_web_tools,
+        false,
+    )
+}
+
+fn build_completion_wire_body_with_pad(
+    wire_messages: &[Value],
+    max_tokens: i64,
+    temperature: f64,
+    thinking_mode: ThinkingMode,
+    include_web_tools: bool,
+    include_pad_tools: bool,
 ) -> Value {
     let mut body = json!({
         "messages": wire_messages,
@@ -1438,8 +1513,8 @@ fn build_completion_wire_body(
         body["chat_template_kwargs"] = json!({ "enable_thinking": false });
         body["reasoning_budget"] = json!(0);
     }
-    if include_web_tools {
-        body["tools"] = crate::browse::web_tool_definitions();
+    if let Some(tools) = build_combined_tool_definitions(include_web_tools, include_pad_tools) {
+        body["tools"] = tools;
     }
     body
 }
@@ -1455,7 +1530,7 @@ fn build_completion_request_body(
         .iter()
         .map(|m| json!({ "role": m.role, "content": m.content }))
         .collect();
-    build_completion_wire_body(&wire, max_tokens, temperature, thinking_mode, false)
+    build_completion_wire_body_with_pad(&wire, max_tokens, temperature, thinking_mode, false, false)
 }
 
 pub struct ChatOptions {
@@ -2417,6 +2492,43 @@ pub async fn run_chat(
         user_system_override: user_system_override.clone(),
         ..Default::default()
     }));
+    let (pad_autowarm_pref, mut pad_auto_enabled) = load_pad_preferences(config_override);
+    let active_pad_transport: Option<crate::pad::PadTransport> = if !using_custom_endpoint {
+        session_name.and_then(|sname| {
+            if ssh::resolve_pubkey(opts.identity.as_deref()).is_ok() {
+                ssh::build_proxy_command_line(
+                    sname,
+                    opts.identity.as_deref(),
+                    "cmd",
+                    auth_provider,
+                    config_override,
+                )
+                .ok()
+                .map(|proxy_cmd| crate::pad::PadTransport::Ssh {
+                    session_name: sname.to_string(),
+                    proxy_cmd,
+                    identity: opts.identity.clone(),
+                })
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    if let Ok(mut st) = shared_clip.lock() {
+        st.pad_transport = active_pad_transport.clone();
+        st.pad_auto_enabled = pad_auto_enabled && active_pad_transport.is_some();
+    }
+
+    if pad_autowarm_pref && opts.prompt.is_none() {
+        if let Some(bg_pad) = active_pad_transport.clone() {
+            tokio::spawn(async move {
+                let _ = crate::pad::trigger_autowarm(&bg_pad).await;
+            });
+        }
+    }
 
     if let Some(combined_sys) =
         compose_system_message(&pinned_block, user_system_override.as_deref())
@@ -2504,14 +2616,19 @@ pub async fn run_chat(
     }
 
     eprintln!(
-        "[colab] Interactive LLM Chat (100% in-RAM history | thinking: {} | web: {}).\n\
+        "[colab] Interactive LLM Chat (100% in-RAM history | thinking: {} | web: {} | pad: {}).\n\
          [colab] Context:  Max window: {} | Pinned prefix dir: {}\n\
          [colab] Mentions: Type @file, @folder, @gh:owner/repo, @crate:name, @docs:crate[::Item], @pypi:pkg, @npm:pkg, or @http(s)\n\
          [colab] Keys:     Enter=send | Shift+Enter / Alt+Enter / Ctrl+J / '\\'=newline | Ctrl+V=smart multi-line paste\n\
          [colab]           Alt+S=save transcript | Ctrl+A=copy draft | 2x Ctrl+A=copy all | Alt+C=copy code/reply | Ctrl+Shift+Del=clear | 2x Ctrl+C=exit\n\
-         [colab] Commands: /ctx, /web [on|off] [--save], /sources, /note <S#> <0-3> [note], /think [on|hide|off] [--save], /history [n|all], /transcript [name], /resume [name], /endpoint [host:port], /retry, /save [--full] <path>, /pinned, /copy, /paste, /attach, /system, /clear, /exit\n",
+         [colab] Commands: /pad [help|status|use|add|clone|init|run|push|pull|auto], /ctx, /web [on|off] [--save], /sources, /note <S#> <0-3> [note], /think [on|hide|off] [--save], /history [n|all], /transcript [name], /resume [name], /endpoint [host:port], /retry, /save [--full] <path>, /pinned, /copy, /paste, /attach, /system, /clear, /exit\n",
         thinking_mode.as_str(),
         if web_enabled { "on" } else { "off" },
+        match (&active_pad_transport, pad_auto_enabled) {
+            (Some(_), true) => "ready+auto",
+            (Some(_), false) => "ready",
+            (None, _) => "offline",
+        },
         server_max_ctx
             .map(|m| format!("{} tokens", format_u64_commas(m)))
             .unwrap_or_else(|| "auto (probing on turn 1)".to_string()),
@@ -2670,6 +2787,60 @@ pub async fn run_chat(
                     }
                     continue;
                 }
+        if let Some(pad_parsed) = crate::pad::PadReplCommand::parse(trimmed) {
+            match pad_parsed {
+                Err(e) => eprintln!("[pad] {e}"),
+                Ok(crate::pad::PadReplCommand::Help) => {
+                    eprintln!("{}", crate::pad::format_pad_help());
+                }
+                Ok(crate::pad::PadReplCommand::Auto { enable, save }) => {
+                    if active_pad_transport.is_none() {
+                        eprintln!(
+                            "[pad] Scratchpad requires an active Colab session (currently connected to a standalone local endpoint)."
+                        );
+                    } else {
+                        let next_val = enable.unwrap_or(!pad_auto_enabled);
+                        pad_auto_enabled = next_val;
+                        if let Ok(mut st) = shared_clip.lock() {
+                            st.pad_auto_enabled = pad_auto_enabled;
+                        }
+                        if save {
+                            match save_pad_auto_setting(pad_auto_enabled, config_override) {
+                                Ok(p) => eprintln!(
+                                    "[pad] Autonomous LLM scratchpad tools -> '{}' (saved to {}).",
+                                    if pad_auto_enabled { "on" } else { "off" },
+                                    p.display()
+                                ),
+                                Err(e) => eprintln!("[pad] Failed saving setting: {e}"),
+                            }
+                        } else {
+                            eprintln!(
+                                "[pad] Autonomous LLM scratchpad tools -> '{}' for this session (append `--save` to persist).",
+                                if pad_auto_enabled { "on" } else { "off" }
+                            );
+                        }
+                    }
+                }
+                Ok(other_cmd) => {
+                    if let Some(ref pad_tx) = active_pad_transport {
+                        if let Err(e) = crate::pad::execute_pad_repl_command(
+                            &other_cmd,
+                            pad_tx,
+                            workspace_root,
+                        )
+                        .await
+                        {
+                            eprintln!("[pad] Error: {e}");
+                        }
+                    } else {
+                        eprintln!(
+                            "[pad] No Colab runtime attached to this chat session. Connect with `colab chat -s <session>` or use `colab pad ...`."
+                        );
+                    }
+                }
+            }
+            continue;
+        }
                 if trimmed == "/sources" {
                     let _ = rl.add_history_entry(trimmed);
                     if let Ok(st) = shared_clip.lock() {
@@ -3411,16 +3582,28 @@ async fn stream_completion(
         .map(|m| json!({ "role": m.role, "content": m.content }))
         .collect();
 
-    if web_enabled {
+    let pad_runner = shared_state
+        .lock()
+        .ok()
+        .filter(|st| st.pad_auto_enabled)
+        .and_then(|st| st.pad_transport.clone());
+    let pad_tools_enabled = pad_runner.is_some();
+
+    if web_enabled || pad_tools_enabled {
         if let Some(last_user) = wire_messages
             .iter_mut()
             .rev()
             .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
         {
             if let Some(orig) = last_user.get("content").and_then(Value::as_str) {
-                let hinted = format!(
-                    "{orig}\n\n[Browser tools active (gh_view, web_read, web_search): call tools ONLY when the prompt references external repos/packages/URLs (web_read also accepts crate:<name>, docs:<crate>[::Item], pypi:<pkg>, and npm:<pkg>) or requires verifying unfamiliar APIs — answer self-contained coding tasks directly without extra lookups. When reading files, prefer wider line spans (e.g. 120-250 lines) over many tiny slices. Cite [S#] + SPDX license when using fetched sources, and optionally tag salience inline as [S1: 3 | key note] or [S2: 0 | unused].]"
-                );
+                let mut notes = Vec::new();
+                if web_enabled {
+                    notes.push("Browser tools active (gh_view, web_read, web_search): call ONLY when external repos/packages/URLs (crate:<name>, docs:<crate>[::Item], pypi:<pkg>, npm:<pkg>) need verification; cite [S#] + SPDX license.");
+                }
+                if pad_tools_enabled {
+                    notes.push("Remote Colab Linux/CUDA scratchpad tools active (pad_write, pad_exec, pad_read in /content/scratch/work with prebuilt Rust/Cargo, Zig/zig-cc, GCC/CMake/NVCC, Node/npm, Python/uv, Git): use them when compiling, testing, or benchmarking code on the server helps verify your solution.");
+                }
+                let hinted = format!("{orig}\n\n[{}]", notes.join(" "));
                 last_user["content"] = Value::String(hinted);
             }
         }
@@ -3430,7 +3613,7 @@ async fn stream_completion(
     let mut metrics = TurnMetrics::default();
     let mut first_token_at: Option<Instant> = None;
     let mut printed_answer_prefix = false;
-    let mut tools_supported_on_backend = web_enabled;
+    let mut tools_supported_on_backend = web_enabled || pad_tools_enabled;
 
     let close_reasoning_ui = |active: &mut bool, mode: ThinkingMode, newline_after_on: bool| {
         if *active {
@@ -3457,12 +3640,13 @@ async fn stream_completion(
         // Keep `tools` present across every hop so `llama-server --jinja` never invalidates its
         // token-0 KV prefix cache or disables its `<tool_call>` parser on the final synthesis pass.
         let allow_tools = tools_supported_on_backend;
-        let body = build_completion_wire_body(
+        let body = build_completion_wire_body_with_pad(
             &wire_messages,
             max_tokens,
             temperature,
             thinking_mode,
-            allow_tools,
+            allow_tools && web_enabled,
+            allow_tools && pad_tools_enabled,
         );
 
         let mut resp = tokio::select! {
@@ -3750,28 +3934,52 @@ async fn stream_completion(
 
         let is_last_fetch_hop = hop + 1 == MAX_WEB_TOOL_HOPS;
         for call in resolved_calls {
-            eprintln!(
-                "\x1b[2m[web] {}({})\x1b[0m",
-                call.name,
-                crate::browse::summarize_tool_args(&call.arguments)
-            );
-            let mut ledger_snap = shared_state
-                .lock()
-                .map(|st| st.source_ledger.clone())
-                .unwrap_or_default();
-
-            let (mut tool_out, summary) = tokio::select! {
-                res = crate::browse::execute_web_tool(http, &call.name, &call.arguments, &mut ledger_snap) => res,
-                _ = tokio::signal::ctrl_c() => {
-                    metrics.elapsed_secs = first_token_at.unwrap_or(started).elapsed().as_secs_f64();
-                    return Ok(StreamOutcome::Aborted(String::new(), metrics));
+            let is_pad_call = matches!(call.name.as_str(), "pad_write" | "pad_exec" | "pad_read");
+            let (mut tool_out, _summary) = if is_pad_call {
+                eprintln!(
+                    "\x1b[2m[pad] {}({})\x1b[0m",
+                    call.name,
+                    crate::pad::summarize_pad_tool_args(&call.arguments)
+                );
+                if let Some(ref runner) = pad_runner {
+                    let res = tokio::select! {
+                        r = crate::pad::execute_pad_tool(runner, &call.name, &call.arguments) => r,
+                        _ = tokio::signal::ctrl_c() => {
+                            metrics.elapsed_secs = first_token_at.unwrap_or(started).elapsed().as_secs_f64();
+                            return Ok(StreamOutcome::Aborted(String::new(), metrics));
+                        }
+                    };
+                    eprintln!("\x1b[2m[pad]   -> {}\x1b[0m", res.1);
+                    res
+                } else {
+                    let msg = "Remote scratchpad is not attached to this session.".to_string();
+                    (msg.clone(), msg)
                 }
-            };
+            } else {
+                eprintln!(
+                    "\x1b[2m[web] {}({})\x1b[0m",
+                    call.name,
+                    crate::browse::summarize_tool_args(&call.arguments)
+                );
+                let mut ledger_snap = shared_state
+                    .lock()
+                    .map(|st| st.source_ledger.clone())
+                    .unwrap_or_default();
 
-            eprintln!("\x1b[2m[web]   -> {summary}\x1b[0m");
-            if let Ok(mut st) = shared_state.lock() {
-                st.source_ledger = ledger_snap;
-            }
+                let res = tokio::select! {
+                    r = crate::browse::execute_web_tool(http, &call.name, &call.arguments, &mut ledger_snap) => r,
+                    _ = tokio::signal::ctrl_c() => {
+                        metrics.elapsed_secs = first_token_at.unwrap_or(started).elapsed().as_secs_f64();
+                        return Ok(StreamOutcome::Aborted(String::new(), metrics));
+                    }
+                };
+
+                eprintln!("\x1b[2m[web]   -> {}\x1b[0m", res.1);
+                if let Ok(mut st) = shared_state.lock() {
+                    st.source_ledger = ledger_snap;
+                }
+                res
+            };
 
             if is_last_fetch_hop {
                 tool_out.push_str(&format!(
@@ -4391,5 +4599,32 @@ mod tests {
         let dir = tempdir().unwrap();
         let (_local, count, _bytes) = expand_at_mentions(prompt, dir.path(), 16 * 1024);
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn combined_web_and_pad_wire_tools_and_tab_completion_work() {
+        let msgs = vec![json!({ "role": "user", "content": "Build & test" })];
+        let web_only =
+            build_completion_wire_body_with_pad(&msgs, -1, 0.2, ThinkingMode::On, true, false);
+        assert_eq!(web_only["tools"].as_array().unwrap().len(), 3);
+
+        let pad_only =
+            build_completion_wire_body_with_pad(&msgs, -1, 0.2, ThinkingMode::On, false, true);
+        assert_eq!(pad_only["tools"].as_array().unwrap().len(), 3);
+
+        let both =
+            build_completion_wire_body_with_pad(&msgs, -1, 0.2, ThinkingMode::On, true, true);
+        assert_eq!(both["tools"].as_array().unwrap().len(), 6);
+
+        let dir = tempdir().unwrap();
+        let helper = ChatHelper {
+            workspace_root: dir.path().to_path_buf(),
+        };
+        let hist = DefaultHistory::new();
+        let ctx = rustyline::Context::new(&hist);
+        let (_, hits) = helper.complete("/pa", 3, &ctx).unwrap();
+        assert!(hits.iter().any(|p| p.replacement == "/pad"));
+        assert!(hits.iter().any(|p| p.replacement == "/pad run "));
+        assert!(hits.iter().any(|p| p.replacement == "/pad use "));
     }
 }

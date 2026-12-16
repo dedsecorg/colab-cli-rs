@@ -1,5 +1,6 @@
 mod auth;
 pub mod browse;
+mod pad;
 mod chat;
 mod client;
 mod runtime;
@@ -112,6 +113,59 @@ impl HardwareArgs {
     }
 }
 
+#[derive(Subcommand, Debug, Clone)]
+enum PadAction {
+    /// Show remote scratchpad toolchain versions, vCPUs, free disk, and workspace files
+    Status,
+    /// Install or switch prebuilt toolchains (e.g. zig@latest, rust@1.85.0, rust@win, c@zig, node@22, python@3.12)
+    Use {
+        #[arg(required = true)]
+        specs: Vec<String>,
+    },
+    /// Install packages (crate:name, binstall:bin, npm:pkg, pypi:pkg, gh:owner/repo, zig:url)
+    Add {
+        #[arg(required = true)]
+        packages: Vec<String>,
+    },
+    /// Shallow git clone (--depth 1) a GitHub repository into /content/scratch/work
+    Clone {
+        repo: String,
+        dir: Option<String>,
+    },
+    /// Scaffold a starter project in /content/scratch/work (rust, zig, c, cuda, node, python)
+    Init {
+        template: String,
+        name: Option<String>,
+    },
+    /// Run a throttled build/test command inside /content/scratch/work
+    #[command(trailing_var_arg = true)]
+    Run {
+        /// Cross-compile for Windows x86_64 using zig-cc / x86_64-pc-windows-gnu
+        #[arg(long = "win")]
+        windows_target: bool,
+        /// Automatically pull clean sources & release binaries to .colab/pad on exit 0
+        #[arg(long = "pull")]
+        auto_pull: bool,
+        #[arg(required = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Push clean local files to /content/scratch/work (skipping target/, node_modules/, .venv/)
+    Push {
+        local: Option<String>,
+        remote: Option<String>,
+    },
+    /// Pull clean sources and built release binaries from /content/scratch/work to .colab/pad
+    Pull {
+        remote: Option<String>,
+        local: Option<String>,
+    },
+    /// List files inside /content/scratch/work
+    Ls {
+        subpath: Option<String>,
+    },
+    /// Wipe /content/scratch/work while keeping prebuilt toolchains warm
+    Clean,
+}
 #[derive(Subcommand)]
 enum Commands {
     /// Create a new Colab session
@@ -128,6 +182,15 @@ enum Commands {
     Status {
         #[arg(short = 's', long)]
         session: Option<String>,
+    },
+    /// Remote Linux/CUDA coding scratchpad on Colab (/content/scratch/work <-> .colab/pad)
+    Pad {
+        #[arg(short = 's', long)]
+        session: Option<String>,
+        #[arg(short = 'i', long)]
+        identity: Option<String>,
+        #[command(subcommand)]
+        action: Option<PadAction>,
     },
     /// Stop a session (by name or endpoint ID/prefix), or all tracked and untracked sessions with --all
     Stop {
@@ -1011,6 +1074,134 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 session.unwrap_or_else(|| Uuid::new_v4().simple().to_string()[..6].to_string());
             ctx.create_session(name, &hardware, None).await?;
             println!("[colab] Session READY.");
+        }
+
+        Commands::Pad {
+            session,
+            identity,
+            action,
+        } => {
+            let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let name = ctx.resolve_session_name(session.as_deref()).await?;
+            let Some(s) = ctx.get_fresh_session(&name, false).await? else {
+                eprintln!("[colab] Session '{name}' not found.");
+                std::process::exit(1);
+            };
+
+            let transport = if which::which("ssh").is_ok()
+                && ssh::resolve_pubkey(identity.as_deref()).is_ok()
+            {
+                match ssh::build_proxy_command_line(
+                    &s.name,
+                    identity.as_deref(),
+                    "cmd",
+                    ctx.auth_provider,
+                    ctx.config_override.as_deref(),
+                ) {
+                    Ok(proxy_cmd) => pad::PadTransport::Ssh {
+                        session_name: s.name.clone(),
+                        proxy_cmd,
+                        identity,
+                    },
+                    Err(_) => pad::PadTransport::Kernel {
+                        session_name: s.name.clone(),
+                        http: ctx.http.clone(),
+                        url: s.url.clone(),
+                        token: s.token.clone(),
+                        kernel_id: s.kernel_id.clone(),
+                        session_id: s.session_id.clone(),
+                    },
+                }
+            } else {
+                pad::PadTransport::Kernel {
+                    session_name: s.name.clone(),
+                    http: ctx.http.clone(),
+                    url: s.url.clone(),
+                    token: s.token.clone(),
+                    kernel_id: s.kernel_id.clone(),
+                    session_id: s.session_id.clone(),
+                }
+            };
+
+            let repl_cmd = match action.unwrap_or(PadAction::Status) {
+                PadAction::Status => pad::PadReplCommand::Status,
+                PadAction::Use { specs } => pad::PadReplCommand::Use(
+                    specs
+                        .iter()
+                        .map(|sp| pad::ToolchainSpec::parse(sp))
+                        .collect::<Result<Vec<_>>>()?,
+                ),
+                PadAction::Add { packages } => pad::PadReplCommand::Add(
+                    packages
+                        .iter()
+                        .map(|pk| pad::PadPackageSpec::parse(pk))
+                        .collect::<Result<Vec<_>>>()?,
+                ),
+                PadAction::Clone { repo, dir } => pad::PadReplCommand::Clone {
+                    spec: pad::PadPackageSpec::parse_gh_clone(&repo, dir.as_deref())?,
+                },
+                PadAction::Init { template, name } => {
+                    let clean_name = match name {
+                        Some(n) => {
+                            let s = pad::validate_safe_rel_path(&n)?;
+                            if s.is_empty() { None } else { Some(s) }
+                        }
+                        None => None,
+                    };
+                    pad::PadReplCommand::Init {
+                        template: pad::PadTemplate::parse(&template)?,
+                        name: clean_name,
+                    }
+                }
+                PadAction::Run {
+                    windows_target,
+                    auto_pull,
+                    command,
+                } => pad::PadReplCommand::Run {
+                    command: command.join(" "),
+                    windows_target,
+                    auto_pull,
+                },
+                PadAction::Push { local, remote } => {
+                    let clean_rem = match remote {
+                        Some(r) => {
+                            let s = pad::validate_safe_rel_path(&r)?;
+                            if s.is_empty() { None } else { Some(s) }
+                        }
+                        None => None,
+                    };
+                    pad::PadReplCommand::Push {
+                        local,
+                        remote: clean_rem,
+                    }
+                }
+                PadAction::Pull { remote, local } => {
+                    let clean_rem = match remote {
+                        Some(r) if r != "." => {
+                            let s = pad::validate_safe_rel_path(&r)?;
+                            if s.is_empty() { None } else { Some(s) }
+                        }
+                        _ => None,
+                    };
+                    pad::PadReplCommand::Pull {
+                        remote: clean_rem,
+                        local,
+                    }
+                }
+                PadAction::Ls { subpath } => {
+                    let clean_sub = match subpath {
+                        Some(r) => {
+                            let s = pad::validate_safe_rel_path(&r)?;
+                            if s.is_empty() { None } else { Some(s) }
+                        }
+                        None => None,
+                    };
+                    pad::PadReplCommand::Ls { subpath: clean_sub }
+                }
+                PadAction::Clean => pad::PadReplCommand::Clean,
+            };
+
+            pad::execute_pad_repl_command(&repl_cmd, &transport, &workspace_root).await?;
         }
 
         Commands::Sessions => {
@@ -2424,5 +2615,44 @@ mod flag_tests {
             }
             _ => panic!("expected Commands::Chat variant"),
         }
+    }
+
+    #[test]
+    fn pad_cli_subcommands_parse_cleanly() {
+        let parsed = Cli::try_parse_from([
+            "colab",
+            "pad",
+            "-s",
+            "coder-lab",
+            "run",
+            "--win",
+            "--pull",
+            "cargo",
+            "build",
+            "--release",
+        ])
+        .expect("colab pad run flags should parse");
+
+        match parsed.command {
+            Commands::Pad {
+                session,
+                action:
+                    Some(PadAction::Run {
+                        windows_target,
+                        auto_pull,
+                        command,
+                    }),
+                ..
+            } => {
+                assert_eq!(session.as_deref(), Some("coder-lab"));
+                assert!(windows_target);
+                assert!(auto_pull);
+                assert_eq!(command, vec!["cargo", "build", "--release"]);
+            }
+            _ => panic!("expected Commands::Pad Run"),
+        }
+
+        assert!(Cli::try_parse_from(["colab", "pad", "use", "zig@latest", "rust@1.85.0"]).is_ok());
+        assert!(Cli::try_parse_from(["colab", "pad", "add", "crate:rayon", "npm:zod"]).is_ok());
     }
 }

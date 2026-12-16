@@ -1,0 +1,1885 @@
+#![allow(dead_code)]
+
+use anyhow::{anyhow, bail, Context, Result};
+use base64::{engine::general_purpose::STANDARD as B64_STD, Engine as _};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+use crate::runtime::ColabRuntime;
+
+pub const REMOTE_PAD_ROOT: &str = "/content/scratch";
+pub const REMOTE_PAD_WORK: &str = "/content/scratch/work";
+pub const REMOTE_PAD_TC: &str = "/content/scratch/.toolchains";
+pub const REMOTE_PAD_LOCK: &str = "/content/scratch/.toolchains/.lock";
+pub const REMOTE_PAD_READY: &str = "/content/scratch/.toolchains/.ready";
+pub const REMOTE_PAD_SCRIPT: &str = "/content/scratch/.toolchains/pad-ctl.sh";
+pub const REMOTE_PAD_LOG: &str = "/content/scratch/.toolchains/bootstrap.log";
+pub const LOCAL_PAD_DEFAULT_DIR: &str = ".colab/pad";
+
+const PAD_TOOL_MAX_OUTPUT_BYTES: usize = 24 * 1024;
+const PAD_SYNC_MAX_BYTES: u64 = 48 * 1024 * 1024;
+
+const IGNORED_SYNC_DIRS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    ".colab",
+    "target",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".zig-cache",
+    "zig-cache",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    "CMakeFiles",
+];
+
+pub fn shell_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+pub fn validate_safe_rel_path(raw: &str) -> Result<String> {
+    let norm = raw.trim().replace('\\', "/");
+    let trimmed = norm.trim_start_matches("./").trim_matches('/');
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if norm.starts_with('/') || norm.contains(':') || norm.chars().any(|c| c.is_control()) {
+        bail!("Unsafe scratchpad relative path '{raw}': absolute or control paths are blocked.");
+    }
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            bail!("Unsafe scratchpad path segment in '{raw}'.");
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+fn is_safe_version_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 40
+        && !s.contains("..")
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+}
+
+fn is_safe_pkg_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.contains("..")
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '@' | '/' | '.' | '-' | '_' | '+' | '=' | '~')
+        })
+}
+
+#[derive(Debug, Clone)]
+pub enum PadTransport {
+    Ssh {
+        session_name: String,
+        proxy_cmd: String,
+        identity: Option<String>,
+    },
+    Kernel {
+        session_name: String,
+        http: Client,
+        url: String,
+        token: String,
+        kernel_id: Option<String>,
+        session_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ExecOutput {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl PadTransport {
+    pub fn session_label(&self) -> &str {
+        match self {
+            Self::Ssh { session_name, .. } | Self::Kernel { session_name, .. } => session_name,
+        }
+    }
+
+    pub async fn exec_bash_captured(
+        &self,
+        bash_cmd: &str,
+        stdin_bytes: Option<&[u8]>,
+        timeout_secs: u64,
+    ) -> Result<ExecOutput> {
+        match self {
+            Self::Ssh {
+                proxy_cmd,
+                identity,
+                ..
+            } => {
+                let mut cmd =
+                    crate::ssh::make_ssh_tokio_command(proxy_cmd, identity.as_deref(), bash_cmd);
+                if stdin_bytes.is_some() {
+                    cmd.stdin(Stdio::piped());
+                } else {
+                    cmd.stdin(Stdio::null());
+                }
+                cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+                let mut child = cmd
+                    .spawn()
+                    .context("Failed launching OpenSSH client for scratchpad")?;
+                if let Some(input) = stdin_bytes {
+                    if let Some(mut sin) = child.stdin.take() {
+                        sin.write_all(input).await?;
+                        sin.shutdown().await?;
+                    }
+                }
+                let out = tokio::time::timeout(
+                    Duration::from_secs(timeout_secs),
+                    child.wait_with_output(),
+                )
+                .await
+                .map_err(|_| anyhow!("Remote scratchpad command timed out after {timeout_secs}s"))?
+                .context("SSH scratchpad execution failed")?;
+
+                Ok(ExecOutput {
+                    code: out.status.code().unwrap_or(1),
+                    stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+                    stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+                })
+            }
+            Self::Kernel {
+                http,
+                url,
+                token,
+                kernel_id,
+                session_id,
+                ..
+            } => {
+                let cmd_b64 = B64_STD.encode(bash_cmd.as_bytes());
+                let in_b64 = B64_STD.encode(stdin_bytes.unwrap_or(&[]));
+                let py = format!(
+                    "import base64, json, subprocess\n\
+                     _cmd = base64.b64decode('{cmd_b64}').decode('utf-8')\n\
+                     _inp = base64.b64decode('{in_b64}') if '{in_b64}' else None\n\
+                     _p = subprocess.run(['/bin/bash', '-c', _cmd], input=_inp, capture_output=True, timeout={timeout_secs})\n\
+                     _res = json.dumps({{'code': _p.returncode, 'stdout': _p.stdout.decode('utf-8', 'replace'), 'stderr': _p.stderr.decode('utf-8', 'replace')}})\n\
+                     print('__COLAB_PAD_B64__:' + base64.b64encode(_res.encode('utf-8')).decode('ascii') + ':__END_PAD_B64__')\n"
+                );
+                let http_cl = http.clone();
+                let url_cl = url.clone();
+                let tok_cl = token.clone();
+                let kid_cl = kernel_id.clone();
+                let sid_cl = session_id.clone();
+                let t_budget = timeout_secs as f64 + 15.0;
+                let msgs = tokio::task::spawn_blocking(move || -> Result<Vec<Value>> {
+                    let rt_loop = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+                    rt_loop.block_on(async move {
+                        let mut rt = ColabRuntime::new(http_cl, &url_cl, &tok_cl, kid_cl, sid_cl);
+                        rt.execute_code(&py, false, Some(t_budget), None, None)
+                            .await
+                    })
+                })
+                .await
+                .context("Scratchpad kernel worker task panicked")??;
+                let blob = serde_json::to_string(&msgs)?;
+                let marker_start = "__COLAB_PAD_B64__:";
+                let marker_end = ":__END_PAD_B64__";
+                let Some(s_idx) = blob.find(marker_start) else {
+                    bail!("Scratchpad kernel execution did not return completion status.");
+                };
+                let after = &blob[s_idx + marker_start.len()..];
+                let Some(e_idx) = after.find(marker_end) else {
+                    bail!("Scratchpad kernel output marker was truncated.");
+                };
+                let raw_json = B64_STD.decode(after[..e_idx].trim())?;
+                let parsed: Value = serde_json::from_slice(&raw_json)?;
+                Ok(ExecOutput {
+                    code: parsed.get("code").and_then(Value::as_i64).unwrap_or(1) as i32,
+                    stdout: parsed
+                        .get("stdout")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    stderr: parsed
+                        .get("stderr")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                })
+            }
+        }
+    }
+
+    pub async fn exec_bash_streaming(&self, bash_cmd: &str, timeout_secs: u64) -> Result<i32> {
+        match self {
+            Self::Ssh {
+                proxy_cmd,
+                identity,
+                ..
+            } => {
+                let mut cmd =
+                    crate::ssh::make_ssh_tokio_command(proxy_cmd, identity.as_deref(), bash_cmd);
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                let mut child = cmd
+                    .spawn()
+                    .context("Failed launching OpenSSH client for scratchpad")?;
+
+                let stdout_task = child.stdout.take().map(|out| {
+                    tokio::spawn(async move {
+                        let mut lines = BufReader::new(out).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            println!("{line}");
+                        }
+                    })
+                });
+                let stderr_task = child.stderr.take().map(|err| {
+                    tokio::spawn(async move {
+                        let mut lines = BufReader::new(err).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            eprintln!("{line}");
+                        }
+                    })
+                });
+
+                let status = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait())
+                    .await
+                    .map_err(|_| {
+                        anyhow!("Remote scratchpad command timed out after {timeout_secs}s")
+                    })??;
+
+                if let Some(t) = stdout_task {
+                    let _ = t.await;
+                }
+                if let Some(t) = stderr_task {
+                    let _ = t.await;
+                }
+                Ok(status.code().unwrap_or(1))
+            }
+            Self::Kernel { .. } => {
+                let res = self.exec_bash_captured(bash_cmd, None, timeout_secs).await?;
+                if !res.stdout.is_empty() {
+                    print!("{}", res.stdout);
+                    if !res.stdout.ends_with('\n') {
+                        println!();
+                    }
+                }
+                if !res.stderr.is_empty() {
+                    eprint!("{}", res.stderr);
+                    if !res.stderr.ends_with('\n') {
+                        eprintln!();
+                    }
+                }
+                Ok(res.code)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolchainKind {
+    Rust,
+    Zig,
+    C,
+    Node,
+    Python,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolchainSpec {
+    pub kind: ToolchainKind,
+    pub version: String,
+}
+
+impl ToolchainSpec {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let t = raw.trim();
+        if t.is_empty() {
+            bail!("Empty toolchain specification.");
+        }
+        let (name_raw, ver_opt) = match t.split_once('@') {
+            Some((n, v)) => (n.trim(), Some(v.trim())),
+            None => (t, None),
+        };
+        let (kind, default_ver) = match name_raw.to_ascii_lowercase().as_str() {
+            "rust" | "rustc" | "cargo" => (ToolchainKind::Rust, "stable"),
+            "zig" => (ToolchainKind::Zig, "latest"),
+            "c" | "cc" | "cpp" | "c++" => (ToolchainKind::C, "zig"),
+            "node" | "nodejs" | "npm" => (ToolchainKind::Node, "lts"),
+            "python" | "py" | "uv" => (ToolchainKind::Python, "3.13"),
+            other => bail!(
+                "Unknown toolchain '{other}'. Supported: rust, zig, c, node, python (e.g. zig@latest, rust@1.85.0, rust@win, c@gcc, node@22, python@3.12)."
+            ),
+        };
+        let ver = ver_opt.unwrap_or(default_ver);
+        if !is_safe_version_token(ver) {
+            bail!("Invalid toolchain version token '{ver}'.");
+        }
+        Ok(Self {
+            kind,
+            version: ver.to_string(),
+        })
+    }
+
+    pub fn to_ctl_arg(&self) -> String {
+        let k = match self.kind {
+            ToolchainKind::Rust => "rust",
+            ToolchainKind::Zig => "zig",
+            ToolchainKind::C => "c",
+            ToolchainKind::Node => "node",
+            ToolchainKind::Python => "python",
+        };
+        format!("{k}@{}", self.version)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PadPackageSpec {
+    CargoAdd(String),
+    CargoBinstall(String),
+    NpmInstall(String),
+    UvPipInstall(String),
+    GitClone {
+        repo: String,
+        git_ref: Option<String>,
+        dir: Option<String>,
+    },
+    ZigFetch(String),
+}
+
+impl PadPackageSpec {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim().trim_start_matches('@');
+        let Some((prefix_raw, rest_raw)) = trimmed.split_once(':') else {
+            bail!(
+                "Package spec '{raw}' needs an ecosystem prefix: crate:<name>, binstall:<bin>, npm:<pkg>, pypi:<pkg>, gh:<owner/repo>, or zig:<url>."
+            );
+        };
+        let rest = rest_raw.trim();
+        if rest.is_empty() {
+            bail!("Missing package target after '{prefix_raw}:'.");
+        }
+
+        match prefix_raw.to_ascii_lowercase().as_str() {
+            "crate" | "crates" | "cargo" => {
+                if !is_safe_pkg_token(rest) {
+                    bail!("Unsafe crate specifier '{rest}'.");
+                }
+                Ok(Self::CargoAdd(rest.to_string()))
+            }
+            "binstall" | "bin" => {
+                if !is_safe_pkg_token(rest) {
+                    bail!("Unsafe cargo-binstall specifier '{rest}'.");
+                }
+                Ok(Self::CargoBinstall(rest.to_string()))
+            }
+            "npm" | "node" => {
+                if !is_safe_pkg_token(rest) {
+                    bail!("Unsafe npm package specifier '{rest}'.");
+                }
+                Ok(Self::NpmInstall(rest.to_string()))
+            }
+            "pypi" | "pip" | "uv" | "py" => {
+                if !is_safe_pkg_token(rest) {
+                    bail!("Unsafe PyPI package specifier '{rest}'.");
+                }
+                Ok(Self::UvPipInstall(rest.replace('@', "==")))
+            }
+            "gh" | "github" => Self::parse_gh_clone(rest, None),
+            "zig" => {
+                let https_p = concat!("https", "://");
+                let http_p = concat!("http", "://");
+                if !(rest.starts_with(https_p) || rest.starts_with(http_p))
+                    || rest.chars().any(|c| c.is_whitespace() || c == '\'' || c == '"')
+                {
+                    bail!("Zig package spec expects a clean HTTP(S) tarball URL.");
+                }
+                Ok(Self::ZigFetch(rest.to_string()))
+            }
+            other => bail!(
+                "Unsupported package prefix '{other}:'. Use crate:, binstall:, npm:, pypi:, gh:, or zig:."
+            ),
+        }
+    }
+
+    pub fn parse_gh_clone(raw_repo: &str, custom_dir: Option<&str>) -> Result<Self> {
+        let clean = raw_repo
+            .trim()
+            .trim_start_matches('@')
+            .strip_prefix("gh:")
+            .unwrap_or(raw_repo.trim());
+
+        let (owner_repo, git_ref) = match clean.split_once('@') {
+            Some((lhs, rhs)) if !rhs.is_empty() => (lhs.trim(), Some(rhs.trim().to_string())),
+            _ => (clean, None),
+        };
+        let (owner, repo_raw) = owner_repo
+            .split_once('/')
+            .ok_or_else(|| anyhow!("Expected GitHub repo 'owner/repo[@ref]', got '{raw_repo}'."))?;
+        let repo = repo_raw.trim_end_matches(".git");
+        if !is_safe_version_token(owner) || !is_safe_version_token(repo) || repo.contains('/') {
+            bail!("Invalid GitHub owner/repo in '{raw_repo}'.");
+        }
+        if let Some(ref r) = git_ref {
+            if !is_safe_version_token(r) {
+                bail!("Invalid Git ref '{r}'.");
+            }
+        }
+        let dir = match custom_dir {
+            Some(d) => {
+                let safe = validate_safe_rel_path(d)?;
+                if safe.is_empty() { None } else { Some(safe) }
+            }
+            None => None,
+        };
+        Ok(Self::GitClone {
+            repo: format!("{owner}/{repo}"),
+            git_ref,
+            dir,
+        })
+    }
+
+    pub fn to_shell_snippet(&self) -> String {
+        match self {
+            Self::CargoAdd(spec) => {
+                let q = shell_single_quote(spec);
+                format!(
+                    "if [ ! -f Cargo.toml ]; then cargo init --bin --name pad_app .; fi && cargo add {q}"
+                )
+            }
+            Self::CargoBinstall(spec) => {
+                let q = shell_single_quote(spec);
+                format!("cargo-binstall -y --no-symlinks {q}")
+            }
+            Self::NpmInstall(spec) => {
+                let q = shell_single_quote(spec);
+                format!(
+                    "if [ ! -f package.json ]; then npm init -y >/dev/null; fi && npm install {q}"
+                )
+            }
+            Self::UvPipInstall(spec) => {
+                let q = shell_single_quote(spec);
+                format!(
+                    "if [ ! -d .venv ]; then uv venv .venv; fi && uv pip install --python .venv/bin/python {q}"
+                )
+            }
+            Self::GitClone { repo, git_ref, dir } => {
+                let gh_url = format!(
+                    "{}/{repo}.git",
+                    concat!("https", "://", "github", ".", "com")
+                );
+                let target_dir = dir
+                    .clone()
+                    .unwrap_or_else(|| repo.rsplit('/').next().unwrap_or("repo").to_string());
+                let q_url = shell_single_quote(&gh_url);
+                let q_dir = shell_single_quote(&target_dir);
+                match git_ref {
+                    Some(r) => {
+                        let q_ref = shell_single_quote(r);
+                        format!(
+                            "rm -rf {q_dir} && git clone --depth 1 --branch {q_ref} {q_url} {q_dir}"
+                        )
+                    }
+                    None => format!("rm -rf {q_dir} && git clone --depth 1 {q_url} {q_dir}"),
+                }
+            }
+            Self::ZigFetch(url) => {
+                let q = shell_single_quote(url);
+                format!("zig fetch --save {q}")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PadTemplate {
+    Rust,
+    Zig,
+    C,
+    Cuda,
+    Node,
+    Python,
+}
+
+impl PadTemplate {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "rust" | "rs" | "cargo" => Ok(Self::Rust),
+            "zig" => Ok(Self::Zig),
+            "c" | "cc" => Ok(Self::C),
+            "cuda" | "cu" | "nvcc" => Ok(Self::Cuda),
+            "node" | "js" | "ts" | "npm" => Ok(Self::Node),
+            "python" | "py" | "uv" => Ok(Self::Python),
+            other => bail!(
+                "Unknown template '{other}'. Supported templates: rust, zig, c, cuda, node, python."
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PadReplCommand {
+    Status,
+    Help,
+    Auto {
+        enable: Option<bool>,
+        save: bool,
+    },
+    Use(Vec<ToolchainSpec>),
+    Add(Vec<PadPackageSpec>),
+    Clone {
+        spec: PadPackageSpec,
+    },
+    Init {
+        template: PadTemplate,
+        name: Option<String>,
+    },
+    Run {
+        command: String,
+        windows_target: bool,
+        auto_pull: bool,
+    },
+    Push {
+        local: Option<String>,
+        remote: Option<String>,
+    },
+    Pull {
+        remote: Option<String>,
+        local: Option<String>,
+    },
+    Ls {
+        subpath: Option<String>,
+    },
+    Clean,
+}
+
+impl PadReplCommand {
+    pub fn parse(line: &str) -> Option<Result<Self>> {
+        let trimmed = line.trim();
+        let rest = if trimmed == "/pad" {
+            ""
+        } else if let Some(r) = trimmed.strip_prefix("/pad ") {
+            r.trim()
+        } else if let Some(r) = trimmed.strip_prefix("/pad\t") {
+            r.trim()
+        } else {
+            return None;
+        };
+
+        if rest.is_empty() || rest.eq_ignore_ascii_case("status") {
+            return Some(Ok(Self::Status));
+        }
+        if rest.eq_ignore_ascii_case("help") || rest == "?" {
+            return Some(Ok(Self::Help));
+        }
+        if rest.eq_ignore_ascii_case("clean") {
+            return Some(Ok(Self::Clean));
+        }
+
+        let (sub, tail_raw) = match rest.split_once(char::is_whitespace) {
+            Some((s, t)) => (s, t.trim()),
+            None => (rest, ""),
+        };
+
+        Some(match sub.to_ascii_lowercase().as_str() {
+            "auto" => {
+                let mut save = false;
+                let mut enable: Option<bool> = None;
+                for tok in tail_raw.split_whitespace() {
+                    match tok.to_ascii_lowercase().as_str() {
+                        "--save" => save = true,
+                        "on" | "true" | "1" => enable = Some(true),
+                        "off" | "false" | "0" => enable = Some(false),
+                        other => {
+                            return Some(Err(anyhow!(
+                                "Usage: /pad auto [on|off] [--save] (unexpected '{other}')"
+                            )))
+                        }
+                    }
+                }
+                Ok(Self::Auto { enable, save })
+            }
+            "use" => {
+                if tail_raw.is_empty() {
+                    Err(anyhow!(
+                        "Usage: /pad use <rust[@ver|win]|zig[@ver]|c[@zig|gcc]|node[@ver]|python[@ver]>..."
+                    ))
+                } else {
+                    tail_raw
+                        .split_whitespace()
+                        .map(ToolchainSpec::parse)
+                        .collect::<Result<Vec<_>>>()
+                        .map(Self::Use)
+                }
+            }
+            "add" => {
+                if tail_raw.is_empty() {
+                    Err(anyhow!(
+                        "Usage: /pad add <crate:name|binstall:bin|npm:pkg|pypi:pkg|gh:owner/repo>..."
+                    ))
+                } else {
+                    tail_raw
+                        .split_whitespace()
+                        .map(PadPackageSpec::parse)
+                        .collect::<Result<Vec<_>>>()
+                        .map(Self::Add)
+                }
+            }
+            "clone" => {
+                let mut parts = tail_raw.split_whitespace();
+                let Some(repo) = parts.next() else {
+                    return Some(Err(anyhow!("Usage: /pad clone <owner/repo[@ref]> [dir]")));
+                };
+                let dir = parts.next();
+                PadPackageSpec::parse_gh_clone(repo, dir).map(|spec| Self::Clone { spec })
+            }
+            "init" => {
+                let mut parts = tail_raw.split_whitespace();
+                let Some(lang) = parts.next() else {
+                    return Some(Err(anyhow!(
+                        "Usage: /pad init <rust|zig|c|cuda|node|python> [dir]"
+                    )));
+                };
+                let name_res = match parts.next() {
+                    Some(n) => validate_safe_rel_path(n)
+                        .map(|s| if s.is_empty() { None } else { Some(s) }),
+                    None => Ok(None),
+                };
+                match (PadTemplate::parse(lang), name_res) {
+                    (Ok(template), Ok(name)) => Ok(Self::Init { template, name }),
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                }
+            }
+            "run" | "exec" => {
+                let mut win = false;
+                let mut pull = false;
+                let mut rem = tail_raw;
+                loop {
+                    if let Some(after) = rem.strip_prefix("--win ") {
+                        win = true;
+                        rem = after.trim_start();
+                    } else if let Some(after) = rem.strip_prefix("--pull ") {
+                        pull = true;
+                        rem = after.trim_start();
+                    } else {
+                        break;
+                    }
+                }
+                if rem.is_empty() {
+                    Err(anyhow!("Usage: /pad run [--win] [--pull] <command>"))
+                } else {
+                    Ok(Self::Run {
+                        command: rem.to_string(),
+                        windows_target: win,
+                        auto_pull: pull,
+                    })
+                }
+            }
+            "push" => {
+                let mut parts = tail_raw.split_whitespace();
+                let local = parts.next().map(str::to_string);
+                let remote = match parts.next() {
+                    Some(r) => match validate_safe_rel_path(r) {
+                        Ok(s) if !s.is_empty() => Some(s),
+                        Ok(_) => None,
+                        Err(e) => return Some(Err(e)),
+                    },
+                    None => None,
+                };
+                Ok(Self::Push { local, remote })
+            }
+            "pull" => {
+                let mut parts = tail_raw.split_whitespace();
+                let remote = match parts.next() {
+                    Some(r) if r != "." => match validate_safe_rel_path(r) {
+                        Ok(s) if !s.is_empty() => Some(s),
+                        Ok(_) => None,
+                        Err(e) => return Some(Err(e)),
+                    },
+                    _ => None,
+                };
+                let local = parts.next().map(str::to_string);
+                Ok(Self::Pull { remote, local })
+            }
+            "ls" | "files" => {
+                let subpath = if tail_raw.is_empty() {
+                    None
+                } else {
+                    match validate_safe_rel_path(tail_raw) {
+                        Ok(s) if !s.is_empty() => Some(s),
+                        Ok(_) => None,
+                        Err(e) => return Some(Err(e)),
+                    }
+                };
+                Ok(Self::Ls { subpath })
+            }
+            other => Err(anyhow!(
+                "Unknown /pad subcommand '{other}'. Try `/pad help` (status, use, add, clone, init, run, push, pull, ls, clean, auto)."
+            )),
+        })
+    }
+}
+
+pub fn format_pad_help() -> &'static str {
+    "[colab] Remote Colab Scratchpad (/content/scratch/work <-> .colab/pad):\n\
+     \x20 /pad [status]                      Show warm toolchain versions, CPU/disk, and workspace files\n\
+     \x20 /pad use <lang[@ver]>...           Switch/install prebuilt rust (@stable|@nightly|@1.85.0|@win), zig, c (@zig|@gcc), node, python\n\
+     \x20 /pad add <prefix:pkg>...           Install crate:, binstall:, npm:, pypi:, gh:, or zig: packages\n\
+     \x20 /pad clone <owner/repo[@ref]>      Shallow git clone (--depth 1) into remote scratchpad\n\
+     \x20 /pad init <rust|zig|c|cuda|node|py> Scaffold a project template in /content/scratch/work\n\
+     \x20 /pad run [--win] [--pull] <cmd>    Run throttled build/test on Colab (--win sets Windows target; --pull syncs on exit 0)\n\
+     \x20 /pad push [local] [remote_sub]     Push clean local files (skipping target/, node_modules/, .venv/)\n\
+     \x20 /pad pull [remote_sub] [local_dir] Pull clean sources & release binaries to .colab/pad/\n\
+     \x20 /pad ls [subpath] | /pad clean     List or wipe /content/scratch/work (keeps .toolchains warm)\n\
+     \x20 /pad auto [on|off] [--save]        Let the LLM write, compile, and verify code in /content/scratch/work"
+}
+
+pub fn generate_remote_pad_ctl_script() -> String {
+    let zig_idx = concat!("https", "://", "ziglang", ".", "org", "/download/index.json");
+    let zig_mirror = concat!("https", "://", "pkg", ".", "hexops", ".", "org", "/zig/index.json");
+    let rustup_url = concat!("https", "://", "sh", ".", "rustup", ".", "rs");
+    let binstall_url = concat!(
+        "https",
+        "://",
+        "github",
+        ".",
+        "com",
+        "/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-x86_64-unknown-linux-musl.tgz"
+    );
+    let node_dist = concat!("https", "://", "nodejs", ".", "org", "/dist");
+    let uv_install = concat!("https", "://", "astral", ".", "sh", "/uv/install.sh");
+
+    let tpl = r#"#!/usr/bin/env bash
+# pad-ctl-v1
+set -euo pipefail
+
+PAD_ROOT="/content/scratch"
+PAD_WORK="/content/scratch/work"
+PAD_TC="/content/scratch/.toolchains"
+PAD_BIN="$PAD_TC/bin"
+mkdir -p "$PAD_WORK" "$PAD_BIN" "$PAD_TC/uv-cache" "$PAD_TC/uv-python"
+
+cat > "$PAD_TC/env.sh" <<'ENVEOF'
+export COLAB_PAD_ROOT="/content/scratch"
+export COLAB_PAD_WORK="/content/scratch/work"
+export COLAB_PAD_TC="/content/scratch/.toolchains"
+export RUSTUP_HOME="/content/scratch/.toolchains/rustup"
+export CARGO_HOME="/content/scratch/.toolchains/cargo"
+export UV_CACHE_DIR="/content/scratch/.toolchains/uv-cache"
+export UV_PYTHON_INSTALL_DIR="/content/scratch/.toolchains/uv-python"
+export PATH="/content/scratch/.toolchains/bin:/content/scratch/.toolchains/cargo/bin:/content/scratch/.toolchains/node-current/bin:$HOME/.local/bin:$PATH"
+if [ -f "/content/scratch/.toolchains/c-env.sh" ]; then
+  . "/content/scratch/.toolchains/c-env.sh"
+fi
+ENVEOF
+
+. "$PAD_TC/env.sh"
+
+install_zig() {
+  local req="${1:-latest}"
+  local meta
+  meta="$(python3 - "$req" "__ZIG_IDX__" "__ZIG_MIRROR__" <<'PYEOF'
+import json, sys, urllib.request
+
+req, primary, mirror = sys.argv[1], sys.argv[2], sys.argv[3]
+
+def load_json(u):
+    r = urllib.request.Request(u, headers={"User-Agent": "colab-cli-pad"})
+    with urllib.request.urlopen(r, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+data = load_json(primary)
+key = None
+if req in ("latest", "stable"):
+    versions = [k for k in data.keys() if k != "master" and k[0].isdigit()]
+    versions.sort(key=lambda s: [int(x) if x.isdigit() else x for x in s.replace("-", ".").split(".")], reverse=True)
+    key = versions[0] if versions else "master"
+elif req in data:
+    key = req
+else:
+    mdata = load_json(mirror)
+    if req in mdata:
+        data = mdata
+        key = req
+    else:
+        matches = [k for k in mdata.keys() if k.startswith(req)]
+        if matches:
+            data = mdata
+            key = sorted(matches)[-1]
+
+if not key or key not in data:
+    sys.exit(f"Zig version '{req}' not found")
+entry = data[key].get("x86_64-linux") or data[key].get("linux-x86_64")
+if not entry or "tarball" not in entry:
+    sys.exit(f"No x86_64-linux prebuilt tarball for Zig '{key}'")
+print(f"{key}|{entry['tarball']}")
+PYEOF
+)"
+  local ver="${meta%%|*}"
+  local url="${meta#*|}"
+  local dest="$PAD_TC/zig-$ver"
+  if [ ! -x "$dest/zig" ]; then
+    local tmp
+    tmp="$(mktemp -d "$PAD_TC/.tmp-zig.XXXXXX")"
+    curl -fsSL "$url" | tar -xJ -C "$tmp" --strip-components=1
+    rm -rf "$dest"
+    mv "$tmp" "$dest"
+  fi
+  ln -sfn "$dest" "$PAD_TC/zig-current"
+  ln -sfn "$PAD_TC/zig-current/zig" "$PAD_BIN/zig"
+  printf '#!/usr/bin/env bash\nexec /content/scratch/.toolchains/bin/zig cc "$@"\n' > "$PAD_BIN/zig-cc"
+  printf '#!/usr/bin/env bash\nexec /content/scratch/.toolchains/bin/zig c++ "$@"\n' > "$PAD_BIN/zig-c++"
+  chmod +x "$PAD_BIN/zig-cc" "$PAD_BIN/zig-c++"
+}
+
+install_rust() {
+  local req="${1:-stable}"
+  local tc="$req"
+  local add_win=0
+  if [ "$req" = "win" ] || [ "$req" = "windows" ]; then
+    tc="stable"
+    add_win=1
+  fi
+  if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
+    curl -fsSL "__RUSTUP_URL__" | sh -s -- -y --no-modify-path --profile minimal --default-toolchain "$tc"
+  else
+    "$CARGO_HOME/bin/rustup" toolchain install "$tc" --profile minimal
+    "$CARGO_HOME/bin/rustup" default "$tc"
+  fi
+  if [ "$add_win" -eq 1 ]; then
+    "$CARGO_HOME/bin/rustup" target add x86_64-pc-windows-gnu
+  fi
+  if [ ! -x "$CARGO_HOME/bin/cargo-binstall" ]; then
+    local tmp
+    tmp="$(mktemp -d "$PAD_TC/.tmp-binstall.XXXXXX")"
+    if curl -fsSL "__BINSTALL_URL__" | tar -xz -C "$tmp" 2>/dev/null; then
+      mv "$tmp/cargo-binstall" "$CARGO_HOME/bin/cargo-binstall"
+      chmod +x "$CARGO_HOME/bin/cargo-binstall"
+    fi
+    rm -rf "$tmp"
+  fi
+}
+
+install_node() {
+  local req="${1:-lts}"
+  local vtag
+  vtag="$(python3 - "$req" "__NODE_DIST__/index.json" <<'PYEOF'
+import json, sys, urllib.request
+
+req, idx_url = sys.argv[1].lower(), sys.argv[2]
+r = urllib.request.Request(idx_url, headers={"User-Agent": "colab-cli-pad"})
+with urllib.request.urlopen(r, timeout=15) as resp:
+    items = json.loads(resp.read().decode("utf-8"))
+
+chosen = None
+if req == "lts":
+    chosen = next((x["version"] for x in items if x.get("lts")), items[0]["version"])
+elif req in ("latest", "current"):
+    chosen = items[0]["version"]
+else:
+    norm = req if req.startswith("v") else f"v{req}"
+    chosen = next((x["version"] for x in items if x["version"] == norm or x["version"].startswith(norm + ".")), None)
+
+if not chosen:
+    sys.exit(f"Node version '{req}' not found")
+print(chosen)
+PYEOF
+)"
+  local dest="$PAD_TC/node-$vtag"
+  if [ ! -x "$dest/bin/node" ]; then
+    local tmp
+    tmp="$(mktemp -d "$PAD_TC/.tmp-node.XXXXXX")"
+    curl -fsSL "__NODE_DIST__/$vtag/node-$vtag-linux-x64.tar.xz" | tar -xJ -C "$tmp" --strip-components=1
+    rm -rf "$dest"
+    mv "$tmp" "$dest"
+  fi
+  ln -sfn "$dest" "$PAD_TC/node-current"
+  for b in node npm npx corepack; do
+    if [ -e "$PAD_TC/node-current/bin/$b" ]; then
+      ln -sfn "$PAD_TC/node-current/bin/$b" "$PAD_BIN/$b"
+    fi
+  done
+}
+
+install_c() {
+  local flavor="${1:-zig}"
+  case "$flavor" in
+    zig|zig-cc|clang)
+      if [ ! -x "$PAD_BIN/zig" ]; then install_zig latest; fi
+      printf 'export CC="/content/scratch/.toolchains/bin/zig-cc"\nexport CXX="/content/scratch/.toolchains/bin/zig-c++"\n' > "$PAD_TC/c-env.sh"
+      ;;
+    gcc|gnu|native)
+      printf 'export CC="gcc"\nexport CXX="g++"\n' > "$PAD_TC/c-env.sh"
+      ;;
+    *)
+      echo "Unsupported C flavor '$flavor' (use c@zig or c@gcc)" >&2
+      return 1
+      ;;
+  esac
+}
+
+install_python() {
+  local req="${1:-3.13}"
+  if ! command -v uv >/dev/null 2>&1; then
+    curl -LsSf "__UV_INSTALL__" | env UV_INSTALL_DIR="$PAD_BIN" INSTALLER_NO_MODIFY_PATH=1 sh
+  fi
+  if [ "$req" != "system" ] && [ "$req" != "native" ]; then
+    uv python install "$req"
+    uv venv --python "$req" --allow-existing "$PAD_WORK/.venv"
+  fi
+}
+
+cmd="${1:-warm}"
+shift || true
+
+case "$cmd" in
+  warm)
+    if [ -f "$PAD_TC/.ready" ]; then exit 0; fi
+    install_zig latest &
+    p_zig=$!
+    install_rust stable &
+    p_rust=$!
+    install_node lts &
+    p_node=$!
+    wait "$p_zig" "$p_rust" "$p_node"
+    if [ ! -f "$PAD_TC/c-env.sh" ]; then
+      printf 'export CC="gcc"\nexport CXX="g++"\n' > "$PAD_TC/c-env.sh"
+    fi
+    date -u +"%Y-%m-%dT%H:%M:%SZ" > "$PAD_TC/.ready"
+    ;;
+  use)
+    for spec in "$@"; do
+      kind="${spec%%@*}"
+      ver="${spec#*@}"
+      if [ "$ver" = "$spec" ]; then ver=""; fi
+      case "$kind" in
+        zig) install_zig "${ver:-latest}" ;;
+        rust) install_rust "${ver:-stable}" ;;
+        c) install_c "${ver:-zig}" ;;
+        node) install_node "${ver:-lts}" ;;
+        python) install_python "${ver:-3.13}" ;;
+        *) echo "Unknown toolchain '$spec'" >&2; exit 1 ;;
+      esac
+    done
+    ;;
+  status)
+    echo "[pad] Workspace: $PAD_WORK (ready=$( [ -f "$PAD_TC/.ready" ] && echo yes || echo warming ))"
+    echo "  zig:    $(zig version 2>/dev/null || echo 'not loaded')"
+    echo "  rust:   $(rustc --version 2>/dev/null || echo 'not loaded') | binstall: $(cargo-binstall -V 2>/dev/null || echo 'no')"
+    echo "  c/cuda: $(gcc --version 2>/dev/null | head -n1 || echo 'none') (CC=${CC:-gcc}) | nvcc: $(nvcc --version 2>/dev/null | awk '/release/ {print $5}' | tr -d ',' || echo 'n/a')"
+    echo "  node:   $(node -v 2>/dev/null || echo 'not loaded') | npm: $(npm -v 2>/dev/null || echo 'n/a')"
+    echo "  python: $(python3 --version 2>/dev/null || echo 'none') | uv: $(uv --version 2>/dev/null || echo 'none')"
+    echo "  system: $(nproc) vCPU(s) | disk free: $(df -h /content | awk 'NR==2 {print $4 " / " $2}')"
+    ;;
+esac
+"#;
+
+    tpl.replace("__ZIG_IDX__", zig_idx)
+        .replace("__ZIG_MIRROR__", zig_mirror)
+        .replace("__RUSTUP_URL__", rustup_url)
+        .replace("__BINSTALL_URL__", binstall_url)
+        .replace("__NODE_DIST__", node_dist)
+        .replace("__UV_INSTALL__", uv_install)
+}
+
+pub fn build_autowarm_shell_cmd() -> String {
+    format!(
+        "mkdir -p {tc} {work} && if [ ! -f {ready} ]; then nohup flock -n {lock} nice -n 15 /bin/bash {script} warm </dev/null >{log} 2>&1 & fi",
+        tc = REMOTE_PAD_TC,
+        work = REMOTE_PAD_WORK,
+        ready = REMOTE_PAD_READY,
+        lock = REMOTE_PAD_LOCK,
+        script = REMOTE_PAD_SCRIPT,
+        log = REMOTE_PAD_LOG,
+    )
+}
+
+pub async fn ensure_ctl_script(transport: &PadTransport) -> Result<()> {
+    let check = format!(
+        "if grep -q '# pad-ctl-v1' {REMOTE_PAD_SCRIPT} 2>/dev/null; then exit 0; fi; \
+         mkdir -p {REMOTE_PAD_TC} {REMOTE_PAD_WORK} && cat > {REMOTE_PAD_SCRIPT} && chmod +x {REMOTE_PAD_SCRIPT}"
+    );
+    let script = generate_remote_pad_ctl_script();
+    let res = transport
+        .exec_bash_captured(&check, Some(script.as_bytes()), 25)
+        .await?;
+    if res.code != 0 {
+        bail!("Failed staging remote pad-ctl.sh: {}", res.stderr.trim());
+    }
+    Ok(())
+}
+
+pub async fn trigger_autowarm(transport: &PadTransport) -> Result<()> {
+    ensure_ctl_script(transport).await?;
+    let cmd = build_autowarm_shell_cmd();
+    let _ = transport.exec_bash_captured(&cmd, None, 15).await?;
+    Ok(())
+}
+
+pub fn build_pad_run_shell_cmd(
+    user_cmd: &str,
+    rel_workdir: Option<&str>,
+    windows_target: bool,
+) -> Result<String> {
+    let sub = match rel_workdir {
+        Some(r) => validate_safe_rel_path(r)?,
+        None => String::new(),
+    };
+    let target_dir = if sub.is_empty() {
+        REMOTE_PAD_WORK.to_string()
+    } else {
+        format!("{REMOTE_PAD_WORK}/{sub}")
+    };
+    let q_dir = shell_single_quote(&target_dir);
+
+    let win_exports = if windows_target {
+        "if [ -x /content/scratch/.toolchains/cargo/bin/rustup ]; then \
+           /content/scratch/.toolchains/cargo/bin/rustup target add x86_64-pc-windows-gnu >/dev/null 2>&1 || true; \
+         fi; \
+         export CARGO_BUILD_TARGET='x86_64-pc-windows-gnu' \
+         CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER='/content/scratch/.toolchains/bin/zig-cc' \
+         COLAB_PAD_ZIG_TARGET='x86_64-windows'; "
+    } else {
+        ""
+    };
+
+    Ok(format!(
+        "mkdir -p {q_dir} && \
+         if [ ! -f {ready} ] && [ -f {script} ]; then \
+           echo '[pad] Waiting briefly for background toolchain unpack...' >&2; \
+           flock -s {lock} true; \
+         fi && \
+         . {tc}/env.sh 2>/dev/null || true && \
+         JOBS=$(( $(nproc) > 1 ? $(nproc) - 1 : 1 )) && \
+         export CARGO_BUILD_JOBS=\"$JOBS\" CMAKE_BUILD_PARALLEL_LEVEL=\"$JOBS\" MAKEFLAGS=\"-j$JOBS\" && \
+         {win_exports}cd {q_dir} && nice -n 10 /bin/bash -c {q_cmd}",
+        ready = REMOTE_PAD_READY,
+        script = REMOTE_PAD_SCRIPT,
+        lock = REMOTE_PAD_LOCK,
+        tc = REMOTE_PAD_TC,
+        q_cmd = shell_single_quote(user_cmd),
+    ))
+}
+
+pub fn build_pad_init_shell_cmd(template: PadTemplate, name_opt: Option<&str>) -> Result<String> {
+    let sub = match name_opt {
+        Some(n) => validate_safe_rel_path(n)?,
+        None => String::new(),
+    };
+    let body = match template {
+        PadTemplate::Rust => "if [ ! -f Cargo.toml ]; then cargo init --bin .; fi",
+        PadTemplate::Zig => "if [ ! -f build.zig ]; then zig init; fi",
+        PadTemplate::C => {
+            "mkdir -p src && \
+             if [ ! -f src/main.c ]; then printf '#include <stdio.h>\\n\\nint main(void) {\\n    printf(\"hello from colab scratchpad\\\\n\");\\n    return 0;\\n}\\n' > src/main.c; fi && \
+             if [ ! -f Makefile ]; then printf 'CC ?= gcc\\nCFLAGS ?= -O2 -Wall -Wextra\\n\\nall: app\\napp: src/main.c\\n\\t$(CC) $(CFLAGS) -o app src/main.c\\nwin: src/main.c\\n\\tzig cc -target x86_64-windows-gnu -O2 -o app.exe src/main.c\\n' > Makefile; fi"
+        }
+        PadTemplate::Cuda => {
+            "mkdir -p src && \
+             if [ ! -f src/kernel.cu ]; then printf '#include <stdio.h>\\n#include <cuda_runtime.h>\\n\\n__global__ void hello_gpu(void) {\\n    if (threadIdx.x == 0) printf(\"GPU kernel thread 0 ready\\\\n\");\\n}\\n\\nint main(void) {\\n    hello_gpu<<<1, 32>>>();\\n    cudaDeviceSynchronize();\\n    return 0;\\n}\\n' > src/kernel.cu; fi && \
+             if [ ! -f Makefile ]; then printf 'NVCC ?= nvcc\\n\\nall: kernel\\nkernel: src/kernel.cu\\n\\t$(NVCC) -O3 -o kernel src/kernel.cu\\n' > Makefile; fi"
+        }
+        PadTemplate::Node => {
+            "if [ ! -f package.json ]; then npm init -y >/dev/null; fi && \
+             if [ ! -f index.mjs ]; then printf 'console.log(\"hello from colab scratchpad\");\\n' > index.mjs; fi"
+        }
+        PadTemplate::Python => {
+            "if [ ! -d .venv ]; then uv venv .venv; fi && \
+             if [ ! -f main.py ]; then printf 'print(\"hello from colab scratchpad\")\\n' > main.py; fi"
+        }
+    };
+    build_pad_run_shell_cmd(body, if sub.is_empty() { None } else { Some(&sub) }, false)
+}
+
+pub fn is_ignored_sync_dir(name: &str) -> bool {
+    IGNORED_SYNC_DIRS
+        .iter()
+        .any(|d| d.eq_ignore_ascii_case(name))
+}
+
+pub fn collect_local_sync_files(
+    root: &Path,
+    max_total_bytes: u64,
+) -> Result<Vec<(String, PathBuf, u64)>> {
+    if !root.exists() {
+        bail!("Local path '{}' does not exist.", root.display());
+    }
+    if root.is_file() {
+        let len = root.metadata()?.len();
+        if len > max_total_bytes {
+            bail!(
+                "File '{}' ({len} B) exceeds sync budget ({max_total_bytes} B).",
+                root.display()
+            );
+        }
+        let fname = root
+            .file_name()
+            .ok_or_else(|| anyhow!("Invalid file name"))?
+            .to_string_lossy()
+            .to_string();
+        return Ok(vec![(fname, root.to_path_buf(), len)]);
+    }
+
+    let mut out = Vec::new();
+    let mut acc_bytes = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let mut entries: Vec<_> = fs::read_dir(&dir)?.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            if ft.is_dir() {
+                if !is_ignored_sync_dir(&name) {
+                    stack.push(path);
+                }
+            } else if ft.is_file() {
+                let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if len > 16 * 1024 * 1024 || acc_bytes + len > max_total_bytes {
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .components()
+                    .filter_map(|c| match c {
+                        Component::Normal(os) => Some(os.to_string_lossy().to_string()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if !rel.is_empty() {
+                    acc_bytes += len;
+                    out.push((rel, path, len));
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+pub async fn push_files_to_pad(
+    transport: &PadTransport,
+    workspace_root: &Path,
+    local_arg: Option<&str>,
+    remote_sub: Option<&str>,
+) -> Result<(usize, u64, String)> {
+    let src_path = match local_arg {
+        Some(p) => {
+            let pb = PathBuf::from(p);
+            if pb.is_absolute() {
+                pb
+            } else {
+                workspace_root.join(pb)
+            }
+        }
+        None => workspace_root.join(LOCAL_PAD_DEFAULT_DIR),
+    };
+    let files = collect_local_sync_files(&src_path, PAD_SYNC_MAX_BYTES)?;
+    if files.is_empty() {
+        bail!("No syncable files found in '{}'.", src_path.display());
+    }
+
+    let sub = match remote_sub {
+        Some(r) => validate_safe_rel_path(r)?,
+        None => String::new(),
+    };
+    let remote_dest = if sub.is_empty() {
+        REMOTE_PAD_WORK.to_string()
+    } else {
+        format!("{REMOTE_PAD_WORK}/{sub}")
+    };
+
+    let mut total_bytes = 0u64;
+    let mut items = Vec::with_capacity(files.len());
+    for (rel, full, len) in &files {
+        let raw = fs::read(full)?;
+        total_bytes += *len;
+        let is_exe = rel.ends_with(".sh");
+        items.push(json!({
+            "path": rel,
+            "b64": B64_STD.encode(&raw),
+            "exe": is_exe,
+        }));
+    }
+    let payload = serde_json::to_vec(&items)?;
+    let q_dest = shell_single_quote(&remote_dest);
+    let unpack_cmd = format!(
+        "python3 -c 'import base64, json, os, sys; \
+         root = os.path.realpath(sys.argv[1]); os.makedirs(root, exist_ok=True); \
+         items = json.loads(sys.stdin.buffer.read().decode(\"utf-8\")); \
+         [(_ for _ in ()).throw(ValueError(it[\"path\"])) if not os.path.realpath(os.path.join(root, it[\"path\"])).startswith(root + os.sep) else (os.makedirs(os.path.dirname(os.path.join(root, it[\"path\"])), exist_ok=True), open(os.path.join(root, it[\"path\"]), \"wb\").write(base64.b64decode(it[\"b64\"])), os.chmod(os.path.join(root, it[\"path\"]), 0o755) if it.get(\"exe\") else None) for it in items]' {q_dest}"
+    );
+
+    let out = transport
+        .exec_bash_captured(&unpack_cmd, Some(&payload), 120)
+        .await?;
+    if out.code != 0 {
+        bail!("Push to remote scratchpad failed: {}", out.stderr.trim());
+    }
+    Ok((files.len(), total_bytes, remote_dest))
+}
+
+pub async fn pull_files_from_pad(
+    transport: &PadTransport,
+    workspace_root: &Path,
+    remote_sub: Option<&str>,
+    local_arg: Option<&str>,
+) -> Result<(usize, u64, PathBuf)> {
+    let sub = match remote_sub {
+        Some(r) => validate_safe_rel_path(r)?,
+        None => String::new(),
+    };
+    let remote_src = if sub.is_empty() {
+        REMOTE_PAD_WORK.to_string()
+    } else {
+        format!("{REMOTE_PAD_WORK}/{sub}")
+    };
+
+    let dst_root = match local_arg {
+        Some(p) => {
+            let pb = PathBuf::from(p);
+            if pb.is_absolute() {
+                pb
+            } else {
+                workspace_root.join(pb)
+            }
+        }
+        None => {
+            let base = workspace_root.join(LOCAL_PAD_DEFAULT_DIR);
+            if sub.is_empty() {
+                base
+            } else {
+                base.join(&sub)
+            }
+        }
+    };
+
+    let pack_py = r#"import base64, json, os, stat, sys
+
+src = sys.argv[1]
+if not os.path.exists(src):
+    print("[]")
+    sys.exit(0)
+
+ignored = {".git", ".hg", ".svn", ".colab", "node_modules", ".venv", "venv", "__pycache__",
+           ".pytest_cache", ".mypy_cache", ".ruff_cache", ".zig-cache", "zig-cache",
+           ".next", ".nuxt", ".turbo", "CMakeFiles"}
+budget = 48 * 1024 * 1024
+used = 0
+out = []
+
+def emit_file(rel_path, full_path, max_single):
+    global used
+    try:
+        st = os.stat(full_path)
+    except OSError:
+        return
+    if not stat.S_ISREG(st.st_mode) or st.st_size > max_single or used + st.st_size > budget:
+        return
+    with open(full_path, "rb") as f:
+        data = f.read()
+    used += len(data)
+    out.append({"path": rel_path.replace("\\", "/"), "b64": base64.b64encode(data).decode("ascii")})
+
+if os.path.isfile(src):
+    emit_file(os.path.basename(src), src, 24 * 1024 * 1024)
+else:
+    for cur, dirs, files in os.walk(src):
+        rel_dir = os.path.relpath(cur, src).replace("\\", "/")
+        if rel_dir == ".":
+            rel_dir = ""
+        kept = []
+        for d in sorted(dirs):
+            if d in ignored:
+                continue
+            if d == "target":
+                for rdir_rel in ("target/release", "target/x86_64-pc-windows-gnu/release"):
+                    rfull = os.path.join(cur, rdir_rel)
+                    if os.path.isdir(rfull):
+                        for fn in sorted(os.listdir(rfull)):
+                            ff = os.path.join(rfull, fn)
+                            if not os.path.isfile(ff):
+                                continue
+                            if fn.endswith((".d", ".rlib", ".rmeta", ".o", ".a", ".pdb")):
+                                continue
+                            is_bin = fn.endswith((".exe", ".dll", ".so", ".wasm")) or bool(os.stat(ff).st_mode & 0o111)
+                            if is_bin:
+                                rp = f"{rel_dir}/{rdir_rel}/{fn}".lstrip("/")
+                                emit_file(rp, ff, 24 * 1024 * 1024)
+                continue
+            kept.append(d)
+        dirs[:] = kept
+        for fn in sorted(files):
+            if fn.endswith((".o", ".rlib", ".rmeta", ".pyc")):
+                continue
+            ff = os.path.join(cur, fn)
+            rp = f"{rel_dir}/{fn}".lstrip("/")
+            emit_file(rp, ff, 24 * 1024 * 1024)
+
+sys.stdout.write(json.dumps(out))
+"#;
+
+    let q_src = shell_single_quote(&remote_src);
+    let cmd = format!("python3 - {q_src}");
+    let res = transport
+        .exec_bash_captured(&cmd, Some(pack_py.as_bytes()), 120)
+        .await?;
+    if res.code != 0 {
+        bail!("Pull from remote scratchpad failed: {}", res.stderr.trim());
+    }
+
+    let items: Vec<Value> = serde_json::from_str(res.stdout.trim())
+        .context("Failed decoding pulled scratchpad manifest")?;
+    if items.is_empty() {
+        return Ok((0, 0, dst_root));
+    }
+
+    fs::create_dir_all(&dst_root)?;
+    let mut count = 0usize;
+    let mut total_bytes = 0u64;
+    for item in items {
+        let Some(rel_raw) = item.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let safe_rel = validate_safe_rel_path(rel_raw)?;
+        if safe_rel.is_empty() {
+            continue;
+        }
+        let Some(b64_str) = item.get("b64").and_then(Value::as_str) else {
+            continue;
+        };
+        let bytes = B64_STD.decode(b64_str)?;
+        let out_path = dst_root.join(safe_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&out_path, &bytes)?;
+        count += 1;
+        total_bytes += bytes.len() as u64;
+    }
+    Ok((count, total_bytes, dst_root))
+}
+
+pub async fn execute_pad_repl_command(
+    cmd: &PadReplCommand,
+    transport: &PadTransport,
+    workspace_root: &Path,
+) -> Result<()> {
+    match cmd {
+        PadReplCommand::Help => {
+            eprintln!("{}", format_pad_help());
+        }
+        PadReplCommand::Status => {
+            ensure_ctl_script(transport).await?;
+            let status_cmd = format!(
+                "/bin/bash {REMOTE_PAD_SCRIPT} status && echo '  files:' && \
+                 (cd {REMOTE_PAD_WORK} && find . -maxdepth 2 -not -path '*/.*' -not -path './target*' -not -path './node_modules*' | head -n 30)"
+            );
+            let _ = transport.exec_bash_streaming(&status_cmd, 45).await?;
+        }
+        PadReplCommand::Use(specs) => {
+            ensure_ctl_script(transport).await?;
+            let args: Vec<String> = specs
+                .iter()
+                .map(|s| shell_single_quote(&s.to_ctl_arg()))
+                .collect();
+            eprintln!(
+                "[pad] Provisioning prebuilt toolchain(s) on '{}': {} ...",
+                transport.session_label(),
+                specs
+                    .iter()
+                    .map(ToolchainSpec::to_ctl_arg)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            let sh = format!(
+                "flock {REMOTE_PAD_LOCK} /bin/bash {REMOTE_PAD_SCRIPT} use {}",
+                args.join(" ")
+            );
+            let code = transport.exec_bash_streaming(&sh, 300).await?;
+            if code != 0 {
+                bail!("Toolchain installation exited with status {code}.");
+            }
+            let _ = transport
+                .exec_bash_streaming(&format!("/bin/bash {REMOTE_PAD_SCRIPT} status"), 30)
+                .await;
+        }
+        PadReplCommand::Add(pkgs) => {
+            ensure_ctl_script(transport).await?;
+            let joined = pkgs
+                .iter()
+                .map(PadPackageSpec::to_shell_snippet)
+                .collect::<Vec<_>>()
+                .join(" && ");
+            let sh = build_pad_run_shell_cmd(&joined, None, false)?;
+            let code = transport.exec_bash_streaming(&sh, 300).await?;
+            if code != 0 {
+                bail!("Package installation exited with status {code}.");
+            }
+        }
+        PadReplCommand::Clone { spec } => {
+            let sh = build_pad_run_shell_cmd(&spec.to_shell_snippet(), None, false)?;
+            let code = transport.exec_bash_streaming(&sh, 180).await?;
+            if code != 0 {
+                bail!("Git clone exited with status {code}.");
+            }
+        }
+        PadReplCommand::Init { template, name } => {
+            ensure_ctl_script(transport).await?;
+            let sh = build_pad_init_shell_cmd(*template, name.as_deref())?;
+            let code = transport.exec_bash_streaming(&sh, 120).await?;
+            if code != 0 {
+                bail!("Scratchpad template init exited with status {code}.");
+            }
+            eprintln!(
+                "[pad] Initialized {:?} workspace in {}{}.",
+                template,
+                REMOTE_PAD_WORK,
+                name.as_deref()
+                    .map(|n| format!("/{n}"))
+                    .unwrap_or_default()
+            );
+        }
+        PadReplCommand::Run {
+            command,
+            windows_target,
+            auto_pull,
+        } => {
+            ensure_ctl_script(transport).await?;
+            let sh = build_pad_run_shell_cmd(command, None, *windows_target)?;
+            let code = transport.exec_bash_streaming(&sh, 600).await?;
+            if code != 0 {
+                eprintln!("[pad] Command exited with status {code}.");
+            } else if *auto_pull {
+                let (cnt, bytes, dst) =
+                    pull_files_from_pad(transport, workspace_root, None, None).await?;
+                eprintln!(
+                    "[pad] Exit 0 -> auto-pulled {cnt} file(s) ({bytes} bytes) to '{}'.",
+                    dst.display()
+                );
+            }
+        }
+        PadReplCommand::Push { local, remote } => {
+            let (cnt, bytes, dest) = push_files_to_pad(
+                transport,
+                workspace_root,
+                local.as_deref(),
+                remote.as_deref(),
+            )
+            .await?;
+            eprintln!(
+                "[pad] Pushed {cnt} clean file(s) ({bytes} bytes) -> {}:{dest}",
+                transport.session_label()
+            );
+        }
+        PadReplCommand::Pull { remote, local } => {
+            let (cnt, bytes, dst) = pull_files_from_pad(
+                transport,
+                workspace_root,
+                remote.as_deref(),
+                local.as_deref(),
+            )
+            .await?;
+            if cnt == 0 {
+                eprintln!("[pad] Remote scratchpad is empty (0 files pulled).");
+            } else {
+                eprintln!(
+                    "[pad] Pulled {cnt} file(s) ({bytes} bytes) -> '{}'.",
+                    dst.display()
+                );
+            }
+        }
+        PadReplCommand::Ls { subpath } => {
+            let target = match subpath {
+                Some(s) => format!("{REMOTE_PAD_WORK}/{s}"),
+                None => REMOTE_PAD_WORK.to_string(),
+            };
+            let q = shell_single_quote(&target);
+            let sh = format!(
+                "mkdir -p {q} && cd {q} && find . -maxdepth 3 -not -path '*/.git*' -not -path './target/debug*' -not -path './node_modules*' | sort | head -n 120"
+            );
+            let _ = transport.exec_bash_streaming(&sh, 30).await?;
+        }
+        PadReplCommand::Clean => {
+            let sh = format!(
+                "rm -rf {REMOTE_PAD_WORK} && mkdir -p {REMOTE_PAD_WORK} && echo '[pad] Cleared {REMOTE_PAD_WORK} (prebuilt toolchains kept warm).'"
+            );
+            let _ = transport.exec_bash_streaming(&sh, 30).await?;
+        }
+        PadReplCommand::Auto { .. } => {}
+    }
+    Ok(())
+}
+
+pub fn pad_tool_definitions() -> Value {
+    json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "pad_write",
+                "description": "Write or overwrite a UTF-8 source/config file inside the remote Colab scratchpad (/content/scratch/work).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Relative file path inside /content/scratch/work (e.g. 'src/main.rs', 'build.zig', 'src/app.c')."
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "Complete file contents to write."
+                        }
+                    },
+                    "required": ["path", "content"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "pad_exec",
+                "description": "Run a build, test, package install, or benchmark command inside the remote Colab Linux/CUDA scratchpad (/content/scratch/work) with prebuilt Rust (cargo/rustc/cargo-binstall), Zig (zig/zig-cc), GCC/CMake/NVCC, Node/npm, Python/uv, and Git.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": {
+                            "type": "string",
+                            "description": "Shell command to execute inside /content/scratch/work (e.g. 'cargo test', 'zig test src/main.zig', 'gcc -O2 src/main.c -o app && ./app')."
+                        },
+                        "workdir": {
+                            "type": "string",
+                            "description": "Optional relative subdirectory inside /content/scratch/work."
+                        }
+                    },
+                    "required": ["command"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "pad_read",
+                "description": "Read a text file from the remote Colab scratchpad (/content/scratch/work).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Relative path inside /content/scratch/work."
+                        }
+                    },
+                    "required": ["path"]
+                }
+            }
+        }
+    ])
+}
+
+pub fn summarize_pad_tool_args(raw_args: &str) -> String {
+    if let Ok(val) = serde_json::from_str::<Value>(raw_args) {
+        if let Some(p) = val
+            .get("path")
+            .or_else(|| val.get("command"))
+            .and_then(Value::as_str)
+        {
+            let compact: String = p.chars().take(72).collect();
+            return format!("{compact:?}");
+        }
+    }
+    let trimmed = raw_args.trim();
+    if trimmed.len() > 72 {
+        format!("{}...", &trimmed[..72])
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub async fn execute_pad_tool(
+    transport: &PadTransport,
+    tool_name: &str,
+    raw_args: &str,
+) -> (String, String) {
+    let args: Value = match serde_json::from_str(raw_args) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = format!("Invalid JSON tool arguments: {e}");
+            return (msg.clone(), msg);
+        }
+    };
+
+    match tool_name {
+        "pad_write" => {
+            let Some(raw_path) = args.get("path").and_then(Value::as_str) else {
+                let msg = "Missing required 'path' parameter for pad_write.".to_string();
+                return (msg.clone(), msg);
+            };
+            let Some(content) = args.get("content").and_then(Value::as_str) else {
+                let msg = "Missing required 'content' parameter for pad_write.".to_string();
+                return (msg.clone(), msg);
+            };
+            let rel = match validate_safe_rel_path(raw_path) {
+                Ok(s) if !s.is_empty() => s,
+                Ok(_) => {
+                    let msg = "pad_write requires a file path, not workspace root.".to_string();
+                    return (msg.clone(), msg);
+                }
+                Err(e) => {
+                    let msg = format!("pad_write blocked path: {e}");
+                    return (msg.clone(), msg);
+                }
+            };
+            let full = format!("{REMOTE_PAD_WORK}/{rel}");
+            let parent = full
+                .rsplit_once('/')
+                .map(|(p, _)| p)
+                .unwrap_or(REMOTE_PAD_WORK);
+            let cmd = format!(
+                "mkdir -p {} && cat > {}",
+                shell_single_quote(parent),
+                shell_single_quote(&full)
+            );
+            match transport
+                .exec_bash_captured(&cmd, Some(content.as_bytes()), 30)
+                .await
+            {
+                Ok(res) if res.code == 0 => {
+                    let summary = format!("wrote {rel} ({} B)", content.len());
+                    (
+                        format!("Wrote {} bytes to {full}.", content.len()),
+                        summary,
+                    )
+                }
+                Ok(res) => {
+                    let msg = format!("pad_write failed (exit {}): {}", res.code, res.stderr.trim());
+                    (msg.clone(), msg)
+                }
+                Err(e) => {
+                    let msg = format!("pad_write error: {e}");
+                    (msg.clone(), msg)
+                }
+            }
+        }
+        "pad_exec" => {
+            let Some(command) = args.get("command").and_then(Value::as_str) else {
+                let msg = "Missing required 'command' parameter for pad_exec.".to_string();
+                return (msg.clone(), msg);
+            };
+            let workdir = args.get("workdir").and_then(Value::as_str);
+            let _ = ensure_ctl_script(transport).await;
+            let sh = match build_pad_run_shell_cmd(command, workdir, false) {
+                Ok(s) => s,
+                Err(e) => {
+                    let msg = format!("pad_exec invalid workdir: {e}");
+                    return (msg.clone(), msg);
+                }
+            };
+            match transport.exec_bash_captured(&sh, None, 180).await {
+                Ok(res) => {
+                    let combined = if res.stderr.trim().is_empty() {
+                        res.stdout
+                    } else if res.stdout.trim().is_empty() {
+                        res.stderr
+                    } else {
+                        format!("STDOUT:\n{}\n\nSTDERR:\n{}", res.stdout, res.stderr)
+                    };
+                    let (trunc, _) =
+                        crate::browse::truncate_utf8_bytes(&combined, PAD_TOOL_MAX_OUTPUT_BYTES);
+                    let summary = format!("exit {} ({} B)", res.code, trunc.len());
+                    let report = format!("Exit code: {}\n{}", res.code, trunc);
+                    (report, summary)
+                }
+                Err(e) => {
+                    let msg = format!("pad_exec error: {e}");
+                    (msg.clone(), msg)
+                }
+            }
+        }
+        "pad_read" => {
+            let Some(raw_path) = args.get("path").and_then(Value::as_str) else {
+                let msg = "Missing required 'path' parameter for pad_read.".to_string();
+                return (msg.clone(), msg);
+            };
+            let rel = match validate_safe_rel_path(raw_path) {
+                Ok(s) if !s.is_empty() => s,
+                _ => {
+                    let msg = format!("Invalid file path '{raw_path}' for pad_read.");
+                    return (msg.clone(), msg);
+                }
+            };
+            let full = format!("{REMOTE_PAD_WORK}/{rel}");
+            let cmd = format!("cat {}", shell_single_quote(&full));
+            match transport.exec_bash_captured(&cmd, None, 30).await {
+                Ok(res) if res.code == 0 => {
+                    let (trunc, _) =
+                        crate::browse::truncate_utf8_bytes(&res.stdout, PAD_TOOL_MAX_OUTPUT_BYTES);
+                    let summary = format!("read {rel} ({} B)", trunc.len());
+                    (trunc, summary)
+                }
+                Ok(res) => {
+                    let msg = format!("pad_read failed (exit {}): {}", res.code, res.stderr.trim());
+                    (msg.clone(), msg)
+                }
+                Err(e) => {
+                    let msg = format!("pad_read error: {e}");
+                    (msg.clone(), msg)
+                }
+            }
+        }
+        other => {
+            let msg =
+                format!("Unknown pad tool '{other}'. Supported: pad_write, pad_exec, pad_read.");
+            (msg.clone(), msg)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn parses_toolchain_and_package_specs_while_blocking_shell_injection() {
+        let zig = ToolchainSpec::parse("zig@latest").unwrap();
+        assert_eq!(zig.kind, ToolchainKind::Zig);
+        assert_eq!(zig.to_ctl_arg(), "zig@latest");
+
+        let rust_pin = ToolchainSpec::parse("rust@1.85.0").unwrap();
+        assert_eq!(rust_pin.to_ctl_arg(), "rust@1.85.0");
+
+        let c_zig = ToolchainSpec::parse("c").unwrap();
+        assert_eq!(c_zig.to_ctl_arg(), "c@zig");
+
+        assert!(ToolchainSpec::parse("zig@0.14.0;rm -rf /").is_err());
+        assert!(ToolchainSpec::parse("rust@../bad").is_err());
+
+        assert_eq!(
+            PadPackageSpec::parse("@crate:rayon").unwrap(),
+            PadPackageSpec::CargoAdd("rayon".into())
+        );
+        assert_eq!(
+            PadPackageSpec::parse("binstall:ripgrep").unwrap(),
+            PadPackageSpec::CargoBinstall("ripgrep".into())
+        );
+        assert_eq!(
+            PadPackageSpec::parse("npm:@types/node@22").unwrap(),
+            PadPackageSpec::NpmInstall("@types/node@22".into())
+        );
+        assert_eq!(
+            PadPackageSpec::parse("pypi:httpx@0.27.2").unwrap(),
+            PadPackageSpec::UvPipInstall("httpx==0.27.2".into())
+        );
+        let gh = PadPackageSpec::parse("gh:ggml-org/llama.cpp@b5000").unwrap();
+        assert!(gh.to_shell_snippet().contains("--depth 1 --branch 'b5000'"));
+
+        assert!(PadPackageSpec::parse("crate:bad;whoami").is_err());
+        assert!(validate_safe_rel_path("../etc/passwd").is_err());
+        assert!(validate_safe_rel_path("/abs/path").is_err());
+        assert_eq!(
+            validate_safe_rel_path("./sub\\main.zig").unwrap(),
+            "sub/main.zig"
+        );
+    }
+
+    #[test]
+    fn parses_pad_repl_commands_and_builds_throttled_shell_commands() {
+        assert!(PadReplCommand::parse("/paste").is_none());
+        assert_eq!(
+            PadReplCommand::parse("/pad").unwrap().unwrap(),
+            PadReplCommand::Status
+        );
+        assert_eq!(
+            PadReplCommand::parse("/pad auto on --save").unwrap().unwrap(),
+            PadReplCommand::Auto {
+                enable: Some(true),
+                save: true,
+            }
+        );
+        assert_eq!(
+            PadReplCommand::parse("/pad init cuda gpu_bench").unwrap().unwrap(),
+            PadReplCommand::Init {
+                template: PadTemplate::Cuda,
+                name: Some("gpu_bench".into()),
+            }
+        );
+
+        let run_cmd = PadReplCommand::parse("/pad run --win --pull cargo build --release")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            run_cmd,
+            PadReplCommand::Run {
+                command: "cargo build --release".into(),
+                windows_target: true,
+                auto_pull: true,
+            }
+        );
+
+        let shell = build_pad_run_shell_cmd("cargo build --release", Some("demo"), true).unwrap();
+        assert!(shell.contains("CARGO_BUILD_TARGET='x86_64-pc-windows-gnu'"));
+        assert!(shell.contains("nice -n 10"));
+        assert!(shell.contains("flock -s /content/scratch/.toolchains/.lock"));
+
+        let cuda_init = build_pad_init_shell_cmd(PadTemplate::Cuda, Some("ktest")).unwrap();
+        assert!(cuda_init.contains("kernel.cu"));
+
+        let warm = build_autowarm_shell_cmd();
+        assert!(warm.contains("nohup flock -n /content/scratch/.toolchains/.lock nice -n 15"));
+
+        let ctl = generate_remote_pad_ctl_script();
+        assert!(!ctl.contains("__ZIG_IDX__"));
+        assert!(ctl.contains("cargo-binstall"));
+        assert!(ctl.contains("zig-cc"));
+    }
+
+    #[test]
+    fn local_sync_walker_skips_heavy_build_bloat_directories() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::create_dir_all(dir.path().join("target").join("debug")).unwrap();
+        fs::create_dir_all(dir.path().join("node_modules").join("pkg")).unwrap();
+        fs::create_dir_all(dir.path().join(".venv").join("lib")).unwrap();
+
+        fs::write(dir.path().join("Cargo.toml"), "[package]\nname=\"demo\"").unwrap();
+        fs::write(dir.path().join("src").join("main.rs"), "fn main() {}").unwrap();
+        fs::write(
+            dir.path().join("target").join("debug").join("huge.rlib"),
+            "bloat",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("node_modules").join("pkg").join("index.js"),
+            "bloat",
+        )
+        .unwrap();
+        fs::write(dir.path().join(".venv").join("lib").join("site.py"), "bloat").unwrap();
+
+        let files = collect_local_sync_files(dir.path(), 1024 * 1024).unwrap();
+        let rels: Vec<&str> = files.iter().map(|(r, _, _)| r.as_str()).collect();
+        assert_eq!(rels, vec!["Cargo.toml", "src/main.rs"]);
+    }
+}

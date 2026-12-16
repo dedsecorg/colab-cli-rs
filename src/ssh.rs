@@ -419,6 +419,20 @@ fn build_ssh_base_args(proxy_cmd: &str, identity: Option<&str>) -> Vec<String> {
     args
 }
 
+pub fn make_ssh_tokio_command(
+    proxy_cmd: &str,
+    identity: Option<&str>,
+    remote_cmd: &str,
+) -> tokio::process::Command {
+    let mut args = build_ssh_base_args(proxy_cmd, identity);
+    args.push("-T".to_string());
+    args.push(SSH_HOST.to_string());
+    args.push(remote_cmd.to_string());
+    let mut cmd = tokio::process::Command::new("ssh");
+    cmd.args(&args);
+    cmd
+}
+
 pub fn spawn_interactive_ssh(proxy_cmd: &str, identity: Option<&str>) -> i32 {
     let mut args = build_ssh_base_args(proxy_cmd, identity);
     args.push("-t".to_string());

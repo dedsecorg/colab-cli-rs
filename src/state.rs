@@ -72,6 +72,10 @@ pub struct Settings {
     pub chat_thinking: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_web: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_autowarm: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_pad_auto: Option<bool>,
 }
 
 fn default_update_url() -> String {
@@ -99,6 +103,8 @@ impl Default for Settings {
             tunnel_api_supported: None,
             chat_thinking: None,
             chat_web: None,
+            pad_autowarm: None,
+            chat_pad_auto: None,
         }
     }
 }

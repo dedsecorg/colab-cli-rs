@@ -134,3 +134,15 @@ colab chat -p "Review error handling in @src/ssh.rs and suggest improvements"
 | /transcript [name] / /resume [name] / /history [n\|all] | Save or reload a structured Markdown transcript in .colab/transcripts/ (preserves active vs removed turns) |
 | /endpoint [host:port] / /retry | Hot-swap to a local or external OpenAI-compatible server mid-chat (carrying all in-RAM turns over) and retry an interrupted prompt |
 | /pinned / /system <text> / /clear | Inspect pinned KV-prefix stats, update system prompt (preserving token-0 prefix), or reset conversation turns |
+
+### Remote Linux/CUDA Coding Scratchpad (`colab pad` & `/pad`)
+
+Pre-warms official prebuilt **Rust** (`rustup minimal` + `cargo-binstall`), **Zig** (`zig` + `zig cc`), **C/CUDA** (`gcc`/`nvcc`), **Node/npm**, **Python/`uv`**, and **Git** in the background on `/content/scratch/work` without source compilation, mapped cleanly to local `.colab/pad/`:
+
+```powershell
+colab pad status
+colab pad use zig@latest rust@1.85.0
+colab pad init rust fast-tool
+colab pad add crate:rayon binstall:ripgrep
+colab pad run --win --pull cargo build --release
+```
