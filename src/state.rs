@@ -76,6 +76,10 @@ pub struct Settings {
     pub pad_autowarm: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_pad_auto: Option<bool>,
+    #[serde(default)]
+    pub chat_win_exec: Option<bool>,
+    #[serde(default)]
+    pub chat_emoji: Option<bool>,
 }
 
 fn default_update_url() -> String {
@@ -105,6 +109,8 @@ impl Default for Settings {
             chat_web: None,
             pad_autowarm: None,
             chat_pad_auto: None,
+            chat_win_exec: None,
+            chat_emoji: None,
         }
     }
 }

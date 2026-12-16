@@ -1088,7 +1088,19 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 std::process::exit(1);
             };
 
-            let transport = if which::which("ssh").is_ok()
+            let kernel_params = pad::KernelFallbackParams {
+                http: ctx.http.clone(),
+                url: s.url.clone(),
+                token: s.token.clone(),
+                kernel_id: std::sync::Arc::new(std::sync::Mutex::new(s.kernel_id.clone())),
+                session_id: s.session_id.clone(),
+            };
+
+            let transport = if let Some(bridge) =
+                pad::try_connect_existing_bridge(&ctx.http, &s.name).await
+            {
+                bridge
+            } else if which::which("ssh").is_ok()
                 && ssh::resolve_pubkey(identity.as_deref()).is_ok()
             {
                 match ssh::build_proxy_command_line(
@@ -1102,24 +1114,17 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                         session_name: s.name.clone(),
                         proxy_cmd,
                         identity,
+                        kernel_fallback: Some(kernel_params),
                     },
                     Err(_) => pad::PadTransport::Kernel {
                         session_name: s.name.clone(),
-                        http: ctx.http.clone(),
-                        url: s.url.clone(),
-                        token: s.token.clone(),
-                        kernel_id: s.kernel_id.clone(),
-                        session_id: s.session_id.clone(),
+                        params: kernel_params,
                     },
                 }
             } else {
                 pad::PadTransport::Kernel {
                     session_name: s.name.clone(),
-                    http: ctx.http.clone(),
-                    url: s.url.clone(),
-                    token: s.token.clone(),
-                    kernel_id: s.kernel_id.clone(),
-                    session_id: s.session_id.clone(),
+                    params: kernel_params,
                 }
             };
 
@@ -2421,7 +2426,23 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 picked
             };
 
-            chat::run_chat(
+            let pad_kernel_fb = match chosen.as_deref() {
+                Some(sn) => ctx
+                    .get_fresh_session(sn, true)
+                    .await
+                    .ok()
+                    .flatten()
+                    .or_else(|| ctx.store.get(sn))
+                    .map(|s| pad::KernelFallbackParams {
+                        http: ctx.http.clone(),
+                        url: s.url,
+                        token: s.token,
+                        kernel_id: std::sync::Arc::new(std::sync::Mutex::new(s.kernel_id)),
+                        session_id: s.session_id,
+                    }),
+                None => None,
+            };
+            chat::run_chat_with_kernel_fallback(
                 chat::ChatOptions {
                     identity,
                     port,
@@ -2441,8 +2462,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 chosen.as_deref(),
                 ctx.auth_provider,
                 ctx.config_override.as_deref(),
-                &workspace_root,
-            )
+                &workspace_root, pad_kernel_fb)
             .await?;
         }
     }

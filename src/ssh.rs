@@ -240,7 +240,7 @@ pub async fn run_proxy_bridge(ws_url: &str, pubkey: &str) -> i32 {
         eprintln!("[colab] Invalid SSH WebSocket URL.");
         return 1;
     };
-    // Crucial: Colab rejects upgrades carrying an Origin header with HTTP 403.
+    // Colab rejects upgrades carrying an Origin header with HTTP 403.
     req.headers_mut().remove("Origin");
     if let Ok(pk_val) = HeaderValue::from_str(pubkey) {
         req.headers_mut().insert(PUBKEY_HEADER, pk_val);
@@ -250,7 +250,7 @@ pub async fn run_proxy_bridge(ws_url: &str, pubkey: &str) -> i32 {
         HeaderValue::from_static(COLAB_CLIENT_AGENT),
     );
 
-    let ws_stream = match connect_async(req).await {
+    let mut ws_stream = match connect_async(req).await {
         Ok((stream, _)) => stream,
         Err(WsError::Http(resp)) => {
             let status = Some(resp.status().as_u16());
@@ -267,59 +267,75 @@ pub async fn run_proxy_bridge(ws_url: &str, pubkey: &str) -> i32 {
         }
     };
 
-    let (mut ws_sink, mut ws_source) = ws_stream.split();
-    let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
-
-    let stdin_to_ws = async {
-        let mut buf = [0u8; 8192];
+    let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+    tokio::spawn(async move {
+        let mut stdin = tokio::io::stdin();
+        let mut buf = [0u8; 16384];
         loop {
             match stdin.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if ws_sink
-                        .send(Message::Binary(buf[..n].to_vec()))
-                        .await
-                        .is_err()
-                    {
+                    if stdin_tx.send(buf[..n].to_vec()).await.is_err() {
                         break;
                     }
                 }
             }
         }
-        let _ = ws_sink.close().await;
-    };
+    });
 
-    let ws_to_stdout = async {
-        while let Some(Ok(msg)) = ws_source.next().await {
-            match msg {
-                Message::Binary(data) => {
-                    if stdout.write_all(&data).await.is_err() || stdout.flush().await.is_err() {
+    let mut ping_tick = tokio::time::interval(std::time::Duration::from_secs(15));
+    ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let _ = ping_tick.tick().await;
+
+    loop {
+        tokio::select! {
+            maybe_chunk = stdin_rx.recv() => {
+                match maybe_chunk {
+                    Some(chunk) => {
+                        if ws_stream.send(Message::Binary(chunk)).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => {
+                        let _ = ws_stream.close(None).await;
                         break;
                     }
                 }
-                Message::Text(txt) => {
-                    if stdout.write_all(txt.as_bytes()).await.is_err()
-                        || stdout.flush().await.is_err()
-                    {
-                        break;
+            }
+            maybe_msg = ws_stream.next() => {
+                match maybe_msg {
+                    Some(Ok(Message::Binary(data))) => {
+                        if stdout.write_all(&data).await.is_err() || stdout.flush().await.is_err() {
+                            break;
+                        }
                     }
+                    Some(Ok(Message::Text(txt))) => {
+                        if stdout.write_all(txt.as_bytes()).await.is_err()
+                            || stdout.flush().await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if ws_stream.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {}
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 }
-                Message::Close(_) => break,
-                _ => {}
+            }
+            _ = ping_tick.tick() => {
+                if ws_stream.send(Message::Ping(Vec::new())).await.is_err() {
+                    break;
+                }
             }
         }
-    };
-
-    tokio::select! {
-        _ = stdin_to_ws => {},
-        _ = ws_to_stdout => {},
-        _ = tokio::signal::ctrl_c() => {},
     }
 
     0
 }
-
 /// Detects native Windows OpenSSH (`nul`) vs Git-for-Windows/MSYS `ssh.exe` (`/dev/null`).
 fn ssh_null_device() -> &'static str {
     if !cfg!(windows) {
@@ -419,6 +435,84 @@ fn build_ssh_base_args(proxy_cmd: &str, identity: Option<&str>) -> Vec<String> {
     args
 }
 
+pub struct MultiplexedTunnelGuard {
+    child: std::process::Child,
+}
+
+impl MultiplexedTunnelGuard {
+    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
+    }
+}
+
+impl Drop for MultiplexedTunnelGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub fn spawn_multiplexed_tunnel_ssh(
+    proxy_cmd: &str,
+    identity: Option<&str>,
+    local_llm_port: u16,
+    remote_llm_port: u16,
+    local_pad_port: u16,
+    remote_pad_port: u16,
+    _remote_bridge_cmd: &str,
+) -> Result<MultiplexedTunnelGuard> {
+    let mut args = build_ssh_base_args(proxy_cmd, identity);
+    args.extend([
+        "-q".to_string(),
+        "-N".to_string(),
+        "-T".to_string(),
+        "-o".to_string(),
+        "ExitOnForwardFailure=yes".to_string(),
+        "-o".to_string(),
+        "ServerAliveInterval=15".to_string(),
+        "-o".to_string(),
+        "ServerAliveCountMax=4".to_string(),
+        "-L".to_string(),
+        format!("127.0.0.1:{local_llm_port}:127.0.0.1:{remote_llm_port}"),
+        "-L".to_string(),
+        format!("127.0.0.1:{local_pad_port}:127.0.0.1:{remote_pad_port}"),
+        SSH_HOST.to_string(),
+    ]);
+
+    let mut cmd = Command::new("ssh");
+    cmd.args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("Failed spawning multiplexed `ssh` port-forward: {e}"))?;
+    Ok(MultiplexedTunnelGuard { child })
+}
+
+pub async fn bootstrap_remote_cmd_once(
+    proxy_cmd: &str,
+    identity: Option<&str>,
+    remote_cmd: &str,
+    timeout_secs: u64,
+) -> Result<()> {
+    let mut cmd = make_ssh_tokio_command(proxy_cmd, identity, remote_cmd);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn()?;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), child.wait()).await;
+    Ok(())
+}
 pub fn make_ssh_tokio_command(
     proxy_cmd: &str,
     identity: Option<&str>,

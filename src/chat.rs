@@ -74,6 +74,8 @@ struct SharedClipboardState {
     source_ledger: crate::browse::SourceLedger,
     pad_transport: Option<crate::pad::PadTransport>,
     pad_auto_enabled: bool,
+    win_exec_enabled: bool,
+    emoji_enabled: bool,
 }
 
 impl SharedClipboardState {
@@ -662,6 +664,9 @@ impl Completer for ChatHelper {
                 "/endpoint ",
                 "/exit",
                 "/history",
+                "/emoji",
+                "/emoji off",
+                "/emoji on",
                 "/note ",
                 "/pad",
                 "/pad add ",
@@ -678,7 +683,13 @@ impl Completer for ChatHelper {
                 "/pad run ",
                 "/pad status",
                 "/pad use ",
+                "/pad win",
+                "/pad win off",
+                "/pad win on",
                 "/paste",
+                "/win",
+                "/win off",
+                "/win on",
                 "/pinned",
                 "/resume ",
                 "/retry",
@@ -1441,10 +1452,10 @@ fn load_pad_preferences(config_override: Option<&Path>) -> (bool, bool) {
         let s = store.load();
         return (
             s.pad_autowarm.unwrap_or(true),
-            s.chat_pad_auto.unwrap_or(false),
+            s.chat_pad_auto.unwrap_or(true),
         );
     }
-    (true, false)
+    (true, true)
 }
 
 fn save_pad_auto_setting(enabled: bool, config_override: Option<&Path>) -> Result<PathBuf> {
@@ -1456,7 +1467,89 @@ fn save_pad_auto_setting(enabled: bool, config_override: Option<&Path>) -> Resul
     Ok(crate::state::default_colab_dir()?.join("settings.json"))
 }
 
+fn parse_env_bool(name: &str) -> Option<bool> {
+    let val = std::env::var(name).ok()?;
+    match val.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn load_win_and_emoji_preferences() -> (bool, bool) {
+    let mut win_pref = cfg!(windows);
+    let mut emoji_pref = false;
+    if let Ok(store) = crate::state::SettingsStore::new() {
+        let s = store.load();
+        if let Some(w) = s.chat_win_exec {
+            win_pref = w;
+        }
+        if let Some(e) = s.chat_emoji {
+            emoji_pref = e;
+        }
+    }
+    if let Some(env_w) = parse_env_bool("COLAB_WIN_EXEC") {
+        win_pref = env_w;
+    }
+    if let Some(env_e) = parse_env_bool("COLAB_EMOJI") {
+        emoji_pref = env_e;
+    }
+    (win_pref, emoji_pref)
+}
+
+fn save_win_exec_setting(enabled: bool) -> Result<PathBuf> {
+    let store = crate::state::SettingsStore::new()?;
+    let mut settings = store.load();
+    settings.chat_win_exec = Some(enabled);
+    store.save(&settings)?;
+    Ok(crate::state::default_colab_dir()?.join("settings.json"))
+}
+
+fn save_emoji_setting(enabled: bool) -> Result<PathBuf> {
+    let store = crate::state::SettingsStore::new()?;
+    let mut settings = store.load();
+    settings.chat_emoji = Some(enabled);
+    store.save(&settings)?;
+    Ok(crate::state::default_colab_dir()?.join("settings.json"))
+}
+
+fn parse_toggle_slash_args(tail: &str, usage: &str) -> Result<(Option<bool>, bool)> {
+    let mut save = false;
+    let mut enable: Option<bool> = None;
+    for tok in tail.split_whitespace() {
+        match tok.to_ascii_lowercase().as_str() {
+            "--save" => save = true,
+            "on" | "true" | "1" => enable = Some(true),
+            "off" | "false" | "0" => enable = Some(false),
+            other => bail!("Usage: {usage} (unexpected '{other}')"),
+        }
+    }
+    Ok((enable, save))
+}
+
+fn parse_sse_chunk_filtered(
+    raw: &str,
+    allow_emoji: bool,
+    think_filter: &mut crate::pad::EmojiStreamFilter,
+    content_filter: &mut crate::pad::EmojiStreamFilter,
+) -> std::result::Result<Value, serde_json::Error> {
+    let mut v: Value = serde_json::from_str(raw)?;
+    if !allow_emoji {
+        crate::pad::filter_sse_chunk_emojis(&mut v, think_filter, content_filter);
+    }
+    Ok(v)
+}
+
+#[allow(dead_code)]
 fn build_combined_tool_definitions(include_web: bool, include_pad: bool) -> Option<Value> {
+    build_combined_tool_definitions_all(include_web, include_pad, false)
+}
+
+fn build_combined_tool_definitions_all(
+    include_web: bool,
+    include_pad: bool,
+    include_win: bool,
+) -> Option<Value> {
     let mut arr = Vec::new();
     if include_web {
         if let Some(w) = crate::browse::web_tool_definitions().as_array() {
@@ -1468,6 +1561,11 @@ fn build_combined_tool_definitions(include_web: bool, include_pad: bool) -> Opti
             arr.extend(p.iter().cloned());
         }
     }
+    if include_win {
+        if let Some(win) = crate::pad::win_tool_definitions().as_array() {
+            arr.extend(win.iter().cloned());
+        }
+    }
     if arr.is_empty() {
         None
     } else {
@@ -1475,6 +1573,7 @@ fn build_combined_tool_definitions(include_web: bool, include_pad: bool) -> Opti
     }
 }
 
+#[allow(dead_code)]
 fn build_completion_wire_body(
     wire_messages: &[Value],
     max_tokens: i64,
@@ -1492,6 +1591,7 @@ fn build_completion_wire_body(
     )
 }
 
+#[allow(dead_code)]
 fn build_completion_wire_body_with_pad(
     wire_messages: &[Value],
     max_tokens: i64,
@@ -1499,6 +1599,26 @@ fn build_completion_wire_body_with_pad(
     thinking_mode: ThinkingMode,
     include_web_tools: bool,
     include_pad_tools: bool,
+) -> Value {
+    build_completion_wire_body_with_tools(
+        wire_messages,
+        max_tokens,
+        temperature,
+        thinking_mode,
+        include_web_tools,
+        include_pad_tools,
+        false,
+    )
+}
+
+fn build_completion_wire_body_with_tools(
+    wire_messages: &[Value],
+    max_tokens: i64,
+    temperature: f64,
+    thinking_mode: ThinkingMode,
+    include_web_tools: bool,
+    include_pad_tools: bool,
+    include_win_tools: bool,
 ) -> Value {
     let mut body = json!({
         "messages": wire_messages,
@@ -1513,7 +1633,9 @@ fn build_completion_wire_body_with_pad(
         body["chat_template_kwargs"] = json!({ "enable_thinking": false });
         body["reasoning_budget"] = json!(0);
     }
-    if let Some(tools) = build_combined_tool_definitions(include_web_tools, include_pad_tools) {
+    if let Some(tools) =
+        build_combined_tool_definitions_all(include_web_tools, include_pad_tools, include_win_tools)
+    {
         body["tools"] = tools;
     }
     body
@@ -2324,12 +2446,32 @@ fn handle_save_command(
     }
 }
 
+#[allow(dead_code)]
 pub async fn run_chat(
     opts: ChatOptions,
     session_name: Option<&str>,
     auth_provider: AuthProvider,
     config_override: Option<&Path>,
     workspace_root: &Path,
+) -> Result<()> {
+    run_chat_with_kernel_fallback(
+        opts,
+        session_name,
+        auth_provider,
+        config_override,
+        workspace_root,
+        None,
+    )
+    .await
+}
+
+pub async fn run_chat_with_kernel_fallback(
+    opts: ChatOptions,
+    session_name: Option<&str>,
+    auth_provider: AuthProvider,
+    config_override: Option<&Path>,
+    workspace_root: &Path,
+    kernel_fallback: Option<crate::pad::KernelFallbackParams>,
 ) -> Result<()> {
     let http = Client::builder()
         .no_proxy()
@@ -2338,7 +2480,59 @@ pub async fn run_chat(
         .connect_timeout(Duration::from_secs(10))
         .build()?;
 
-    let mut _tunnel_guard: Option<PortForwardGuard> = None;
+    #[allow(dead_code)]
+    enum ActiveTunnelGuard {
+        Legacy(PortForwardGuard),
+        Multiplexed(ssh::MultiplexedTunnelGuard),
+    }
+    impl ActiveTunnelGuard {
+        fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+            match self {
+                Self::Legacy(g) => g.try_wait(),
+                Self::Multiplexed(g) => g.try_wait(),
+            }
+        }
+    }
+    fn spawn_chat_tunnel_guard(
+        proxy_cmd: &str,
+        identity: Option<&str>,
+        local_llm_port: u16,
+        remote_llm_port: u16,
+        local_pad_port: Option<u16>,
+    ) -> Result<ActiveTunnelGuard> {
+        if let Some(lpp) = local_pad_port {
+            Ok(ActiveTunnelGuard::Multiplexed(
+                ssh::spawn_multiplexed_tunnel_ssh(
+                    proxy_cmd,
+                    identity,
+                    local_llm_port,
+                    remote_llm_port,
+                    lpp,
+                    crate::pad::REMOTE_PAD_BRIDGE_PORT,
+                    "",
+                )?,
+            ))
+        } else {
+            Ok(ActiveTunnelGuard::Legacy(ssh::spawn_port_forward_ssh(
+                proxy_cmd,
+                identity,
+                local_llm_port,
+                remote_llm_port,
+            )?))
+        }
+    }
+    struct BridgeCleanupGuard(Option<String>);
+    impl Drop for BridgeCleanupGuard {
+        fn drop(&mut self) {
+            if let Some(ref s) = self.0 {
+                crate::pad::clear_local_pad_bridge_info(s);
+            }
+        }
+    }
+    let mut _tunnel_guard: Option<ActiveTunnelGuard> = None;
+    let mut _bridge_cleanup = BridgeCleanupGuard(None);
+    let mut multiplexed_pad_bridge: Option<crate::pad::PadTransport> = None;
+    let mut active_local_pad_port: Option<u16> = None;
     let mut active_base_url = match opts.endpoint.as_deref() {
         Some(ep) => normalize_endpoint_base_url(ep)?,
         None => format!("http://127.0.0.1:{}", opts.port),
@@ -2363,22 +2557,32 @@ pub async fn run_chat(
             bail!("Missing or unreadable SSH public key (exit code {code}).");
         }
 
+        let local_pad_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .map(|a| a.port())
+            .unwrap_or_else(|_| opts.port.saturating_add(1));
+        active_local_pad_port = Some(local_pad_port);
+        let pad_token = crate::pad::PAD_BRIDGE_DEFAULT_TOKEN.to_string();
+
         eprintln!(
-            "[colab] Opening SSH port-forward 127.0.0.1:{} -> {}:127.0.0.1:{} ...",
-            opts.port, sname, opts.remote_port
+            "[colab] Opening multiplexed SSH tunnel 127.0.0.1:{} (LLM) + 127.0.0.1:{} (pad) -> {} ...",
+            opts.port, local_pad_port, sname
         );
         let proxy_cmd = ssh::build_proxy_command_line(
             sname,
             opts.identity.as_deref(),
-            "cmd",
+            "proxy",
             auth_provider,
             config_override,
         )?;
-        let mut guard = ssh::spawn_port_forward_ssh(
+        let mut guard = ssh::spawn_multiplexed_tunnel_ssh(
             &proxy_cmd,
             opts.identity.as_deref(),
             opts.port,
             opts.remote_port,
+            local_pad_port,
+            crate::pad::REMOTE_PAD_BRIDGE_PORT,
+            "",
         )?;
 
         let mut ready = false;
@@ -2401,11 +2605,73 @@ pub async fn run_chat(
                 active_base_url
             );
         }
+
+        let pad_endpoint = format!("http://127.0.0.1:{local_pad_port}");
+        let mut bridge_up = crate::pad::is_pad_bridge_healthy(&http, &pad_endpoint, &pad_token).await;
+        if !bridge_up {
+            drop(guard);
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let cmd_proxy = ssh::build_proxy_command_line(
+                sname,
+                opts.identity.as_deref(),
+                "cmd",
+                auth_provider,
+                config_override,
+            )?;
+            let boot_cmd = crate::pad::build_remote_bridge_launch_cmd(
+                crate::pad::REMOTE_PAD_BRIDGE_PORT,
+                &pad_token,
+            );
+            let _ = ssh::bootstrap_remote_cmd_once(
+                &cmd_proxy,
+                opts.identity.as_deref(),
+                &boot_cmd,
+                12,
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(350)).await;
+
+            guard = ssh::spawn_multiplexed_tunnel_ssh(
+                &proxy_cmd,
+                opts.identity.as_deref(),
+                opts.port,
+                opts.remote_port,
+                local_pad_port,
+                crate::pad::REMOTE_PAD_BRIDGE_PORT,
+                "",
+            )?;
+            for _ in 0..30 {
+                if is_endpoint_healthy(&http, &active_base_url).await
+                    && crate::pad::is_pad_bridge_healthy(&http, &pad_endpoint, &pad_token).await
+                {
+                    bridge_up = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+
+        if bridge_up {
+            crate::pad::save_local_pad_bridge_info(sname, &pad_endpoint, &pad_token);
+            _bridge_cleanup = BridgeCleanupGuard(Some(sname.to_string()));
+            multiplexed_pad_bridge = Some(crate::pad::PadTransport::Bridge {
+                session_name: sname.to_string(),
+                http: http.clone(),
+                endpoint: pad_endpoint.clone(),
+                token: pad_token.clone(),
+            });
+        }
+
         eprintln!(
-            "[colab] Tunnel ready -> inference server healthy on {}.",
-            active_base_url
+            "[colab] Tunnel ready -> inference server healthy on {}{}.",
+            active_base_url,
+            if multiplexed_pad_bridge.is_some() {
+                " (scratchpad mux active)"
+            } else {
+                ""
+            }
         );
-        _tunnel_guard = Some(guard);
+        _tunnel_guard = Some(ActiveTunnelGuard::Multiplexed(guard));
     } else if opts.resume.is_some() && opts.prompt.is_none() {
         eprintln!(
             "[colab] No active Colab session or local server on {} — loading resumed transcript offline. Run `/endpoint <host:port>` when your local fallback server is ready.",
@@ -2493,33 +2759,33 @@ pub async fn run_chat(
         ..Default::default()
     }));
     let (pad_autowarm_pref, mut pad_auto_enabled) = load_pad_preferences(config_override);
-    let active_pad_transport: Option<crate::pad::PadTransport> = if !using_custom_endpoint {
-        session_name.and_then(|sname| {
-            if ssh::resolve_pubkey(opts.identity.as_deref()).is_ok() {
-                ssh::build_proxy_command_line(
-                    sname,
-                    opts.identity.as_deref(),
-                    "cmd",
-                    auth_provider,
-                    config_override,
-                )
-                .ok()
-                .map(|proxy_cmd| crate::pad::PadTransport::Ssh {
-                    session_name: sname.to_string(),
-                    proxy_cmd,
-                    identity: opts.identity.clone(),
-                })
+    let active_pad_transport: Option<crate::pad::PadTransport> =
+        if let Some(mux) = multiplexed_pad_bridge {
+            Some(mux)
+        } else if !using_custom_endpoint {
+            if let Some(sname) = session_name {
+                if let Some(existing) = crate::pad::try_connect_existing_bridge(&http, sname).await {
+                    Some(existing)
+                } else {
+                    kernel_fallback.map(|params| crate::pad::PadTransport::Kernel {
+                        session_name: sname.to_string(),
+                        params,
+                    })
+                }
             } else {
                 None
             }
-        })
-    } else {
-        None
-    };
+        } else {
+            None
+        };
 
+    let (mut win_exec_enabled, mut emoji_enabled) = load_win_and_emoji_preferences();
     if let Ok(mut st) = shared_clip.lock() {
         st.pad_transport = active_pad_transport.clone();
         st.pad_auto_enabled = pad_auto_enabled && active_pad_transport.is_some();
+        st.win_exec_enabled = win_exec_enabled;
+        st.workspace_root = workspace_root.to_path_buf();
+        st.emoji_enabled = emoji_enabled;
     }
 
     if pad_autowarm_pref && opts.prompt.is_none() {
@@ -2616,19 +2882,25 @@ pub async fn run_chat(
     }
 
     eprintln!(
-        "[colab] Interactive LLM Chat (100% in-RAM history | thinking: {} | web: {} | pad: {}).\n\
+        "[colab] Interactive LLM Chat (100% in-RAM history | thinking: {} | web: {} | pad: {} | win: {} | emoji: {}).\n\
          [colab] Context:  Max window: {} | Pinned prefix dir: {}\n\
          [colab] Mentions: Type @file, @folder, @gh:owner/repo, @crate:name, @docs:crate[::Item], @pypi:pkg, @npm:pkg, or @http(s)\n\
          [colab] Keys:     Enter=send | Shift+Enter / Alt+Enter / Ctrl+J / '\\'=newline | Ctrl+V=smart multi-line paste\n\
          [colab]           Alt+S=save transcript | Ctrl+A=copy draft | 2x Ctrl+A=copy all | Alt+C=copy code/reply | Ctrl+Shift+Del=clear | 2x Ctrl+C=exit\n\
-         [colab] Commands: /pad [help|status|use|add|clone|init|run|push|pull|auto], /ctx, /web [on|off] [--save], /sources, /note <S#> <0-3> [note], /think [on|hide|off] [--save], /history [n|all], /transcript [name], /resume [name], /endpoint [host:port], /retry, /save [--full] <path>, /pinned, /copy, /paste, /attach, /system, /clear, /exit\n",
+         [colab] Commands: /pad [help|status|use|add|clone|init|run|push|pull|auto|win], /win [on|off] [--save], /emoji [on|off] [--save], /ctx, /web [on|off] [--save], /sources, /note <S#> <0-3> [note], /think [on|hide|off] [--save], /history [n|all], /transcript [name], /resume [name], /endpoint [host:port], /retry, /save [--full] <path>, /pinned, /copy, /paste, /attach, /system, /clear, /exit\n",
         thinking_mode.as_str(),
         if web_enabled { "on" } else { "off" },
         match (&active_pad_transport, pad_auto_enabled) {
+            (Some(crate::pad::PadTransport::Bridge { .. }), true) => "ready(mux)+auto",
+            (Some(crate::pad::PadTransport::Bridge { .. }), false) => "ready(mux)",
+            (Some(crate::pad::PadTransport::Kernel { .. }), true) => "ready(kernel)+auto",
+            (Some(crate::pad::PadTransport::Kernel { .. }), false) => "ready(kernel)",
             (Some(_), true) => "ready+auto",
             (Some(_), false) => "ready",
             (None, _) => "offline",
         },
+        if win_exec_enabled { "on" } else { "off" },
+        if emoji_enabled { "on" } else { "off" },
         server_max_ctx
             .map(|m| format!("{} tokens", format_u64_commas(m)))
             .unwrap_or_else(|| "auto (probing on turn 1)".to_string()),
@@ -2638,6 +2910,7 @@ pub async fn run_chat(
             .unwrap_or_else(|| "none (optional: .colab/context or --preset-dir)".to_string())
     );
 
+    let mut pending_pasted_lines: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     let mut rl: Editor<ChatHelper, DefaultHistory> =
         Editor::new().context("Failed initializing rustyline editor")?;
     rl.set_helper(Some(ChatHelper {
@@ -2714,7 +2987,7 @@ pub async fn run_chat(
             format!("you (+{}B attached)> ", pending_attachment.len())
         };
 
-        match rl.readline(&prompt_label) {
+        match { if let Some(q) = pending_pasted_lines.pop_front() { eprintln!("you> {q}"); Ok(q) } else { rl.readline(&prompt_label) } } {
             Ok(mut line) => {
                 last_ctrl_c = None;
 
@@ -2787,11 +3060,107 @@ pub async fn run_chat(
                     }
                     continue;
                 }
+        let mut _split_slash_head = String::new();
+        let trimmed = if let Some((head, tail)) = crate::pad::split_multiline_leading_slash_cmd(trimmed) {
+            pending_pasted_lines.push_front(tail);
+            _split_slash_head = head;
+            _split_slash_head.as_str()
+        } else {
+            trimmed
+        };
+
+        if trimmed.eq_ignore_ascii_case("/emoji")
+            || trimmed.eq_ignore_ascii_case("/emojis")
+            || trimmed.starts_with("/emoji ")
+            || trimmed.starts_with("/emojis ")
+        {
+            let tail = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, t)| t.trim())
+                .unwrap_or("");
+            match parse_toggle_slash_args(tail, "/emoji [on|off] [--save]") {
+                Err(e) => eprintln!("[colab] {e}"),
+                Ok((enable, save)) => {
+                    emoji_enabled = enable.unwrap_or(!emoji_enabled);
+                    if let Ok(mut st) = shared_clip.lock() {
+                        st.emoji_enabled = emoji_enabled;
+                    }
+                    let desc = if emoji_enabled {
+                        "on (emojis allowed)"
+                    } else {
+                        "off (all emojis filtered)"
+                    };
+                    if save {
+                        match save_emoji_setting(emoji_enabled) {
+                            Ok(p) => eprintln!("[colab] Emoji output -> '{desc}' (saved to {}).", p.display()),
+                            Err(e) => eprintln!("[colab] Failed saving emoji setting: {e}"),
+                        }
+                    } else {
+                        eprintln!("[colab] Emoji output -> '{desc}' for this session (append `--save` to persist).");
+                    }
+                }
+            }
+            continue;
+        }
+
+        if trimmed.eq_ignore_ascii_case("/win") || trimmed.starts_with("/win ") {
+            let tail = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, t)| t.trim())
+                .unwrap_or("");
+            match parse_toggle_slash_args(tail, "/win [on|off] [--save]") {
+                Err(e) => eprintln!("[win] {e}"),
+                Ok((enable, save)) => {
+                    win_exec_enabled = enable.unwrap_or(!win_exec_enabled);
+                    if let Ok(mut st) = shared_clip.lock() {
+                        st.win_exec_enabled = win_exec_enabled;
+                    }
+                    if save {
+                        match save_win_exec_setting(win_exec_enabled) {
+                            Ok(p) => eprintln!(
+                                "[win] Autonomous local Windows execution (.colab/pad) -> '{}' (saved to {}).",
+                                if win_exec_enabled { "on" } else { "off" },
+                                p.display()
+                            ),
+                            Err(e) => eprintln!("[win] Failed saving setting: {e}"),
+                        }
+                    } else {
+                        eprintln!(
+                            "[win] Autonomous local Windows execution (.colab/pad) -> '{}' for this session (append `--save` to persist).",
+                            if win_exec_enabled { "on" } else { "off" }
+                        );
+                    }
+                }
+            }
+            continue;
+        }
+
         if let Some(pad_parsed) = crate::pad::PadReplCommand::parse(trimmed) {
             match pad_parsed {
                 Err(e) => eprintln!("[pad] {e}"),
                 Ok(crate::pad::PadReplCommand::Help) => {
                     eprintln!("{}", crate::pad::format_pad_help());
+                }
+                Ok(crate::pad::PadReplCommand::Win { enable, save }) => {
+                    win_exec_enabled = enable.unwrap_or(!win_exec_enabled);
+                    if let Ok(mut st) = shared_clip.lock() {
+                        st.win_exec_enabled = win_exec_enabled;
+                    }
+                    if save {
+                        match save_win_exec_setting(win_exec_enabled) {
+                            Ok(p) => eprintln!(
+                                "[win] Autonomous local Windows execution (.colab/pad) -> '{}' (saved to {}).",
+                                if win_exec_enabled { "on" } else { "off" },
+                                p.display()
+                            ),
+                            Err(e) => eprintln!("[win] Failed saving setting: {e}"),
+                        }
+                    } else {
+                        eprintln!(
+                            "[win] Autonomous local Windows execution (.colab/pad) -> '{}' for this session (append `--save` to persist).",
+                            if win_exec_enabled { "on" } else { "off" }
+                        );
+                    }
                 }
                 Ok(crate::pad::PadReplCommand::Auto { enable, save }) => {
                     if active_pad_transport.is_none() {
@@ -3369,16 +3738,11 @@ pub async fn run_chat(
                                 if let Ok(proxy_cmd) = ssh::build_proxy_command_line(
                                     sname,
                                     opts.identity.as_deref(),
-                                    "cmd",
+                                    "proxy",
                                     auth_provider,
                                     config_override,
                                 ) {
-                                    if let Ok(mut new_guard) = ssh::spawn_port_forward_ssh(
-                                        &proxy_cmd,
-                                        opts.identity.as_deref(),
-                                        opts.port,
-                                        opts.remote_port,
-                                    ) {
+                                    if let Ok(mut new_guard) = spawn_chat_tunnel_guard(&proxy_cmd, opts.identity.as_deref(), opts.port, opts.remote_port, active_local_pad_port) {
                                         for _ in 0..30 {
                                             if new_guard.try_wait().ok().flatten().is_some() {
                                                 break;
@@ -3582,14 +3946,29 @@ async fn stream_completion(
         .map(|m| json!({ "role": m.role, "content": m.content }))
         .collect();
 
-    let pad_runner = shared_state
-        .lock()
-        .ok()
-        .filter(|st| st.pad_auto_enabled)
-        .and_then(|st| st.pad_transport.clone());
+    let (pad_runner, win_tools_enabled, local_ws_root, emoji_enabled) = match shared_state.lock() {
+        Ok(st) => {
+            let pr = if st.pad_auto_enabled {
+                st.pad_transport.clone()
+            } else {
+                None
+            };
+            (
+                pr,
+                st.win_exec_enabled,
+                if st.workspace_root.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    st.workspace_root.clone()
+                },
+                st.emoji_enabled,
+            )
+        }
+        Err(_) => (None, false, PathBuf::from("."), false),
+    };
     let pad_tools_enabled = pad_runner.is_some();
 
-    if web_enabled || pad_tools_enabled {
+    if web_enabled || pad_tools_enabled || win_tools_enabled || !emoji_enabled {
         if let Some(last_user) = wire_messages
             .iter_mut()
             .rev()
@@ -3601,7 +3980,13 @@ async fn stream_completion(
                     notes.push("Browser tools active (gh_view, web_read, web_search): call ONLY when external repos/packages/URLs (crate:<name>, docs:<crate>[::Item], pypi:<pkg>, npm:<pkg>) need verification; cite [S#] + SPDX license.");
                 }
                 if pad_tools_enabled {
-                    notes.push("Remote Colab Linux/CUDA scratchpad tools active (pad_write, pad_exec, pad_read in /content/scratch/work with prebuilt Rust/Cargo, Zig/zig-cc, GCC/CMake/NVCC, Node/npm, Python/uv, Git): use them when compiling, testing, or benchmarking code on the server helps verify your solution.");
+                    notes.push("Remote Colab Linux/CUDA scratchpad tools active (pad_write, pad_exec, pad_read in /content/scratch/work with prebuilt Rust/Cargo, Zig/zig-cc-win, GCC/CMake/NVCC, Node/npm, Python/uv, Git): batch shell inspection/build/test commands into single pad_exec calls, and pass windows_target=true on pad_exec when cross-compiling Rust/C to Windows x86_64 .exe.");
+                }
+                if win_tools_enabled {
+                    notes.push("Local Windows host tool active (win_exec in .colab/pad): after cross-compiling a Windows .exe (or for native Windows commands), call win_exec with sync_from_pad=true to pull and run it directly on Windows by yourself.");
+                }
+                if !emoji_enabled {
+                    notes.push("Output plain text and Markdown without emojis.");
                 }
                 let hinted = format!("{orig}\n\n[{}]", notes.join(" "));
                 last_user["content"] = Value::String(hinted);
@@ -3613,7 +3998,8 @@ async fn stream_completion(
     let mut metrics = TurnMetrics::default();
     let mut first_token_at: Option<Instant> = None;
     let mut printed_answer_prefix = false;
-    let mut tools_supported_on_backend = web_enabled || pad_tools_enabled;
+    let mut tools_supported_on_backend = web_enabled || pad_tools_enabled || win_tools_enabled;
+    let max_tool_hops = if pad_tools_enabled || win_tools_enabled { 12 } else { MAX_WEB_TOOL_HOPS };
 
     let close_reasoning_ui = |active: &mut bool, mode: ThinkingMode, newline_after_on: bool| {
         if *active {
@@ -3636,17 +4022,20 @@ async fn stream_completion(
         }
     };
 
-    for hop in 0..=(MAX_WEB_TOOL_HOPS + 1) {
+    for hop in 0..=(max_tool_hops + 1) {
         // Keep `tools` present across every hop so `llama-server --jinja` never invalidates its
         // token-0 KV prefix cache or disables its `<tool_call>` parser on the final synthesis pass.
+        let mut emoji_think_filter = crate::pad::EmojiStreamFilter::new();
+        let mut emoji_content_filter = crate::pad::EmojiStreamFilter::new();
         let allow_tools = tools_supported_on_backend;
-        let body = build_completion_wire_body_with_pad(
+        let body = build_completion_wire_body_with_tools(
             &wire_messages,
             max_tokens,
             temperature,
             thinking_mode,
             allow_tools && web_enabled,
             allow_tools && pad_tools_enabled,
+            allow_tools && win_tools_enabled,
         );
 
         let mut resp = tokio::select! {
@@ -3742,7 +4131,7 @@ async fn stream_completion(
                         saw_done = true;
                         break;
                     }
-                    if let Ok(val) = serde_json::from_str::<Value>(payload) {
+                    if let Ok(val) = parse_sse_chunk_filtered(payload, emoji_enabled, &mut emoji_think_filter, &mut emoji_content_filter) {
                         metrics.ingest_sse_json(&val);
                         if let Some(rtok) = val
                             .pointer("/choices/0/delta/reasoning_content")
@@ -3862,10 +4251,10 @@ async fn stream_completion(
             return Ok(StreamOutcome::Completed(hop_reply, metrics));
         }
 
-        if hop > MAX_WEB_TOOL_HOPS {
+        if hop > max_tool_hops {
             let fallback = if hop_reply.trim().is_empty() {
                 format!(
-                    "[Reached {MAX_WEB_TOOL_HOPS}/{MAX_WEB_TOOL_HOPS} browser tool hops without final text synthesis. Narrow the query or attach a specific file via @gh:owner/repo/path.]"
+                    "[Reached {max_tool_hops}/{max_tool_hops} browser tool hops without final text synthesis. Narrow the query or attach a specific file via @gh:owner/repo/path.]"
                 )
             } else {
                 hop_reply
@@ -3914,9 +4303,9 @@ async fn stream_completion(
             "tool_calls": tc_wire,
         }));
 
-        if hop == MAX_WEB_TOOL_HOPS {
+        if hop == max_tool_hops {
             eprintln!(
-                "\x1b[2m[web] (tool hop limit {MAX_WEB_TOOL_HOPS}/{MAX_WEB_TOOL_HOPS} reached — requesting final synthesis without network fetch)\x1b[0m"
+                "\x1b[2m[web] (tool hop limit {max_tool_hops}/{max_tool_hops} reached — requesting final synthesis without network fetch)\x1b[0m"
             );
             for call in resolved_calls {
                 wire_messages.push(json!({
@@ -3924,7 +4313,7 @@ async fn stream_completion(
                     "tool_call_id": call.id,
                     "name": call.name,
                     "content": format!(
-                        "[colab: Tool budget ({MAX_WEB_TOOL_HOPS}/{MAX_WEB_TOOL_HOPS} hops) exhausted for this turn; '{}' skipped. Write your complete final answer in plain text/Markdown now using the context already gathered.]",
+                        "[colab: Tool budget ({max_tool_hops}/{max_tool_hops} hops) exhausted for this turn; '{}' skipped. Write your complete final answer in plain text/Markdown now using the context already gathered.]",
                         call.name
                     ),
                 }));
@@ -3932,10 +4321,31 @@ async fn stream_completion(
             continue;
         }
 
-        let is_last_fetch_hop = hop + 1 == MAX_WEB_TOOL_HOPS;
+        let is_last_fetch_hop = hop + 1 == max_tool_hops;
         for call in resolved_calls {
+            let is_win_call = call.name == "win_exec";
             let is_pad_call = matches!(call.name.as_str(), "pad_write" | "pad_exec" | "pad_read");
-            let (mut tool_out, _summary) = if is_pad_call {
+            let (mut tool_out, _summary) = if is_win_call {
+                eprintln!(
+                    "\x1b[2m[win] {}({})\x1b[0m",
+                    call.name,
+                    crate::pad::summarize_win_tool_args(&call.arguments)
+                );
+                if win_tools_enabled {
+                    let res = tokio::select! {
+                        r = crate::pad::execute_win_tool(pad_runner.as_ref(), &local_ws_root, &call.arguments) => r,
+                        _ = tokio::signal::ctrl_c() => {
+                            metrics.elapsed_secs = first_token_at.unwrap_or(started).elapsed().as_secs_f64();
+                            return Ok(StreamOutcome::Aborted(String::new(), metrics));
+                        }
+                    };
+                    eprintln!("\x1b[2m[win]   -> {}\x1b[0m", res.1);
+                    res
+                } else {
+                    let msg = "Local Windows execution is disabled (enable with `/win on`).".to_string();
+                    (msg.clone(), msg)
+                }
+            } else if is_pad_call {
                 eprintln!(
                     "\x1b[2m[pad] {}({})\x1b[0m",
                     call.name,
@@ -3983,7 +4393,7 @@ async fn stream_completion(
 
             if is_last_fetch_hop {
                 tool_out.push_str(&format!(
-                    "\n\n[colab: Tool hop limit ({MAX_WEB_TOOL_HOPS}/{MAX_WEB_TOOL_HOPS}) reached for this turn. Synthesize your final answer now without calling additional tools.]"
+                    "\n\n[colab: Tool hop limit ({max_tool_hops}/{max_tool_hops}) reached for this turn. Synthesize your final answer now without calling additional tools.]"
                 ));
             }
 
@@ -4615,6 +5025,8 @@ mod tests {
         let both =
             build_completion_wire_body_with_pad(&msgs, -1, 0.2, ThinkingMode::On, true, true);
         assert_eq!(both["tools"].as_array().unwrap().len(), 6);
+        let all_seven = build_completion_wire_body_with_tools(&msgs, -1, 0.2, ThinkingMode::On, true, true, true);
+        assert_eq!(all_seven["tools"].as_array().unwrap().len(), 7);
 
         let dir = tempdir().unwrap();
         let helper = ChatHelper {
@@ -4626,5 +5038,9 @@ mod tests {
         assert!(hits.iter().any(|p| p.replacement == "/pad"));
         assert!(hits.iter().any(|p| p.replacement == "/pad run "));
         assert!(hits.iter().any(|p| p.replacement == "/pad use "));
+        let (_, ehits) = helper.complete("/em", 3, &ctx).unwrap();
+        assert!(ehits.iter().any(|p| p.replacement == "/emoji"));
+        let (_, whits) = helper.complete("/wi", 3, &ctx).unwrap();
+        assert!(whits.iter().any(|p| p.replacement == "/win"));
     }
 }

@@ -99,3 +99,8 @@ Use colab chat to talk to an OpenAI-compatible server (/health + /v1/chat/comple
 - **Inline GitHub & Web Mentions + Provenance Ledger:** Attach remote repositories, line-sliced files, issues/commits, or docs directly in RAM via `@gh:owner/repo/path#L10-L50`, `@crate:name[@ver]`, `@docs:crate[::Item]`, `@pypi:pkg[@ver]`, `@npm:pkg[@ver]`, or `@https://docs.rs/tokio`, and track SPDX licenses and salience notes across rolling context trims with `/sources` and `/note <S#> <0..3> [note]`.
 - **Autonomous GitHub & Web Tools:** Pass `--web` or toggle `/web <on|off> [--save]` to expose read-only `gh_view`, `web_read`, and `web_search` tools to tool-capable (`--jinja`) inference endpoints.
 - **Remote Scratchpad**: Use `colab pad <status|use|init|add|clone|run|push|pull|ls|clean>` or interactive `/pad` (`/pad auto on` for autonomous LLM builds) to compile/test Rust, Zig, C, CUDA, Node/npm, and Python/uv on the Colab VM and sync clean files/binaries to `.colab/pad/`.
+
+### Local Windows Execution & Plain-Text Emoji Filter
+
+- /win [on|off] [--save] (or /pad win, env COLAB_WIN_EXEC=0|1): lets the model pull cross-compiled .exe artifacts and execute commands natively on the local host inside .colab/pad via win_exec (default: on on Windows, off elsewhere).
+- /emoji [on|off] [--save] (env COLAB_EMOJI=0|1): strips emojis and pictographs across live SSE [thinking] / model> streams, clipboard copies, and saved transcripts (default: off / filtered).

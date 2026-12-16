@@ -146,3 +146,8 @@ colab pad init rust fast-tool
 colab pad add crate:rayon binstall:ripgrep
 colab pad run --win --pull cargo build --release
 ```
+
+### Local Windows Execution & Plain-Text Emoji Filter
+
+- /win [on|off] [--save] (or /pad win, env COLAB_WIN_EXEC=0|1): lets the model pull cross-compiled .exe artifacts and execute commands natively on the local host inside .colab/pad via win_exec (default: on on Windows, off elsewhere).
+- /emoji [on|off] [--save] (env COLAB_EMOJI=0|1): strips emojis and pictographs across live SSE [thinking] / model> streams, clipboard copies, and saved transcripts (default: off / filtered).
