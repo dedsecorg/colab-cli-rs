@@ -101,6 +101,7 @@ colab chat --endpoint 127.0.0.1:8080 --resume
 colab chat --think hide
 colab chat --web
 colab chat -p "Summarize @gh:ggml-org/llama.cpp/README.md#L1-L40"
+colab chat -p "Check features and APIs in @crate:tokio, @docs:anyhow::Error, @pypi:httpx, and @npm:zod"
 
 # Single-shot streamed query with inline @file context expansion
 colab chat -p "Review error handling in @src/ssh.rs and suggest improvements"

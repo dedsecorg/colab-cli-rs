@@ -129,7 +129,7 @@ enum Commands {
         #[arg(short = 's', long)]
         session: Option<String>,
     },
-    /// Stop a session, or all sessions with --all
+    /// Stop a session (by name or endpoint ID/prefix), or all tracked and untracked sessions with --all
     Stop {
         #[arg(short = 's', long)]
         session: Option<String>,
@@ -1088,16 +1088,82 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 std::process::exit(2);
             }
             if all {
-                let (sessions, _) = ctx.sync_sessions().await?;
-                if sessions.is_empty() {
+                let (sessions, assignments) = ctx.sync_sessions().await?;
+                let untracked = crate::client::filter_untracked_assignments(
+                    &assignments,
+                    sessions.values().map(|s| s.endpoint.as_str()),
+                );
+                if sessions.is_empty() && untracked.is_empty() {
                     println!("[colab] No active sessions.");
                     return Ok(());
                 }
                 for (name, s) in &sessions {
                     ctx.stop_one(name, s, "user_requested").await?;
                 }
-                println!("[colab] Stopped {} session(s).", sessions.len());
+                if !untracked.is_empty() {
+                    let client = ctx.client().await?;
+                    for a in &untracked {
+                        eprintln!(
+                            "[colab] Stopping untracked remote session '{}' ({})...",
+                            a.endpoint, a.accelerator
+                        );
+                        client.unassign(&a.endpoint).await?;
+                    }
+                }
+                let total = sessions.len() + untracked.len();
+                if untracked.is_empty() {
+                    println!("[colab] Stopped {} session(s).", total);
+                } else {
+                    println!(
+                        "[colab] Stopped {} session(s) ({} tracked, {} untracked).",
+                        total,
+                        sessions.len(),
+                        untracked.len()
+                    );
+                }
                 return Ok(());
+            }
+
+            if session.is_none() {
+                let (local, assignments) = ctx.sync_sessions().await?;
+                let untracked = crate::client::filter_untracked_assignments(
+                    &assignments,
+                    local.values().map(|s| s.endpoint.as_str()),
+                );
+                if local.is_empty() {
+                    if untracked.is_empty() {
+                        println!("[colab] No active sessions.");
+                        return Ok(());
+                    }
+                    if untracked.len() == 1 {
+                        let found = untracked[0];
+                        eprintln!(
+                            "[colab] Stopping untracked remote session '{}' ({})...",
+                            found.endpoint, found.accelerator
+                        );
+                        let client = ctx.client().await?;
+                        client.unassign(&found.endpoint).await?;
+                        println!("[colab] Session terminated.");
+                        return Ok(());
+                    }
+                    eprintln!(
+                        "[colab] Multiple untracked remote sessions active. Specify `-s <endpoint>` or `--all`:"
+                    );
+                    for a in &untracked {
+                        eprintln!(
+                            "  {}",
+                            format_session_line(
+                                "?",
+                                &a.endpoint,
+                                &a.accelerator,
+                                &a.variant_name,
+                                &a.machine_shape_name,
+                                None
+                            )
+                        );
+                    }
+                    std::process::exit(1);
+                }
             }
 
             let name = ctx.resolve_session_name(session.as_deref()).await?;
@@ -1107,21 +1173,33 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 return Ok(());
             }
 
-            // Fallback: stop orphaned server-side assignment by raw endpoint ID
             let client = ctx.client().await?;
             let assignments = client.list_assignments(Some(&ctx.settings_store)).await?;
-            if let Some(found) = assignments.iter().find(|a| a.endpoint == name) {
-                eprintln!("[colab] Stopping session '{}'...", found.endpoint);
-                client.unassign(&found.endpoint).await?;
-                for (loc_name, loc_s) in ctx.store.list() {
-                    if loc_s.endpoint == found.endpoint {
-                        let _ = ctx.store.remove(&loc_name);
+            match crate::client::resolve_untracked_assignment_query(&assignments, &name) {
+                Ok(Some(found)) => {
+                    eprintln!(
+                        "[colab] Stopping untracked remote session '{}' ({})...",
+                        found.endpoint, found.accelerator
+                    );
+                    client.unassign(&found.endpoint).await?;
+                    for (loc_name, loc_s) in ctx.store.list() {
+                        if loc_s.endpoint == found.endpoint {
+                            let _ = ctx.store.remove(&loc_name);
+                        }
                     }
+                    println!("[colab] Session terminated.");
                 }
-                println!("[colab] Session terminated.");
-            } else {
-                eprintln!("[colab] Session '{name}' not found.");
-                std::process::exit(1);
+                Err(ambiguous) => {
+                    eprintln!(
+                        "[colab] Ambiguous session prefix '{name}'; matches: {}",
+                        ambiguous.join(", ")
+                    );
+                    std::process::exit(1);
+                }
+                Ok(None) => {
+                    eprintln!("[colab] Session '{name}' not found.");
+                    std::process::exit(1);
+                }
             }
         }
 

@@ -35,6 +35,48 @@ const GH_SEARCH_REPOS_URL: &str = concat!(
 );
 const AUTONOMOUS_TOOL_MAX_BYTES: usize = 24 * 1024;
 
+const CRATES_HOST: &str = concat!("crates", ".", "io");
+const WWW_CRATES_HOST: &str = concat!("www", ".", "crates", ".", "io");
+const CRATES_API_BASE: &str = concat!("https", "://", "crates", ".", "io", "/api/v1/crates");
+const CRATES_WEB_BASE: &str = concat!("https", "://", "crates", ".", "io", "/crates");
+
+const DOCSRS_HOST: &str = concat!("docs", ".", "rs");
+const DOCSRS_WEB_BASE: &str = concat!("https", "://", "docs", ".", "rs");
+
+const PYPI_HOST: &str = concat!("pypi", ".", "org");
+const WWW_PYPI_HOST: &str = concat!("www", ".", "pypi", ".", "org");
+const PYPI_API_BASE: &str = concat!("https", "://", "pypi", ".", "org", "/pypi");
+const PYPI_WEB_BASE: &str = concat!("https", "://", "pypi", ".", "org", "/project");
+
+const NPM_WEB_HOST: &str = concat!("npmjs", ".", "com");
+const WWW_NPM_WEB_HOST: &str = concat!("www", ".", "npmjs", ".", "com");
+const NPM_REG_HOST: &str = concat!("registry", ".", "npmjs", ".", "org");
+const NPM_API_BASE: &str = concat!("https", "://", "registry", ".", "npmjs", ".", "org");
+const NPM_WEB_BASE: &str = concat!("https", "://", "www", ".", "npmjs", ".", "com", "/package");
+const JSDELIVR_NPM_BASE: &str = concat!("https", "://", "cdn", ".", "jsdelivr", ".", "net", "/npm");
+
+const COLAB_USER_AGENT: &str = concat!(
+    "colab-cli-rs (",
+    "https",
+    "://",
+    "github",
+    ".",
+    "com/dedsecorg/colab-cli-rs)"
+);
+
+pub fn is_remote_mention_prefix(raw: &str) -> bool {
+    let lower = raw.trim().trim_start_matches('@').to_ascii_lowercase();
+    lower.starts_with("gh:")
+        || lower.starts_with("crate:")
+        || lower.starts_with("crates:")
+        || lower.starts_with("docs:")
+        || lower.starts_with("docsrs:")
+        || lower.starts_with("pypi:")
+        || lower.starts_with("npm:")
+        || lower.starts_with(HTTPS_SCHEME_PREFIX)
+        || lower.starts_with(HTTP_SCHEME_PREFIX)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SourceEntry {
     pub id: String,
@@ -72,8 +114,15 @@ pub fn requires_license_notice(spdx: Option<&str>) -> bool {
     let up = raw.to_ascii_uppercase();
     if matches!(
         up.as_str(),
-        "NOASSERTION" | "NONE" | "OTHER" | "UNKNOWN" | "UNSPECIFIED"
-    ) {
+        "NOASSERTION"
+            | "NONE"
+            | "OTHER"
+            | "UNKNOWN"
+            | "UNSPECIFIED"
+            | "UNLICENSED"
+            | "PROPRIETARY"
+    ) || up.starts_with("SEE LICENSE")
+    {
         return true;
     }
     [
@@ -927,7 +976,7 @@ async fn gh_get(http: &Client, api_url: &str, accept: &str) -> Result<reqwest::R
     let client = external_http_client(http);
     let mut req = client
         .get(api_url)
-        .header("User-Agent", "colab-cli-rs")
+        .header("User-Agent", COLAB_USER_AGENT)
         .header("Accept", accept)
         .header("X-GitHub-Api-Version", "2022-11-28");
     if let Some(tok) = github_auth_token() {
@@ -1211,6 +1260,1355 @@ pub async fn fetch_github_target(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackageTarget {
+    Crate {
+        name: String,
+        version: Option<String>,
+    },
+    DocsRs {
+        crate_name: String,
+        version: Option<String>,
+        item_path: Option<String>,
+    },
+    PyPi {
+        package: String,
+        version: Option<String>,
+    },
+    Npm {
+        package: String,
+        version: Option<String>,
+    },
+}
+
+fn is_safe_pkg_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 96
+        && !s.contains("..")
+        && !s.starts_with('.')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn is_safe_version_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && !s.contains("..")
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '~' | '*'))
+}
+
+fn is_safe_docs_subpath(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && !s.contains("..")
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
+}
+
+fn looks_like_semver_segment(seg: &str) -> bool {
+    let first = seg.chars().next();
+    matches!(first, Some(c) if c.is_ascii_digit() || c == '~') && is_safe_version_ident(seg)
+}
+
+impl PackageTarget {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim().trim_start_matches('@');
+        let lower = trimmed.to_ascii_lowercase();
+
+        if let Some(idx) = lower
+            .strip_prefix("crate:")
+            .map(|_| 6usize)
+            .or_else(|| lower.strip_prefix("crates:").map(|_| 7usize))
+        {
+            return Self::parse_crate_shorthand(&trimmed[idx..]);
+        }
+        if let Some(idx) = lower
+            .strip_prefix("docs:")
+            .map(|_| 5usize)
+            .or_else(|| lower.strip_prefix("docsrs:").map(|_| 7usize))
+        {
+            return Self::parse_docs_shorthand(&trimmed[idx..]);
+        }
+        if lower.starts_with("pypi:") {
+            return Self::parse_pypi_shorthand(&trimmed[5..]);
+        }
+        if lower.starts_with("npm:") {
+            return Self::parse_npm_shorthand(&trimmed[4..]);
+        }
+
+        let parsed = Url::parse(trimmed).ok()?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return None;
+        }
+        let host = parsed.host_str()?;
+        if host.eq_ignore_ascii_case(CRATES_HOST) || host.eq_ignore_ascii_case(WWW_CRATES_HOST) {
+            Self::parse_crates_url(&parsed)
+        } else if host.eq_ignore_ascii_case(DOCSRS_HOST) {
+            Self::parse_docsrs_url(&parsed)
+        } else if host.eq_ignore_ascii_case(PYPI_HOST) || host.eq_ignore_ascii_case(WWW_PYPI_HOST) {
+            Self::parse_pypi_url(&parsed)
+        } else if host.eq_ignore_ascii_case(NPM_WEB_HOST)
+            || host.eq_ignore_ascii_case(WWW_NPM_WEB_HOST)
+        {
+            Self::parse_npm_web_url(&parsed)
+        } else if host.eq_ignore_ascii_case(NPM_REG_HOST) {
+            Self::parse_npm_registry_url(&parsed)
+        } else {
+            None
+        }
+    }
+
+    fn parse_crate_shorthand(rest: &str) -> Option<Self> {
+        let clean = rest.trim().trim_matches('/');
+        let (name_raw, ver_opt) = if let Some((n, v)) = clean.split_once('@') {
+            (n.trim(), Some(v.trim()))
+        } else if let Some((n, v)) = clean.split_once('/') {
+            (n.trim(), Some(v.trim()))
+        } else {
+            (clean, None)
+        };
+        if !is_safe_pkg_ident(name_raw) {
+            return None;
+        }
+        let version = match ver_opt {
+            Some(v) if is_safe_version_ident(v) => Some(v.to_string()),
+            Some(_) => return None,
+            None => None,
+        };
+        Some(Self::Crate {
+            name: name_raw.to_string(),
+            version,
+        })
+    }
+
+    fn parse_pypi_shorthand(rest: &str) -> Option<Self> {
+        let clean = rest.trim().trim_matches('/');
+        let (pkg_raw, ver_opt) = if let Some((p, v)) = clean.split_once("==") {
+            (p.trim(), Some(v.trim()))
+        } else if let Some((p, v)) = clean.split_once('@') {
+            (p.trim(), Some(v.trim()))
+        } else if let Some((p, v)) = clean.split_once('/') {
+            (p.trim(), Some(v.trim()))
+        } else {
+            (clean, None)
+        };
+        if !is_safe_pkg_ident(pkg_raw) {
+            return None;
+        }
+        let version = match ver_opt {
+            Some(v) if is_safe_version_ident(v) => Some(v.to_string()),
+            Some(_) => return None,
+            None => None,
+        };
+        Some(Self::PyPi {
+            package: pkg_raw.to_string(),
+            version,
+        })
+    }
+
+    fn parse_docs_shorthand(rest: &str) -> Option<Self> {
+        let normalized = rest.trim().replace("::", "/");
+        let clean = normalized.trim_matches('/');
+        if clean.is_empty() {
+            return None;
+        }
+        let (head, tail_opt) = match clean.split_once('/') {
+            Some((h, t)) => (h.trim(), Some(t.trim_matches('/'))),
+            None => (clean, None),
+        };
+        let (crate_raw, explicit_ver) = match head.split_once('@') {
+            Some((c, v)) => {
+                if !is_safe_version_ident(v) {
+                    return None;
+                }
+                (c.trim(), Some(v.to_string()))
+            }
+            None => (head, None),
+        };
+        if !is_safe_pkg_ident(crate_raw) {
+            return None;
+        }
+        Self::normalize_docs_target(crate_raw, explicit_ver, tail_opt, false)
+    }
+
+    fn parse_crates_url(parsed: &Url) -> Option<Self> {
+        let segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+        if segs.len() < 2 || segs[0] != "crates" {
+            return None;
+        }
+        let name = segs[1];
+        if !is_safe_pkg_ident(name) {
+            return None;
+        }
+        let version = if segs.len() >= 3
+            && !matches!(segs[2], "versions" | "dependencies" | "reverse_dependencies")
+        {
+            if !is_safe_version_ident(segs[2]) {
+                return None;
+            }
+            Some(segs[2].to_string())
+        } else {
+            None
+        };
+        Some(Self::Crate {
+            name: name.to_string(),
+            version,
+        })
+    }
+
+    fn parse_docsrs_url(parsed: &Url) -> Option<Self> {
+        let segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+        if segs.is_empty() || matches!(segs[0], "about" | "releases" | "-" | "rustdoc") {
+            return None;
+        }
+        if segs[0] == "crate" {
+            if segs.len() < 2 || !is_safe_pkg_ident(segs[1]) {
+                return None;
+            }
+            let ver = segs.get(2).copied().and_then(|v| {
+                if matches!(v, "latest" | "newest" | "*") {
+                    None
+                } else if is_safe_version_ident(v) {
+                    Some(v.to_string())
+                } else {
+                    None
+                }
+            });
+            return Some(Self::DocsRs {
+                crate_name: segs[1].to_string(),
+                version: ver,
+                item_path: None,
+            });
+        }
+
+        let crate_raw = segs[0];
+        if !is_safe_pkg_ident(crate_raw) {
+            return None;
+        }
+        let tail = if segs.len() > 1 {
+            Some(segs[1..].join("/"))
+        } else {
+            None
+        };
+        Self::normalize_docs_target(crate_raw, None, tail.as_deref(), true)
+    }
+
+    fn parse_pypi_url(parsed: &Url) -> Option<Self> {
+        let segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+        if segs.len() < 2 || segs[0] != "project" {
+            return None;
+        }
+        let pkg = segs[1];
+        if !is_safe_pkg_ident(pkg) {
+            return None;
+        }
+        let version = if segs.len() >= 3 {
+            if !is_safe_version_ident(segs[2]) {
+                return None;
+            }
+            Some(segs[2].to_string())
+        } else {
+            None
+        };
+        Some(Self::PyPi {
+            package: pkg.to_string(),
+            version,
+        })
+    }
+
+    fn normalize_npm_pkg_and_ver(pkg_raw: &str, ver_opt: Option<&str>) -> Option<Self> {
+        let pkg = pkg_raw.trim();
+        if let Some(scoped) = pkg.strip_prefix('@') {
+            let (scope, name) = scoped.split_once('/')?;
+            if name.contains('/') || !is_safe_pkg_ident(scope) || !is_safe_pkg_ident(name) {
+                return None;
+            }
+        } else if !is_safe_pkg_ident(pkg) {
+            return None;
+        }
+
+        let version = match ver_opt.map(str::trim).filter(|v| !v.is_empty()) {
+            None => None,
+            Some(v) if v.eq_ignore_ascii_case("latest") => None,
+            Some(v) if is_safe_version_ident(v) => Some(v.to_string()),
+            Some(_) => return None,
+        };
+
+        Some(Self::Npm {
+            package: pkg.to_string(),
+            version,
+        })
+    }
+
+    fn parse_npm_shorthand(rest: &str) -> Option<Self> {
+        let decoded = if rest.contains('%') {
+            percent_decode(rest)
+        } else {
+            rest.to_string()
+        };
+        let clean = decoded.trim().trim_matches('/');
+        if clean.is_empty() {
+            return None;
+        }
+        if let Some(after_at) = clean.strip_prefix('@') {
+            let mut segs = after_at.splitn(3, '/');
+            let scope = segs.next()?.trim();
+            let name_and_ver = segs.next()?.trim();
+            let slash_ver = segs.next().map(str::trim).filter(|s| !s.is_empty());
+
+            let (name, inline_ver) = if let Some((n, v)) = name_and_ver.split_once("==") {
+                (n.trim(), Some(v.trim()))
+            } else if let Some((n, v)) = name_and_ver.split_once('@') {
+                (n.trim(), Some(v.trim()))
+            } else {
+                (name_and_ver, None)
+            };
+            if inline_ver.is_some() && slash_ver.is_some() {
+                return None;
+            }
+            let full_pkg = format!("@{scope}/{name}");
+            return Self::normalize_npm_pkg_and_ver(&full_pkg, inline_ver.or(slash_ver));
+        }
+
+        let (pkg_raw, ver_opt) = if let Some((p, v)) = clean.split_once("==") {
+            (p.trim(), Some(v.trim()))
+        } else if let Some((p, v)) = clean.split_once('@') {
+            (p.trim(), Some(v.trim()))
+        } else if let Some((p, v)) = clean.split_once('/') {
+            (p.trim(), Some(v.trim()))
+        } else {
+            (clean, None)
+        };
+        Self::normalize_npm_pkg_and_ver(pkg_raw, ver_opt)
+    }
+
+    fn parse_npm_web_url(parsed: &Url) -> Option<Self> {
+        let segs: Vec<String> = parsed
+            .path_segments()?
+            .filter(|s| !s.is_empty())
+            .map(percent_decode)
+            .collect();
+        if segs.len() < 2 || segs[0] != "package" {
+            return None;
+        }
+        if segs[1].starts_with('@') {
+            if segs[1].contains('/') {
+                let ver = if segs.len() >= 4 && segs[2] == "v" {
+                    Some(segs[3].as_str())
+                } else {
+                    None
+                };
+                return Self::normalize_npm_pkg_and_ver(&segs[1], ver);
+            }
+            if segs.len() < 3 {
+                return None;
+            }
+            let full_pkg = format!("{}/{}", segs[1], segs[2]);
+            let ver = if segs.len() >= 5 && segs[3] == "v" {
+                Some(segs[4].as_str())
+            } else {
+                None
+            };
+            Self::normalize_npm_pkg_and_ver(&full_pkg, ver)
+        } else {
+            let ver = if segs.len() >= 4 && segs[2] == "v" {
+                Some(segs[3].as_str())
+            } else {
+                None
+            };
+            Self::normalize_npm_pkg_and_ver(&segs[1], ver)
+        }
+    }
+
+    fn parse_npm_registry_url(parsed: &Url) -> Option<Self> {
+        let raw_segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+        if raw_segs.is_empty() || raw_segs.contains(&"-") {
+            return None;
+        }
+        let segs: Vec<String> = raw_segs.into_iter().map(percent_decode).collect();
+        if segs[0].starts_with('@') {
+            if segs[0].contains('/') {
+                if segs.len() > 2 {
+                    return None;
+                }
+                return Self::normalize_npm_pkg_and_ver(&segs[0], segs.get(1).map(String::as_str));
+            }
+            if segs.len() < 2 || segs.len() > 3 {
+                return None;
+            }
+            let full_pkg = format!("{}/{}", segs[0], segs[1]);
+            Self::normalize_npm_pkg_and_ver(&full_pkg, segs.get(2).map(String::as_str))
+        } else {
+            if segs.len() > 2 {
+                return None;
+            }
+            Self::normalize_npm_pkg_and_ver(&segs[0], segs.get(1).map(String::as_str))
+        }
+    }
+
+    fn normalize_docs_target(
+        crate_raw: &str,
+        mut version: Option<String>,
+        tail_opt: Option<&str>,
+        from_web_url: bool,
+    ) -> Option<Self> {
+        let mut rem = tail_opt.unwrap_or("").trim_matches('/');
+        let mut peeled_version_seg = false;
+
+        if version.is_none() && !rem.is_empty() {
+            let (first, after) = match rem.split_once('/') {
+                Some((f, a)) => (f, a),
+                None => (rem, ""),
+            };
+            if matches!(first, "latest" | "newest" | "*") {
+                peeled_version_seg = true;
+                rem = after;
+            } else if looks_like_semver_segment(first) {
+                version = Some(first.to_string());
+                peeled_version_seg = true;
+                rem = after;
+            }
+        }
+
+        if (from_web_url || peeled_version_seg) && !rem.is_empty() && !rem.starts_with("src/") {
+            let mod_root = crate_raw.replace('-', "_");
+            if rem == mod_root || rem == crate_raw || rem == "index.html" {
+                rem = "";
+            } else if let Some(stripped) = rem.strip_prefix(&format!("{mod_root}/")) {
+                rem = stripped;
+            } else if let Some(stripped) = rem.strip_prefix(&format!("{crate_raw}/")) {
+                rem = stripped;
+            }
+        }
+
+        if rem == "index.html" {
+            rem = "";
+        }
+
+        let item_path = if rem.is_empty() {
+            None
+        } else {
+            if !is_safe_docs_subpath(rem) {
+                return None;
+            }
+            Some(rem.to_string())
+        };
+
+        Some(Self::DocsRs {
+            crate_name: crate_raw.to_string(),
+            version,
+            item_path,
+        })
+    }
+
+    pub fn canonical_key_and_url(&self) -> (String, String) {
+        match self {
+            Self::Crate { name, version } => {
+                let norm = name.to_ascii_lowercase();
+                match version {
+                    Some(v) => (
+                        format!("crate:{norm}@{v}"),
+                        format!("{CRATES_WEB_BASE}/{name}/{v}"),
+                    ),
+                    None => (format!("crate:{norm}"), format!("{CRATES_WEB_BASE}/{name}")),
+                }
+            }
+            Self::DocsRs {
+                crate_name,
+                version,
+                item_path,
+            } => {
+                let norm = crate_name.to_ascii_lowercase();
+                let ver_seg = version.as_deref().unwrap_or("latest");
+                let ver_key = version
+                    .as_deref()
+                    .map(|v| format!("@{v}"))
+                    .unwrap_or_default();
+                let mod_root = crate_name.replace('-', "_");
+                match item_path {
+                    Some(p) => {
+                        let web = if p.starts_with("src/") {
+                            format!("{DOCSRS_WEB_BASE}/{crate_name}/{ver_seg}/{p}")
+                        } else {
+                            format!("{DOCSRS_WEB_BASE}/{crate_name}/{ver_seg}/{mod_root}/{p}")
+                        };
+                        (format!("docs:{norm}{ver_key}/{p}"), web)
+                    }
+                    None => (
+                        format!("docs:{norm}{ver_key}"),
+                        format!("{DOCSRS_WEB_BASE}/{crate_name}/{ver_seg}/{mod_root}/"),
+                    ),
+                }
+            }
+            Self::PyPi { package, version } => {
+                let norm = package.to_ascii_lowercase().replace('_', "-");
+                match version {
+                    Some(v) => (
+                        format!("pypi:{norm}@{v}"),
+                        format!("{PYPI_WEB_BASE}/{package}/{v}/"),
+                    ),
+                    None => (
+                        format!("pypi:{norm}"),
+                        format!("{PYPI_WEB_BASE}/{package}/"),
+                    ),
+                }
+            }
+            Self::Npm { package, version } => {
+                let norm = package.to_ascii_lowercase();
+                match version {
+                    Some(v) => (
+                        format!("npm:{norm}@{v}"),
+                        format!("{NPM_WEB_BASE}/{package}/v/{v}"),
+                    ),
+                    None => (
+                        format!("npm:{norm}"),
+                        format!("{NPM_WEB_BASE}/{package}"),
+                    ),
+                }
+            }
+        }
+    }
+}
+
+pub fn build_docsrs_candidate_urls(
+    crate_name: &str,
+    version: Option<&str>,
+    item_path: Option<&str>,
+) -> Vec<String> {
+    let ver = version.unwrap_or("latest");
+    let mod_root = crate_name.replace('-', "_");
+
+    let Some(raw_path) = item_path.map(|s| s.trim_matches('/')).filter(|s| !s.is_empty()) else {
+        return vec![
+            format!("{DOCSRS_WEB_BASE}/{crate_name}/{ver}/{mod_root}/index.html"),
+            format!("{DOCSRS_WEB_BASE}/{crate_name}/{ver}/"),
+        ];
+    };
+
+    if raw_path.starts_with("src/") {
+        return vec![format!("{DOCSRS_WEB_BASE}/{crate_name}/{ver}/{raw_path}")];
+    }
+
+    if raw_path.ends_with(".html") {
+        return vec![
+            format!("{DOCSRS_WEB_BASE}/{crate_name}/{ver}/{mod_root}/{raw_path}"),
+            format!("{DOCSRS_WEB_BASE}/{crate_name}/{ver}/{raw_path}"),
+        ];
+    }
+
+    let (parent_dir, last_seg) = match raw_path.rsplit_once('/') {
+        Some((p, l)) => (p, l),
+        None => ("", raw_path),
+    };
+    let prefix = if parent_dir.is_empty() {
+        format!("{DOCSRS_WEB_BASE}/{crate_name}/{ver}/{mod_root}")
+    } else {
+        format!("{DOCSRS_WEB_BASE}/{crate_name}/{ver}/{mod_root}/{parent_dir}")
+    };
+
+    if last_seg
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase())
+    {
+        vec![
+            format!("{prefix}/struct.{last_seg}.html"),
+            format!("{prefix}/trait.{last_seg}.html"),
+            format!("{prefix}/enum.{last_seg}.html"),
+            format!("{prefix}/type.{last_seg}.html"),
+        ]
+    } else {
+        vec![
+            format!("{prefix}/{last_seg}/index.html"),
+            format!("{prefix}/fn.{last_seg}.html"),
+            format!("{prefix}/macro.{last_seg}.html"),
+            format!("{prefix}/attr.{last_seg}.html"),
+        ]
+    }
+}
+
+pub fn extract_rustdoc_main_section(html: &str) -> &str {
+    if let Some(id_pos) = html
+        .find("id=\"main-content\"")
+        .or_else(|| html.find("id='main-content'"))
+    {
+        let start = html[..id_pos].rfind('<').unwrap_or(id_pos);
+        return &html[start..];
+    }
+    html
+}
+
+fn extract_html_title(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let open = lower.find("<title")?;
+    let gt = lower[open..].find('>')? + open + 1;
+    let close = lower[gt..].find("</title>")? + gt;
+    let decoded = decode_html_entities(html[gt..close].trim());
+    if decoded.is_empty() {
+        None
+    } else {
+        Some(decoded)
+    }
+}
+
+pub fn extract_npm_license(manifest: &Value) -> String {
+    if let Some(lic_val) = manifest.get("license") {
+        if let Some(s) = lic_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return s.to_string();
+        }
+        if let Some(t) = lic_val
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return t.to_string();
+        }
+    }
+    if let Some(arr) = manifest.get("licenses").and_then(Value::as_array) {
+        let mut items = Vec::new();
+        for item in arr {
+            let tok_opt = item
+                .as_str()
+                .or_else(|| item.get("type").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(tok) = tok_opt {
+                if !items.iter().any(|existing| existing == tok) {
+                    items.push(tok.to_string());
+                }
+            }
+        }
+        if !items.is_empty() {
+            return items.join(" OR ");
+        }
+    }
+    "UNSPECIFIED".to_string()
+}
+
+pub fn extract_pypi_license(info: &Value) -> String {
+    if let Some(expr) = info
+        .get("license_expression")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+    {
+        return expr.to_string();
+    }
+
+    if let Some(lic) = info
+        .get("license")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+    {
+        if !lic.contains('\n') && lic.len() <= 48 {
+            return lic.to_string();
+        }
+    }
+
+    if let Some(classifiers) = info.get("classifiers").and_then(Value::as_array) {
+        let mut mapped = Vec::new();
+        for c in classifiers.iter().filter_map(Value::as_str) {
+            if let Some(rest) = c.strip_prefix("License ::") {
+                let leaf = rest.rsplit("::").next().unwrap_or(rest).trim();
+                if leaf.is_empty() || leaf.eq_ignore_ascii_case("OSI Approved") {
+                    continue;
+                }
+                let spdx = match leaf {
+                    "MIT License" => "MIT",
+                    "Apache Software License" => "Apache-2.0",
+                    "BSD License" => "BSD",
+                    "ISC License (ISCL)" => "ISC",
+                    "Mozilla Public License 2.0 (MPL 2.0)" => "MPL-2.0",
+                    "GNU General Public License v3 (GPLv3)" => "GPL-3.0",
+                    "GNU General Public License v3 or later (GPLv3+)" => "GPL-3.0-or-later",
+                    "GNU General Public License v2 (GPLv2)" => "GPL-2.0",
+                    "GNU Lesser General Public License v3 (LGPLv3)" => "LGPL-3.0",
+                    "GNU Affero General Public License v3" => "AGPL-3.0",
+                    "Python Software Foundation License" => "PSF-2.0",
+                    "Unlicense" | "The Unlicense (Unlicense)" => "Unlicense",
+                    other => other,
+                };
+                if !mapped.contains(&spdx.to_string()) {
+                    mapped.push(spdx.to_string());
+                }
+            }
+        }
+        if !mapped.is_empty() {
+            return mapped.join(" OR ");
+        }
+    }
+
+    if let Some(blob) = info.get("license").and_then(Value::as_str) {
+        let head: String = blob.chars().take(240).collect::<String>().to_ascii_uppercase();
+        if head.contains("MIT LICENSE")
+            || head.contains("PERMISSION IS HEREBY GRANTED, FREE OF CHARGE")
+        {
+            return "MIT".to_string();
+        }
+        if head.contains("APACHE LICENSE") && head.contains("2.0") {
+            return "Apache-2.0".to_string();
+        }
+        if head.contains("GNU GENERAL PUBLIC LICENSE") {
+            return "GPL".to_string();
+        }
+        if head.contains("BSD") {
+            return "BSD".to_string();
+        }
+    }
+
+    "UNSPECIFIED".to_string()
+}
+
+async fn lookup_crates_io_spdx(
+    http: &Client,
+    ledger: &mut SourceLedger,
+    crate_name: &str,
+    version: Option<&str>,
+) -> Option<String> {
+    let cache_bucket = match version {
+        Some(v) => format!("{crate_name}@{v}"),
+        None => crate_name.to_string(),
+    };
+    if let Some(cached) = ledger.cached_repo_license("crates_io", &cache_bucket) {
+        return Some(cached);
+    }
+
+    let client = external_http_client(http);
+    let url = match version {
+        Some(v) => format!("{CRATES_API_BASE}/{crate_name}/{v}"),
+        None => format!("{CRATES_API_BASE}/{crate_name}"),
+    };
+    let resp = client
+        .get(&url)
+        .header("User-Agent", COLAB_USER_AGENT)
+        .header("Accept", "application/json")
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: Value = resp.json().await.ok()?;
+    let spdx = val
+        .pointer("/version/license")
+        .and_then(Value::as_str)
+        .or_else(|| val.pointer("/versions/0/license").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    ledger.cache_repo_license("crates_io", &cache_bucket, &spdx);
+    if version.is_none() {
+        ledger.cache_repo_license("crates_io", crate_name, &spdx);
+    }
+    Some(spdx)
+}
+
+pub async fn fetch_package_target(
+    http: &Client,
+    target: &PackageTarget,
+    ledger: &mut SourceLedger,
+    max_bytes: usize,
+    default_score: u8,
+    autonomous: bool,
+) -> Result<FetchedSource> {
+    let (canonical_key, mut web_url) = target.canonical_key_and_url();
+    if autonomous {
+        if let Some(prev) = ledger.get_by_key(&canonical_key) {
+            if prev.score == SCORE_DEAD_END {
+                let msg = format!(
+                    "--- BEGIN SOURCE [{} | skipped dead-end] ---\nAlready inspected '{}' earlier (marked score 0/3{}). Skipping duplicate fetch.\n--- END SOURCE [{}] ---",
+                    prev.id,
+                    prev.url,
+                    prev.note
+                        .as_deref()
+                        .map(|n| format!(": {n}"))
+                        .unwrap_or_default(),
+                    prev.id
+                );
+                return Ok(FetchedSource {
+                    entry: prev.clone(),
+                    raw_bytes: msg.len(),
+                    formatted_block: msg,
+                    short_circuited: true,
+                });
+            }
+        }
+    }
+
+    let client = external_http_client(http);
+
+    let (title, spdx_opt, body, has_code) = match target {
+        PackageTarget::Crate { name, version } => {
+            let crate_url = format!("{CRATES_API_BASE}/{name}");
+            let resp = client
+                .get(&crate_url)
+                .header("User-Agent", COLAB_USER_AGENT)
+                .header("Accept", "application/json")
+                .send()
+                .await
+                .with_context(|| format!("{CRATES_HOST} request failed for '{name}'"))?;
+            if !resp.status().is_success() {
+                bail!("{CRATES_HOST} HTTP {} for crate '{}'", resp.status(), name);
+            }
+            let root: Value = resp.json().await?;
+            let krate = root.get("crate").unwrap_or(&Value::Null);
+            let desc = krate
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("(no description)")
+                .trim();
+            let default_ver = krate
+                .get("max_stable_version")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| krate.get("newest_version").and_then(Value::as_str))
+                .or_else(|| krate.get("max_version").and_then(Value::as_str))
+                .unwrap_or("latest");
+            let resolved_ver = version.as_deref().unwrap_or(default_ver);
+
+            let mut ver_obj_owned: Option<Value> = root
+                .get("versions")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|v| v.get("num").and_then(Value::as_str) == Some(resolved_ver))
+                        .or_else(|| if version.is_none() { arr.first() } else { None })
+                        .cloned()
+                });
+
+            if ver_obj_owned.is_none() {
+                let ver_url = format!("{CRATES_API_BASE}/{name}/{resolved_ver}");
+                let v_resp = client
+                    .get(&ver_url)
+                    .header("User-Agent", COLAB_USER_AGENT)
+                    .header("Accept", "application/json")
+                    .send()
+                    .await?;
+                if !v_resp.status().is_success() {
+                    bail!(
+                        "{CRATES_HOST} HTTP {} for crate '{}@{}'",
+                        v_resp.status(),
+                        name,
+                        resolved_ver
+                    );
+                }
+                let v_json: Value = v_resp.json().await?;
+                ver_obj_owned = v_json.get("version").cloned();
+            }
+
+            let ver_val = ver_obj_owned.unwrap_or(Value::Null);
+            let spdx = ver_val
+                .get("license")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("UNSPECIFIED")
+                .to_string();
+            ledger.cache_repo_license("crates_io", name, &spdx);
+            ledger.cache_repo_license("crates_io", &format!("{name}@{resolved_ver}"), &spdx);
+
+            let msrv = ver_val
+                .get("rust_version")
+                .and_then(Value::as_str)
+                .map(|r| format!(", MSRV: {r}"))
+                .unwrap_or_default();
+            let repo = krate
+                .get("repository")
+                .and_then(Value::as_str)
+                .unwrap_or("n/a");
+            let docs = krate
+                .get("documentation")
+                .and_then(Value::as_str)
+                .unwrap_or("n/a");
+
+            let mut feature_lines = Vec::new();
+            if let Some(feats) = ver_val.get("features").and_then(Value::as_object) {
+                for (fname, enabled) in feats.iter().take(25) {
+                    let items: Vec<&str> = enabled
+                        .as_array()
+                        .map(|a| a.iter().filter_map(Value::as_str).take(8).collect())
+                        .unwrap_or_default();
+                    feature_lines.push(format!("  {fname} = [{}]", items.join(", ")));
+                }
+            }
+
+            let mut dep_lines = Vec::new();
+            let deps_url = format!("{CRATES_API_BASE}/{name}/{resolved_ver}/dependencies");
+            if let Ok(d_resp) = client
+                .get(&deps_url)
+                .header("User-Agent", COLAB_USER_AGENT)
+                .header("Accept", "application/json")
+                .send()
+                .await
+            {
+                if d_resp.status().is_success() {
+                    if let Ok(d_json) = d_resp.json::<Value>().await {
+                        if let Some(arr) = d_json.get("dependencies").and_then(Value::as_array) {
+                            for dep in arr
+                                .iter()
+                                .filter(|d| d.get("kind").and_then(Value::as_str) != Some("dev"))
+                                .take(35)
+                            {
+                                let cid = dep.get("crate_id").and_then(Value::as_str).unwrap_or("");
+                                let req = dep.get("req").and_then(Value::as_str).unwrap_or("*");
+                                let opt = if dep
+                                    .get("optional")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false)
+                                {
+                                    " (optional)"
+                                } else {
+                                    ""
+                                };
+                                dep_lines.push(format!("  {cid} {req}{opt}"));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut readme_clean = String::new();
+            let readme_url = format!("{CRATES_API_BASE}/{name}/{resolved_ver}/readme");
+            if let Ok(r_resp) = client
+                .get(&readme_url)
+                .header("User-Agent", COLAB_USER_AGENT)
+                .send()
+                .await
+            {
+                if r_resp.status().is_success() {
+                    if let Ok(raw_rm) = r_resp.text().await {
+                        readme_clean = if raw_rm.contains('<') {
+                            strip_html_preserving_code(&raw_rm)
+                        } else {
+                            raw_rm
+                        };
+                    }
+                }
+            }
+
+            let summary = format!(
+                "Crate: {name} v{resolved_ver} (license: {spdx}{msrv})\nDescription: {desc}\nRepository: {repo} | Docs: {docs}\n\nFeatures:\n{}\n\nDependencies:\n{}\n\nREADME:\n{}",
+                if feature_lines.is_empty() {
+                    "  (none)".to_string()
+                } else {
+                    feature_lines.join("\n")
+                },
+                if dep_lines.is_empty() {
+                    "  (none)".to_string()
+                } else {
+                    dep_lines.join("\n")
+                },
+                readme_clean
+            );
+            let has_c = readme_clean.contains("```");
+            (
+                format!("crate:{name}@{resolved_ver}"),
+                Some(spdx),
+                summary,
+                has_c,
+            )
+        }
+        PackageTarget::DocsRs {
+            crate_name,
+            version,
+            item_path,
+        } => {
+            let candidates =
+                build_docsrs_candidate_urls(crate_name, version.as_deref(), item_path.as_deref());
+            let mut html_opt: Option<String> = None;
+            let mut last_status = None;
+
+            for cand in &candidates {
+                let resp = client
+                    .get(cand)
+                    .header("User-Agent", COLAB_USER_AGENT)
+                    .send()
+                    .await
+                    .with_context(|| format!("{DOCSRS_HOST} request failed for {cand}"))?;
+                if resp.status().is_success() {
+                    web_url = resp.url().as_str().to_string();
+                    html_opt = Some(resp.text().await?);
+                    break;
+                }
+                last_status = Some(resp.status());
+            }
+
+            let Some(raw_html) = html_opt else {
+                let st = last_status
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "404 Not Found".to_string());
+                bail!(
+                    "{DOCSRS_HOST} returned {} for '{}' (tried: {})",
+                    st,
+                    canonical_key,
+                    candidates.join(", ")
+                );
+            };
+
+            let page_title =
+                extract_html_title(&raw_html).unwrap_or_else(|| canonical_key.clone());
+            let main_slice = extract_rustdoc_main_section(&raw_html);
+            let cleaned = strip_html_preserving_code(main_slice);
+            let spdx = lookup_crates_io_spdx(http, ledger, crate_name, version.as_deref()).await;
+            let has_c = cleaned.contains("```") || cleaned.contains("pub ");
+            (format!("{DOCSRS_HOST}: {page_title}"), spdx, cleaned, has_c)
+        }
+        PackageTarget::PyPi { package, version } => {
+            let api_url = match version {
+                Some(v) => format!("{PYPI_API_BASE}/{package}/{v}/json"),
+                None => format!("{PYPI_API_BASE}/{package}/json"),
+            };
+            let resp = client
+                .get(&api_url)
+                .header("User-Agent", COLAB_USER_AGENT)
+                .header("Accept", "application/json")
+                .send()
+                .await
+                .with_context(|| format!("PyPI request failed for '{package}'"))?;
+            if !resp.status().is_success() {
+                bail!("PyPI HTTP {} for package '{}'", resp.status(), package);
+            }
+            let val: Value = resp.json().await?;
+            let info = val.get("info").unwrap_or(&Value::Null);
+            let resolved_name = info
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(package);
+            let resolved_ver = info
+                .get("version")
+                .and_then(Value::as_str)
+                .or(version.as_deref())
+                .unwrap_or("latest");
+            let summary_line = info
+                .get("summary")
+                .and_then(Value::as_str)
+                .unwrap_or("(no summary)")
+                .trim();
+            let req_py = info
+                .get("requires_python")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unspecified");
+            let spdx = extract_pypi_license(info);
+
+            let mut urls_lines = Vec::new();
+            if let Some(p_urls) = info.get("project_urls").and_then(Value::as_object) {
+                for (k, v) in p_urls.iter().take(6) {
+                    if let Some(u) = v.as_str() {
+                        urls_lines.push(format!("  {k}: {u}"));
+                    }
+                }
+            }
+
+            let mut req_lines = Vec::new();
+            if let Some(reqs) = info.get("requires_dist").and_then(Value::as_array) {
+                for r in reqs.iter().filter_map(Value::as_str).take(35) {
+                    req_lines.push(format!("  {r}"));
+                }
+            }
+
+            let raw_desc = info
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let desc_ct = info
+                .get("description_content_type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let cleaned_desc = if desc_ct.contains("html")
+                || raw_desc.trim_start().starts_with("<!DOCTYPE")
+                || raw_desc.contains("<html")
+            {
+                strip_html_preserving_code(raw_desc)
+            } else {
+                raw_desc.to_string()
+            };
+
+            let report = format!(
+                "PyPI Package: {resolved_name} v{resolved_ver} (license: {spdx}, requires_python: {req_py})\nSummary: {summary_line}\n\nProject URLs:\n{}\n\nDependencies (requires_dist):\n{}\n\nDescription:\n{}",
+                if urls_lines.is_empty() {
+                    "  (none)".to_string()
+                } else {
+                    urls_lines.join("\n")
+                },
+                if req_lines.is_empty() {
+                    "  (none)".to_string()
+                } else {
+                    req_lines.join("\n")
+                },
+                cleaned_desc
+            );
+            let has_c = cleaned_desc.contains("```") || cleaned_desc.contains(">>> ");
+            (
+                format!("pypi:{resolved_name}@{resolved_ver}"),
+                Some(spdx),
+                report,
+                has_c,
+            )
+        }
+        PackageTarget::Npm { package, version } => {
+            let ver_query = version.as_deref().unwrap_or("latest");
+            let encoded_pkg = package.replace('/', "%2F");
+            let mut ver_urls = vec![format!("{NPM_API_BASE}/{package}/{ver_query}")];
+            if encoded_pkg != *package {
+                ver_urls.push(format!("{NPM_API_BASE}/{encoded_pkg}/{ver_query}"));
+            }
+
+            let mut ver_manifest: Option<Value> = None;
+            let mut packument_readme: Option<String> = None;
+            let mut last_status = None;
+
+            for v_url in &ver_urls {
+                let resp = client
+                    .get(v_url)
+                    .header("User-Agent", COLAB_USER_AGENT)
+                    .header("Accept", "application/json")
+                    .send()
+                    .await
+                    .with_context(|| format!("{NPM_REG_HOST} request failed for '{package}'"))?;
+                if resp.status().is_success() {
+                    ver_manifest = Some(resp.json().await?);
+                    break;
+                }
+                last_status = Some(resp.status());
+            }
+
+            if ver_manifest.is_none() {
+                let pack_url = format!("{NPM_API_BASE}/{encoded_pkg}");
+                let p_resp = client
+                    .get(&pack_url)
+                    .header("User-Agent", COLAB_USER_AGENT)
+                    .header("Accept", "application/json")
+                    .send()
+                    .await
+                    .with_context(|| {
+                        format!("{NPM_REG_HOST} packument request failed for '{package}'")
+                    })?;
+                if !p_resp.status().is_success() {
+                    let st = last_status.unwrap_or_else(|| p_resp.status());
+                    bail!("{NPM_REG_HOST} HTTP {st} for npm package '{package}'");
+                }
+                let root: Value = p_resp.json().await?;
+                packument_readme = root
+                    .get("readme")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "ERROR: No README data found!")
+                    .map(str::to_string);
+                let resolved_tag = root
+                    .get("dist-tags")
+                    .and_then(|dt| dt.get(ver_query))
+                    .and_then(Value::as_str)
+                    .unwrap_or(ver_query);
+                ver_manifest = root
+                    .get("versions")
+                    .and_then(|vs| vs.get(resolved_tag))
+                    .cloned();
+                if ver_manifest.is_none() {
+                    bail!(
+                        "{NPM_REG_HOST} version '{ver_query}' not found for npm package '{package}'"
+                    );
+                }
+            }
+
+            let manifest = ver_manifest.unwrap_or(Value::Null);
+            let resolved_name = manifest
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(package);
+            let resolved_ver = manifest
+                .get("version")
+                .and_then(Value::as_str)
+                .or(version.as_deref())
+                .unwrap_or("latest");
+            let desc = manifest
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("(no description)")
+                .trim();
+            let spdx = extract_npm_license(&manifest);
+            ledger.cache_repo_license("npmjs", resolved_name, &spdx);
+            ledger.cache_repo_license("npmjs", &format!("{resolved_name}@{resolved_ver}"), &spdx);
+
+            let node_engine = manifest
+                .pointer("/engines/node")
+                .and_then(Value::as_str)
+                .map(|n| format!(", node: {n}"))
+                .unwrap_or_default();
+            let ts_types = manifest
+                .get("types")
+                .or_else(|| manifest.get("typings"))
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    manifest
+                        .pointer("/exports/./types")
+                        .and_then(Value::as_str)
+                })
+                .map(|t| format!(", types: {t}"))
+                .unwrap_or_default();
+
+            let homepage = manifest
+                .get("homepage")
+                .and_then(Value::as_str)
+                .unwrap_or("n/a");
+            let repo_raw = manifest
+                .get("repository")
+                .and_then(|r| {
+                    r.as_str()
+                        .or_else(|| r.get("url").and_then(Value::as_str))
+                })
+                .unwrap_or("n/a");
+            let repo = repo_raw.strip_prefix("git+").unwrap_or(repo_raw);
+
+            let mut dep_lines = Vec::new();
+            if let Some(deps) = manifest.get("dependencies").and_then(Value::as_object) {
+                for (k, v) in deps.iter().take(30) {
+                    let req = v.as_str().unwrap_or("*");
+                    dep_lines.push(format!("  {k}: {req}"));
+                }
+            }
+            if let Some(peers) = manifest.get("peerDependencies").and_then(Value::as_object) {
+                for (k, v) in peers.iter().take(15) {
+                    let req = v.as_str().unwrap_or("*");
+                    dep_lines.push(format!("  {k}: {req} (peer)"));
+                }
+            }
+            if let Some(opts) = manifest.get("optionalDependencies").and_then(Value::as_object) {
+                for (k, v) in opts.iter().take(10) {
+                    let req = v.as_str().unwrap_or("*");
+                    dep_lines.push(format!("  {k}: {req} (optional)"));
+                }
+            }
+
+            let mut readme_raw = manifest
+                .get("readme")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "ERROR: No README data found!")
+                .map(str::to_string)
+                .or(packument_readme)
+                .unwrap_or_default();
+
+            if readme_raw.is_empty() {
+                let mut candidates = Vec::new();
+                if let Some(rf) = manifest
+                    .get("readmeFilename")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.contains(".."))
+                {
+                    candidates.push(rf.to_string());
+                }
+                if !candidates.iter().any(|c| c == "README.md") {
+                    candidates.push("README.md".to_string());
+                }
+                for fname in candidates {
+                    let cdn_url =
+                        format!("{JSDELIVR_NPM_BASE}/{resolved_name}@{resolved_ver}/{fname}");
+                    if let Ok(c_resp) = client
+                        .get(&cdn_url)
+                        .header("User-Agent", COLAB_USER_AGENT)
+                        .timeout(Duration::from_secs(8))
+                        .send()
+                        .await
+                    {
+                        if c_resp.status().is_success() {
+                            if let Ok(txt) = c_resp.text().await {
+                                if !txt.trim().is_empty() {
+                                    readme_raw = txt;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if readme_raw.is_empty() {
+                let pack_url = format!("{NPM_API_BASE}/{encoded_pkg}");
+                if let Ok(p_resp) = client
+                    .get(&pack_url)
+                    .header("User-Agent", COLAB_USER_AGENT)
+                    .header("Accept", "application/json")
+                    .timeout(Duration::from_secs(8))
+                    .send()
+                    .await
+                {
+                    if p_resp.status().is_success()
+                        && p_resp.content_length().unwrap_or(0) <= 2_500_000
+                    {
+                        if let Ok(p_json) = p_resp.json::<Value>().await {
+                            if let Some(rm) = p_json
+                                .get("readme")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty() && *s != "ERROR: No README data found!")
+                            {
+                                readme_raw = rm.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+
+            let readme_clean = if readme_raw.trim_start().starts_with("<!DOCTYPE")
+                || readme_raw.contains("<html")
+            {
+                strip_html_preserving_code(&readme_raw)
+            } else {
+                readme_raw
+            };
+
+            let summary = format!(
+                "npm Package: {resolved_name} v{resolved_ver} (license: {spdx}{node_engine}{ts_types})\nDescription: {desc}\nRepository: {repo} | Homepage: {homepage}\n\nDependencies:\n{}\n\nREADME:\n{}",
+                if dep_lines.is_empty() {
+                    "  (none)".to_string()
+                } else {
+                    dep_lines.join("\n")
+                },
+                readme_clean
+            );
+            let has_c = readme_clean.contains("```") || !ts_types.is_empty();
+            (
+                format!("npm:{resolved_name}@{resolved_ver}"),
+                Some(spdx),
+                summary,
+                has_c,
+            )
+        }
+    };
+
+    let (truncated, _) = truncate_utf8_bytes(&body, max_bytes);
+    let entry = ledger.record(
+        canonical_key,
+        web_url,
+        title,
+        spdx_opt,
+        has_code,
+        default_score,
+        None,
+    );
+    let formatted_block = format!(
+        "--- BEGIN SOURCE [{} | {} | license: {}] ---\n{}\n--- END SOURCE [{}] ---",
+        entry.id,
+        entry.url,
+        entry.license_label(),
+        truncated,
+        entry.id
+    );
+    let raw_bytes = truncated.len();
+    Ok(FetchedSource {
+        entry,
+        formatted_block,
+        raw_bytes,
+        short_circuited: false,
+    })
+}
 pub async fn fetch_url_target(
     http: &Client,
     raw_url: &str,
@@ -1221,6 +2619,9 @@ pub async fn fetch_url_target(
 ) -> Result<FetchedSource> {
     if let Some(gh) = GitHubTarget::parse(raw_url) {
         return fetch_github_target(http, &gh, ledger, max_bytes, default_score, autonomous).await;
+    }
+    if let Some(pkg) = PackageTarget::parse(raw_url) {
+        return fetch_package_target(http, &pkg, ledger, max_bytes, default_score, autonomous).await;
     }
 
     let parsed =
@@ -1252,7 +2653,7 @@ pub async fn fetch_url_target(
     let client = external_http_client(http);
     let resp = client
         .get(parsed.clone())
-        .header("User-Agent", "colab-cli-rs")
+        .header("User-Agent", COLAB_USER_AGENT)
         .send()
         .await
         .with_context(|| format!("HTTP GET failed for {canonical}"))?;
@@ -1349,13 +2750,13 @@ pub fn web_tool_definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "web_read",
-                "description": "Fetch a public HTTP/HTTPS documentation page or technical article, stripping HTML boilerplate while preserving code blocks.",
+                "description": "Fetch a public HTTP/HTTPS documentation page or package shorthand ('crate:<name>[@ver]', 'docs:<crate>[::Item|/path]', 'pypi:<pkg>[@ver]', 'npm:<pkg>[@ver]'), stripping HTML boilerplate while preserving code blocks and recording SPDX license metadata.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "url": {
                             "type": "string",
-                            "description": "Public HTTP or HTTPS URL to read."
+                            "description": "Public HTTP/HTTPS URL, or package shorthand such as 'crate:tokio', 'docs:tokio::sync::Mutex', 'pypi:fastapi', or 'npm:@types/node'."
                         },
                         "prev_id": {
                             "type": "string",
@@ -1987,5 +3388,252 @@ let s = &#34;ok&#34;; // &amp;lt;stay-escaped&amp;gt; and &#39no-semi</code></pr
         assert!(out.contains("'no-semi"), "unterminated numeric &#39 should decode: {out}");
         assert!(!out.contains("b\">"), "quoted '>' inside attribute must not split tag: {out}");
         assert!(out.contains("Dash \u{2014} clean spacing"), "self-closing <pre/> must not leave pre_depth stuck: {out}");
+    }
+
+    #[test]
+    fn parses_crate_docsrs_and_pypi_shorthands_and_web_urls() {
+        assert_eq!(
+            PackageTarget::parse("@crate:tokio"),
+            Some(PackageTarget::Crate {
+                name: "tokio".into(),
+                version: None,
+            })
+        );
+        assert_eq!(
+            PackageTarget::parse("crate:serde-json@1.0.128"),
+            Some(PackageTarget::Crate {
+                name: "serde-json".into(),
+                version: Some("1.0.128".into()),
+            })
+        );
+        let crates_url = concat!("https", "://", "crates", ".", "io", "/crates/anyhow/1.0.89");
+        assert_eq!(
+            PackageTarget::parse(crates_url),
+            Some(PackageTarget::Crate {
+                name: "anyhow".into(),
+                version: Some("1.0.89".into()),
+            })
+        );
+
+        assert_eq!(
+            PackageTarget::parse("@docs:tokio::sync::Mutex"),
+            Some(PackageTarget::DocsRs {
+                crate_name: "tokio".into(),
+                version: None,
+                item_path: Some("sync/Mutex".into()),
+            })
+        );
+        assert_eq!(
+            PackageTarget::parse("@docs:serde-json@1.0.128::Value"),
+            Some(PackageTarget::DocsRs {
+                crate_name: "serde-json".into(),
+                version: Some("1.0.128".into()),
+                item_path: Some("Value".into()),
+            })
+        );
+        let docs_url = concat!(
+            "https",
+            "://",
+            "docs",
+            ".",
+            "rs",
+            "/reqwest/latest/reqwest/struct.ClientBuilder.html"
+        );
+        assert_eq!(
+            PackageTarget::parse(docs_url),
+            Some(PackageTarget::DocsRs {
+                crate_name: "reqwest".into(),
+                version: None,
+                item_path: Some("struct.ClientBuilder.html".into()),
+            })
+        );
+
+        assert_eq!(
+            PackageTarget::parse("@pypi:fastapi==0.115.0"),
+            Some(PackageTarget::PyPi {
+                package: "fastapi".into(),
+                version: Some("0.115.0".into()),
+            })
+        );
+        let pypi_url = concat!("https", "://", "pypi", ".", "org", "/project/httpx/0.27.2/");
+        assert_eq!(
+            PackageTarget::parse(pypi_url),
+            Some(PackageTarget::PyPi {
+                package: "httpx".into(),
+                version: Some("0.27.2".into()),
+            })
+        );
+
+        assert!(PackageTarget::parse("@crate:../etc/passwd").is_none());
+        assert!(PackageTarget::parse("@docs:tokio/../../secret").is_none());
+        assert!(PackageTarget::parse("@pypi:../../bad").is_none());
+    }
+
+    #[test]
+    fn docsrs_candidates_rustdoc_slicing_and_pypi_license_normalization_work_offline() {
+        let type_cands = build_docsrs_candidate_urls("serde-json", None, Some("Value"));
+        assert!(type_cands[0].ends_with("/serde-json/latest/serde_json/struct.Value.html"));
+        assert!(type_cands[2].ends_with("/serde-json/latest/serde_json/enum.Value.html"));
+
+        let fn_cands = build_docsrs_candidate_urls("tokio", Some("1.40.0"), Some("task/spawn"));
+        assert!(fn_cands[0].ends_with("/tokio/1.40.0/tokio/task/spawn/index.html"));
+        assert!(fn_cands[1].ends_with("/tokio/1.40.0/tokio/task/fn.spawn.html"));
+
+        let rustdoc_html = r#"
+            <html><body>
+            <div class="topbar">Noise Topbar Menu</div>
+            <nav class="sidebar">Sidebar Crate Links</nav>
+            <section id="main-content" class="content">
+                <h1>Struct Error</h1>
+                <pre><code>pub struct Error { }</code></pre>
+            </section>
+            </body></html>
+        "#;
+        let sliced = strip_html_preserving_code(extract_rustdoc_main_section(rustdoc_html));
+        assert!(!sliced.contains("Noise Topbar Menu"));
+        assert!(!sliced.contains("Sidebar Crate Links"));
+        assert!(sliced.contains("## Struct Error"));
+        assert!(sliced.contains("pub struct Error"));
+
+        let pep639 = json!({ "license_expression": "MIT OR Apache-2.0", "license": "ignored" });
+        assert_eq!(extract_pypi_license(&pep639), "MIT OR Apache-2.0");
+
+        let bloated_mit = json!({
+            "license": "MIT License\n\nCopyright (c) 2026 Author\nPermission is hereby granted, free of charge, to any person..."
+        });
+        assert_eq!(extract_pypi_license(&bloated_mit), "MIT");
+
+        let gpl_classifier = json!({
+            "license": "UNKNOWN",
+            "classifiers": ["License :: OSI Approved :: GNU General Public License v3 (GPLv3)"]
+        });
+        assert_eq!(extract_pypi_license(&gpl_classifier), "GPL-3.0");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let http = Client::new();
+            let mut ledger = SourceLedger::default();
+            ledger.record(
+                "crate:tokio",
+                concat!("https", "://", "crates", ".", "io", "/crates/tokio"),
+                "crate:tokio@1.40.0",
+                Some("MIT".into()),
+                true,
+                SCORE_DEAD_END,
+                Some("already checked".into()),
+            );
+            let args = json!({ "url": "crate:tokio" }).to_string();
+            let (out, summary) = execute_web_tool(&http, "web_read", &args, &mut ledger).await;
+            assert!(out.contains("skipped dead-end"));
+            assert!(summary.contains("skipped dead-end"));
+        });
+    }
+
+    #[test]
+    fn parses_npm_scoped_unscoped_urls_and_normalizes_licenses() {
+        assert_eq!(
+            PackageTarget::parse("@npm:zod"),
+            Some(PackageTarget::Npm {
+                package: "zod".into(),
+                version: None,
+            })
+        );
+        assert_eq!(
+            PackageTarget::parse("npm:typescript@5.6.3"),
+            Some(PackageTarget::Npm {
+                package: "typescript".into(),
+                version: Some("5.6.3".into()),
+            })
+        );
+        assert_eq!(
+            PackageTarget::parse("@npm:@types/node"),
+            Some(PackageTarget::Npm {
+                package: "@types/node".into(),
+                version: None,
+            })
+        );
+        assert_eq!(
+            PackageTarget::parse("@npm:@types/node@22.7.5"),
+            Some(PackageTarget::Npm {
+                package: "@types/node".into(),
+                version: Some("22.7.5".into()),
+            })
+        );
+        assert_eq!(
+            PackageTarget::parse("@npm:react@latest"),
+            Some(PackageTarget::Npm {
+                package: "react".into(),
+                version: None,
+            })
+        );
+
+        let npm_web_scoped = concat!(
+            "https",
+            "://",
+            "www",
+            ".",
+            "npmjs",
+            ".",
+            "com",
+            "/package/@tanstack/react-query/v/5.59.0"
+        );
+        assert_eq!(
+            PackageTarget::parse(npm_web_scoped),
+            Some(PackageTarget::Npm {
+                package: "@tanstack/react-query".into(),
+                version: Some("5.59.0".into()),
+            })
+        );
+
+        let npm_reg_encoded = concat!(
+            "https",
+            "://",
+            "registry",
+            ".",
+            "npmjs",
+            ".",
+            "org",
+            "/@types%2Fnode/latest"
+        );
+        assert_eq!(
+            PackageTarget::parse(npm_reg_encoded),
+            Some(PackageTarget::Npm {
+                package: "@types/node".into(),
+                version: None,
+            })
+        );
+
+        let npm_tarball = concat!(
+            "https",
+            "://",
+            "registry",
+            ".",
+            "npmjs",
+            ".",
+            "org",
+            "/zod/-/zod-3.23.8.tgz"
+        );
+        assert!(PackageTarget::parse(npm_tarball).is_none());
+        assert!(PackageTarget::parse("@npm:../etc/passwd").is_none());
+        assert!(PackageTarget::parse("@npm:@../bad/pkg").is_none());
+        assert!(PackageTarget::parse("@npm:@types/../bad").is_none());
+
+        assert_eq!(extract_npm_license(&json!({ "license": "MIT" })), "MIT");
+        assert_eq!(
+            extract_npm_license(&json!({ "license": { "type": "ISC" } })),
+            "ISC"
+        );
+        assert_eq!(
+            extract_npm_license(&json!({
+                "licenses": [{ "type": "MIT" }, { "type": "Apache-2.0" }]
+            })),
+            "MIT OR Apache-2.0"
+        );
+        assert!(requires_license_notice(Some("UNLICENSED")));
+        assert!(requires_license_notice(Some("SEE LICENSE IN LICENSE.md")));
+        assert!(!requires_license_notice(Some("MIT")));
     }
 }

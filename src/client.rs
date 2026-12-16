@@ -1155,3 +1155,92 @@ mod allocation_tests {
         assert!(format!("{error:#}").contains("unknown allocation outcome"));
     }
 }
+
+pub fn filter_untracked_assignments<'a, I>(
+    assignments: &'a [ListedAssignment],
+    tracked_endpoints: I,
+) -> Vec<&'a ListedAssignment>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let tracked: std::collections::HashSet<&str> = tracked_endpoints.into_iter().collect();
+    assignments
+        .iter()
+        .filter(|a| !a.endpoint.is_empty() && !tracked.contains(a.endpoint.as_str()))
+        .collect()
+}
+
+pub fn resolve_untracked_assignment_query<'a>(
+    assignments: &'a [ListedAssignment],
+    query: &str,
+) -> std::result::Result<Option<&'a ListedAssignment>, Vec<&'a str>> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(None);
+    }
+    if let Some(exact) = assignments.iter().find(|a| a.endpoint == q) {
+        return Ok(Some(exact));
+    }
+    if q.len() < 3 {
+        return Ok(None);
+    }
+    let q_lower = q.to_ascii_lowercase();
+    let prefix_hits: Vec<&'a ListedAssignment> = assignments
+        .iter()
+        .filter(|a| a.endpoint.to_ascii_lowercase().starts_with(&q_lower))
+        .collect();
+    match prefix_hits.len() {
+        0 => Ok(None),
+        1 => Ok(Some(prefix_hits[0])),
+        _ => Err(prefix_hits.into_iter().map(|a| a.endpoint.as_str()).collect()),
+    }
+}
+
+#[cfg(test)]
+mod untracked_stop_tests {
+    use super::*;
+
+    fn sample_assignment(ep: &str, acc: &str) -> ListedAssignment {
+        ListedAssignment {
+            accelerator: acc.to_string(),
+            endpoint: ep.to_string(),
+            variant_name: "GPU".to_string(),
+            machine_shape_name: "HIGH_RAM".to_string(),
+            runtime_proxy_info: RuntimeProxyInfo {
+                token: String::new(),
+                token_expires_in_seconds: 3600,
+                url: String::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn filters_untracked_and_resolves_exact_or_unique_prefix_endpoints() {
+        let list = vec![
+            sample_assignment("gpu-l4-s-tracked111", "L4"),
+            sample_assignment("gpu-t4-hm-use1c0-1fraufnx5qq5", "T4"),
+            sample_assignment("gpu-a100-s-use1c0-9zzzzzzzz", "A100"),
+        ];
+
+        let untracked = filter_untracked_assignments(&list, ["gpu-l4-s-tracked111"]);
+        assert_eq!(untracked.len(), 2);
+        assert_eq!(untracked[0].endpoint, "gpu-t4-hm-use1c0-1fraufnx5qq5");
+
+        assert_eq!(
+            resolve_untracked_assignment_query(&list, "gpu-t4-hm-use1c0-1fraufnx5qq5")
+                .unwrap()
+                .unwrap()
+                .accelerator,
+            "T4"
+        );
+        assert_eq!(
+            resolve_untracked_assignment_query(&list, "gpu-t4")
+                .unwrap()
+                .unwrap()
+                .endpoint,
+            "gpu-t4-hm-use1c0-1fraufnx5qq5"
+        );
+        assert!(resolve_untracked_assignment_query(&list, "gp").unwrap().is_none());
+        assert!(resolve_untracked_assignment_query(&list, "gpu-").is_err());
+    }
+}

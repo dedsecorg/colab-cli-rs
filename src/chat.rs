@@ -314,10 +314,7 @@ const RETAINED_LEDGER_BEGIN: &str = "--- BEGIN RETAINED SOURCE LEDGER ---\n";
 const RETAINED_LEDGER_END: &str = "\n--- END RETAINED SOURCE LEDGER ---\n\n";
 
 fn is_remote_mention_target(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    lower.starts_with("gh:")
-        || lower.starts_with(concat!("https", "://"))
-        || lower.starts_with(concat!("http", "://"))
+    crate::browse::is_remote_mention_prefix(raw)
 }
 
 fn extract_remote_mention_targets(prompt: &str) -> Vec<String> {
@@ -700,6 +697,31 @@ impl Completer for ChatHelper {
                 );
             let typed = &slice[at_idx + 1..];
             if valid_boundary && !typed.contains([' ', '\t', '\n']) {
+                const REMOTE_AT_PREFIXES: [&str; 6] = [
+                    "crate:",
+                    "docs:",
+                    "gh:",
+                    concat!("https", "://"),
+                    "npm:",
+                    "pypi:",
+                ];
+                let typed_lower = typed.to_ascii_lowercase();
+                let remote_candidates: Vec<Pair> = REMOTE_AT_PREFIXES
+                    .iter()
+                    .filter(|p| p.starts_with(&typed_lower) && typed_lower.as_str() != **p)
+                    .map(|p| {
+                        let token = format!("@{p}");
+                        Pair {
+                            display: token.clone(),
+                            replacement: token,
+                        }
+                    })
+                    .collect();
+
+                if typed.contains(':') {
+                    return Ok((at_idx, remote_candidates));
+                }
+
                 let normalized = typed.replace('\\', "/");
                 let (dir_prefix, file_prefix) = match normalized.rfind('/') {
                     Some(slash) => (&normalized[..=slash], &normalized[slash + 1..]),
@@ -717,7 +739,7 @@ impl Completer for ChatHelper {
                     }
                 };
 
-                let mut candidates = Vec::new();
+                let mut candidates = remote_candidates;
                 if let Ok(entries) = fs::read_dir(&search_dir) {
                     for entry in entries.flatten() {
                         let name = entry.file_name().to_string_lossy().to_string();
@@ -2484,7 +2506,7 @@ pub async fn run_chat(
     eprintln!(
         "[colab] Interactive LLM Chat (100% in-RAM history | thinking: {} | web: {}).\n\
          [colab] Context:  Max window: {} | Pinned prefix dir: {}\n\
-         [colab] Mentions: Type @file, @folder, @gh:owner/repo[/path#L1-L50], or @http(s) URL\n\
+         [colab] Mentions: Type @file, @folder, @gh:owner/repo, @crate:name, @docs:crate[::Item], @pypi:pkg, @npm:pkg, or @http(s)\n\
          [colab] Keys:     Enter=send | Shift+Enter / Alt+Enter / Ctrl+J / '\\'=newline | Ctrl+V=smart multi-line paste\n\
          [colab]           Alt+S=save transcript | Ctrl+A=copy draft | 2x Ctrl+A=copy all | Alt+C=copy code/reply | Ctrl+Shift+Del=clear | 2x Ctrl+C=exit\n\
          [colab] Commands: /ctx, /web [on|off] [--save], /sources, /note <S#> <0-3> [note], /think [on|hide|off] [--save], /history [n|all], /transcript [name], /resume [name], /endpoint [host:port], /retry, /save [--full] <path>, /pinned, /copy, /paste, /attach, /system, /clear, /exit\n",
@@ -3397,7 +3419,7 @@ async fn stream_completion(
         {
             if let Some(orig) = last_user.get("content").and_then(Value::as_str) {
                 let hinted = format!(
-                    "{orig}\n\n[Browser tools active (gh_view, web_read, web_search): call tools ONLY when the prompt references external repos/URLs or requires verifying unfamiliar APIs — answer self-contained coding tasks directly without extra lookups. When reading files, prefer wider line spans (e.g. 120-250 lines) over many tiny slices. Cite [S#] + SPDX license when using fetched sources, and optionally tag salience inline as [S1: 3 | key note] or [S2: 0 | unused].]"
+                    "{orig}\n\n[Browser tools active (gh_view, web_read, web_search): call tools ONLY when the prompt references external repos/packages/URLs (web_read also accepts crate:<name>, docs:<crate>[::Item], pypi:<pkg>, and npm:<pkg>) or requires verifying unfamiliar APIs — answer self-contained coding tasks directly without extra lookups. When reading files, prefer wider line spans (e.g. 120-250 lines) over many tiny slices. Cite [S#] + SPDX license when using fetched sources, and optionally tag salience inline as [S1: 3 | key note] or [S2: 0 | unused].]"
                 );
                 last_user["content"] = Value::String(hinted);
             }
@@ -3952,8 +3974,30 @@ mod tests {
         assert_eq!(at_pos, 8);
         assert!(root_hits.iter().any(|p| p.replacement == "@src/"));
         assert!(root_hits.iter().any(|p| p.replacement == "@Cargo.toml"));
+        assert!(root_hits.iter().any(|p| p.replacement == "@gh:"));
+        assert!(root_hits.iter().any(|p| p.replacement == "@crate:"));
+        assert!(root_hits.iter().any(|p| p.replacement == "@docs:"));
+        assert!(root_hits.iter().any(|p| p.replacement == "@npm:"));
+        assert!(root_hits.iter().any(|p| p.replacement == "@pypi:"));
+        assert!(root_hits.iter().any(|p| p.replacement == concat!("@https", "://")));
+
+        let np_line = "Inspect @np";
+        let (np_pos, np_hits) = helper.complete(np_line, np_line.len(), &ctx).unwrap();
+        assert_eq!(np_pos, 8);
+        assert_eq!(np_hits.len(), 1);
+        assert_eq!(np_hits[0].replacement, "@npm:");
         assert!(!root_hits.iter().any(|p| p.replacement.contains("target")));
         assert!(!root_hits.iter().any(|p| p.replacement.contains("Cargo.lock")));
+
+        let cr_line = "Inspect @cr";
+        let (cr_pos, cr_hits) = helper.complete(cr_line, cr_line.len(), &ctx).unwrap();
+        assert_eq!(cr_pos, 8);
+        assert_eq!(cr_hits.len(), 1);
+        assert_eq!(cr_hits[0].replacement, "@crate:");
+
+        let colon_line = "Inspect @gh:dedsec";
+        let (_, colon_hits) = helper.complete(colon_line, colon_line.len(), &ctx).unwrap();
+        assert!(colon_hits.is_empty());
     }
 
     #[test]
@@ -4331,5 +4375,21 @@ mod tests {
         });
         let (evicted, est_tok, _) = auto_trim_history_for_budget(&mut heavy_hist, 32_768, -1, &mut stats);
         assert!(evicted.is_empty(), "19k tokens on a 32k window must not auto-trim (est={est_tok})");
+    }
+
+    #[test]
+    fn package_mentions_extract_cleanly_and_skip_local_filesystem() {
+        let prompt = "Compare @crate:tokio@1.40.0, @docs:anyhow::Error, @pypi:fastapi==0.115.0, @npm:zod@3.23.8, and @npm:@types/node@22.7.5.";
+        let targets = extract_remote_mention_targets(prompt);
+        assert_eq!(targets.len(), 5);
+        assert!(targets.contains(&"crate:tokio@1.40.0".to_string()));
+        assert!(targets.contains(&"docs:anyhow::Error".to_string()));
+        assert!(targets.contains(&"pypi:fastapi==0.115.0".to_string()));
+        assert!(targets.contains(&"npm:zod@3.23.8".to_string()));
+        assert!(targets.contains(&"npm:@types/node@22.7.5".to_string()));
+
+        let dir = tempdir().unwrap();
+        let (_local, count, _bytes) = expand_at_mentions(prompt, dir.path(), 16 * 1024);
+        assert_eq!(count, 0);
     }
 }
