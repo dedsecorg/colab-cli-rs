@@ -279,18 +279,29 @@ pub async fn run_proxy_bridge(ws_url: &str, pubkey: &str) -> i32 {
         HeaderValue::from_static(COLAB_CLIENT_AGENT),
     );
 
-    let mut ws_stream = match connect_async(req).await {
-        Ok((stream, _)) => stream,
-        Err(WsError::Http(resp)) => {
+    let mut ws_stream = match tokio::time::timeout(
+        std::time::Duration::from_secs(25),
+        connect_async(req),
+    )
+    .await
+    {
+        Ok(Ok((stream, _))) => stream,
+        Ok(Err(WsError::Http(resp))) => {
             let status = Some(resp.status().as_u16());
             let body = resp.body().as_deref().unwrap_or(&[]);
             let msg = explain_handshake_failure(status, body);
             eprintln!("[colab] {msg}");
             return 1;
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             eprintln!(
                 "[colab] WebSocket connection failed: {e}. Check your network and `colab status`."
+            );
+            return 1;
+        }
+        Err(_) => {
+            eprintln!(
+                "[colab] WebSocket SSH handshake timed out after 25s. Check your network and `colab status`."
             );
             return 1;
         }

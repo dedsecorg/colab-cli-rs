@@ -138,7 +138,7 @@ enum PadAction {
     /// Run a throttled build/test command inside /content/scratch/work
     #[command(trailing_var_arg = true)]
     Run {
-        /// Cross-compile for Windows x86_64 using zig-cc / x86_64-pc-windows-gnu
+        /// Cross-compile for Windows (host x86_64 or ARM64; override via COLAB_PAD_WIN_ARCH=x64|arm64) using zig-cc
         #[arg(long = "win")]
         windows_target: bool,
         /// Automatically pull clean sources & release binaries to .colab/pad on exit 0
@@ -181,7 +181,7 @@ enum DevAction {
         /// Emit machine-readable JSON output for coding agents and scripts
         #[arg(long)]
         json: bool,
-        /// Cross-compile for Windows x86_64 using zig-cc-win / zig-cxx-win / x86_64-pc-windows-gnu
+        /// Cross-compile for Windows (host x86_64 or ARM64; override via COLAB_PAD_WIN_ARCH=x64|arm64) using zig-cc-win / zig-cxx-win
         #[arg(long = "win")]
         windows_target: bool,
         /// Automatically pull clean sources & built Windows .exe/.dll artifacts to .colab/pad on exit 0
@@ -620,38 +620,39 @@ impl AppContext {
     async fn sync_sessions(
         &self,
     ) -> Result<(HashMap<String, SessionState>, Vec<client::ListedAssignment>)> {
-        let mut local = self.store.list();
+        let initial_local = self.store.list();
         let client = self.client().await?;
         let assignments = client.list_assignments(Some(&self.settings_store)).await?;
 
-        if local.is_empty() {
-            return Ok((local, assignments));
+        if initial_local.is_empty() && self.store.list().is_empty() {
+            return Ok((HashMap::new(), assignments));
         }
 
-        let by_ep: HashMap<&str, &client::ListedAssignment> = assignments
+        let remote_by_ep: HashMap<&str, (String, String, chrono::DateTime<Utc>)> = assignments
             .iter()
-            .map(|a| (a.endpoint.as_str(), a))
+            .map(|a| {
+                (
+                    a.endpoint.as_str(),
+                    (
+                        a.runtime_proxy_info.token.clone(),
+                        a.runtime_proxy_info.url.clone(),
+                        a.runtime_proxy_info.expires_at(),
+                    ),
+                )
+            })
             .collect();
 
-        let mut pruned = 0;
-        let names: Vec<String> = local.keys().cloned().collect();
-        for name in names {
-            if let Some(s) = local.get_mut(&name) {
-                if let Some(remote) = by_ep.get(s.endpoint.as_str()) {
-                    s.token = remote.runtime_proxy_info.token.clone();
-                    s.url = remote.runtime_proxy_info.url.clone();
-                    s.token_expires_at = Some(remote.runtime_proxy_info.expires_at());
-                    let _ = self.store.add(s);
-                } else {
-                    self.prune_session(&name);
-                    local.remove(&name);
-                    pruned += 1;
-                }
-            }
+        let (local, pruned_names) = self.store.reconcile_assignments(&remote_by_ep)?;
+        for name in &pruned_names {
+            self.history
+                .log_event(name, "session_terminated", json!({ "reason": "pruned" }));
         }
 
-        if pruned > 0 {
-            eprintln!("[colab] Pruned {pruned} stale local session(s).");
+        if !pruned_names.is_empty() {
+            eprintln!(
+                "[colab] Pruned {} stale local session(s).",
+                pruned_names.len()
+            );
         }
         Ok((local, assignments))
     }
@@ -703,10 +704,13 @@ impl AppContext {
                 let client = self.client().await?;
                 let assignments = client.list_assignments(Some(&self.settings_store)).await?;
                 if let Some(found) = assignments.iter().find(|a| a.endpoint == s.endpoint) {
-                    s.token = found.runtime_proxy_info.token.clone();
-                    s.url = found.runtime_proxy_info.url.clone();
-                    s.token_expires_at = Some(found.runtime_proxy_info.expires_at());
-                    self.store.add(s)?;
+                    s_opt = self.store.refresh_session_credentials(
+                        name,
+                        &found.endpoint,
+                        found.runtime_proxy_info.token.clone(),
+                        found.runtime_proxy_info.url.clone(),
+                        found.runtime_proxy_info.expires_at(),
+                    )?;
                 } else {
                     self.prune_session(name);
                     s_opt = None;

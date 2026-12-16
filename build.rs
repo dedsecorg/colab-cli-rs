@@ -7,6 +7,7 @@ fn main() {
     {
         let mut res = winresource::WindowsResource::new();
         res.set("ProductName", "Colab CLI");
+        res.set("InternalName", "colab");
         res.set("CompanyName", "dedsecorg");
         res.set("FileDescription", "Native Windows Google Colab CLI in Rust");
         res.set("OriginalFilename", "colab.exe");

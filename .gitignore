@@ -2,7 +2,11 @@
 /dist/
 /gpu-blitz-out/
 /colab-windows-x86_64-*.zip
+/colab-windows-arm64-*.zip
+/colab.exe
 /colab.exe.sha256
+/colab-arm64.exe
+/colab-arm64.exe.sha256
 /Rust Google Colab CLI.txt
 
 # Local credentials, Colab state, and scratch output

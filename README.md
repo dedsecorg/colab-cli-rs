@@ -122,7 +122,7 @@ colab chat -p "Review error handling in @src/ssh.rs and suggest improvements"
 ```
 
 #### Context Pinning & Inline @ Mentions
-- **Inline @file & @folder Mentions (Tab Autocomplete):** Reference local files or directories anywhere in a message (e.g., Compare @src/client.rs with @src/runtime.rs or Summarize @src/). Press Tab after @ to autocomplete paths. Directory expansion automatically skips .git, target, node_modules, lockfiles, symlinks, and binary files while enforcing a per-turn byte cap (--max-attach-bytes, default 32768).
+- **Inline @file & @folder Mentions (Tab Autocomplete):** Reference local files or directories anywhere in a message (e.g., Compare @src/client.rs with @src/runtime.rs or Summarize @src/). Press Tab after @ to autocomplete paths. Directory expansion automatically skips .git, target, node_modules, lockfiles, symlinks, and binary files while enforcing a per-turn byte cap (--max-attach-bytes, default 65536).
 - **Pinned KV-Prefix Directory (.colab/context or --preset-dir <DIR>):** If .colab/context exists in your workspace (up to 16 KiB of UTF-8 reference files), colab chat loads its files in deterministic sorted order at token 0 of the system message so prefix-caching servers (cache_prompt: true) reuse precomputed GPU KV tensors across turns with zero re-prefill latency. Pass --no-preset to disable.
 
 #### Keyboard Shortcuts & Slash Commands

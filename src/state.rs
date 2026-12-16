@@ -293,13 +293,33 @@ impl LockedFile {
             return Err(e.into());
         }
 
-        let persist_res = tmp.persist(&self.path);
+        let mut cur_tmp = tmp;
+        let persist_res = 'retry: {
+            let mut attempt_err = None;
+            for delay_ms in [15u64, 40, 0] {
+                match cur_tmp.persist(&self.path) {
+                    Ok(file) => break 'retry Ok(file),
+                    Err(e)
+                        if delay_ms > 0
+                            && e.error.kind() == std::io::ErrorKind::PermissionDenied =>
+                    {
+                        cur_tmp = e.file;
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    }
+                    Err(e) => {
+                        attempt_err = Some(e.error);
+                        break;
+                    }
+                }
+            }
+            Err(attempt_err.unwrap_or_else(|| std::io::Error::other("persist failed")))
+        };
         let _ = lock_file.unlock();
-        persist_res.map(|_| ()).map_err(|e| {
+        persist_res.map(|_| ()).map_err(|err| {
             anyhow::anyhow!(
                 "Failed atomically persisting '{}': {}",
                 self.path.display(),
-                e.error
+                err
             )
         })
     }
@@ -376,6 +396,61 @@ impl StateStore {
             }
             Ok(serde_json::to_string_pretty(&map)?)
         });
+    }
+
+    pub fn reconcile_assignments(
+        &self,
+        remote_by_endpoint: &HashMap<&str, (String, String, DateTime<Utc>)>,
+    ) -> Result<(HashMap<String, SessionState>, Vec<String>)> {
+        let mut snapshot = HashMap::new();
+        let mut pruned = Vec::new();
+        self.inner.update_locked(|raw| {
+            let mut map: HashMap<String, SessionState> = self.inner.parse_or_backup_corrupt(raw);
+            let names: Vec<String> = map.keys().cloned().collect();
+            for name in names {
+                let keep = map
+                    .get(&name)
+                    .and_then(|s| remote_by_endpoint.get(s.endpoint.as_str()))
+                    .cloned();
+                if let Some((token, url, expires_at)) = keep {
+                    if let Some(entry) = map.get_mut(&name) {
+                        entry.token = token;
+                        entry.url = url;
+                        entry.token_expires_at = Some(expires_at);
+                    }
+                } else {
+                    map.remove(&name);
+                    pruned.push(name);
+                }
+            }
+            snapshot = map.clone();
+            Ok(serde_json::to_string_pretty(&map)?)
+        })?;
+        Ok((snapshot, pruned))
+    }
+
+    pub fn refresh_session_credentials(
+        &self,
+        name: &str,
+        expected_endpoint: &str,
+        token: String,
+        url: String,
+        expires_at: DateTime<Utc>,
+    ) -> Result<Option<SessionState>> {
+        let mut updated = None;
+        self.inner.update_locked(|raw| {
+            let mut map: HashMap<String, SessionState> = self.inner.parse_or_backup_corrupt(raw);
+            if let Some(entry) = map.get_mut(name) {
+                if entry.endpoint == expected_endpoint {
+                    entry.token = token;
+                    entry.url = url;
+                    entry.token_expires_at = Some(expires_at);
+                    updated = Some(entry.clone());
+                }
+            }
+            Ok(serde_json::to_string_pretty(&map)?)
+        })?;
+        Ok(updated)
     }
 }
 
@@ -486,8 +561,9 @@ impl HistoryLogger {
             Value::String(event_type.to_string()),
         );
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-            if let Ok(line) = serde_json::to_string(&Value::Object(obj)) {
-                let _ = writeln!(f, "{line}");
+            if let Ok(mut line) = serde_json::to_string(&Value::Object(obj)) {
+                line.push('\n');
+                let _ = f.write_all(line.as_bytes());
             }
         }
     }
@@ -589,5 +665,58 @@ mod tests {
         assert!(store.try_acquire_update_lock().is_none());
         drop(guard1);
         assert!(store.try_acquire_update_lock().is_some());
+
+        let state_path = dir.path().join("sessions.json");
+        let state_store = StateStore::new(Some(&state_path)).unwrap();
+        let exp = Utc::now() + chrono::Duration::hours(1);
+        state_store
+            .add(&SessionState {
+                name: "live".to_string(),
+                token: "old_tok".to_string(),
+                url: "https://old.example".to_string(),
+                endpoint: "ep-live".to_string(),
+                token_expires_at: None,
+                variant: "GPU".to_string(),
+                accelerator: "L4".to_string(),
+                machine_shape: "STANDARD".to_string(),
+                kernel_id: Some("kid-concurrent".to_string()),
+                session_id: Some("sid-1".to_string()),
+                last_execution: None,
+                running: Some("exec".to_string()),
+            })
+            .unwrap();
+        state_store
+            .add(&SessionState {
+                name: "stale".to_string(),
+                token: "t".to_string(),
+                url: "https://stale.example".to_string(),
+                endpoint: "ep-gone".to_string(),
+                token_expires_at: None,
+                variant: "DEFAULT".to_string(),
+                accelerator: "NONE".to_string(),
+                machine_shape: "STANDARD".to_string(),
+                kernel_id: None,
+                session_id: None,
+                last_execution: None,
+                running: None,
+            })
+            .unwrap();
+
+        let mut remote_map = HashMap::new();
+        remote_map.insert(
+            "ep-live",
+            (
+                "new_tok".to_string(),
+                "https://new.example".to_string(),
+                exp,
+            ),
+        );
+        let (reconciled, pruned) = state_store.reconcile_assignments(&remote_map).unwrap();
+        assert_eq!(pruned, vec!["stale".to_string()]);
+        let live = reconciled.get("live").unwrap();
+        assert_eq!(live.token, "new_tok");
+        assert_eq!(live.url, "https://new.example");
+        assert_eq!(live.kernel_id.as_deref(), Some("kid-concurrent"));
+        assert_eq!(live.running.as_deref(), Some("exec"));
     }
 }

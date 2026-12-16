@@ -217,8 +217,9 @@ impl ColabRuntime {
             HeaderValue::from_str(&self.token)?,
         );
 
-        let (mut ws, _) = connect_async(req)
+        let (mut ws, _) = tokio::time::timeout(Duration::from_secs(25), connect_async(req))
             .await
+            .context("Timed out connecting to Jupyter kernel WebSocket (25s)")?
             .context("Failed connecting to Jupyter kernel WebSocket")?;
 
         let (msg_id, exec_msg) = self.make_jupyter_msg(

@@ -1739,7 +1739,7 @@ pub fn generate_remote_pad_ctl_script() -> String {
     let uv_install = concat!("https", "://", "astral", ".", "sh", "/uv/install.sh");
 
     let tpl = r#"#!/usr/bin/env bash
-# pad-ctl-v7
+# pad-ctl-v8
 set -euo pipefail
 
 PAD_ROOT="/content/scratch"
@@ -1945,11 +1945,16 @@ drop_exact = {
 drop_libs = {"gcc", "msvcrt", "mingwex", "mingw32", ":libpthread.a"}
 cxx_libs = {"stdc++", "c++", "c++abi"}
 
+zig_win_target = (
+    "aarch64-windows-gnu"
+    if prog.startswith("aarch64-w64-mingw32-")
+    else os.environ.get("COLAB_PAD_ZIG_WIN_TARGET", "x86_64-windows-gnu")
+)
 cmd = [
     "/content/scratch/.toolchains/bin/zig",
     "cc",
     "-target",
-    "x86_64-windows-gnu",
+    zig_win_target,
 ]
 if not is_no_link:
     cmd.append("-L/content/scratch/.toolchains/winlib")
@@ -2026,6 +2031,10 @@ ZCWEOF
   ln -sf "$PAD_BIN/zig-cxx-win" "$PAD_BIN/x86_64-w64-mingw32-g++"
   ln -sf "$PAD_BIN/zig-ar" "$PAD_BIN/x86_64-w64-mingw32-ar"
   ln -sf "$PAD_BIN/zig-ranlib" "$PAD_BIN/x86_64-w64-mingw32-ranlib"
+  ln -sf "$PAD_BIN/zig-cc-win" "$PAD_BIN/aarch64-w64-mingw32-gcc"
+  ln -sf "$PAD_BIN/zig-cxx-win" "$PAD_BIN/aarch64-w64-mingw32-g++"
+  ln -sf "$PAD_BIN/zig-ar" "$PAD_BIN/aarch64-w64-mingw32-ar"
+  ln -sf "$PAD_BIN/zig-ranlib" "$PAD_BIN/aarch64-w64-mingw32-ranlib"
   chmod +x "$PAD_BIN/zig-cxx-win"
 }
 
@@ -2045,6 +2054,7 @@ install_rust() {
   fi
   if [ "$add_win" -eq 1 ]; then
     "$CARGO_HOME/bin/rustup" target add x86_64-pc-windows-gnu
+    "$CARGO_HOME/bin/rustup" target add aarch64-pc-windows-gnullvm >/dev/null 2>&1 || true
   fi
   if [ ! -x "$CARGO_HOME/bin/cargo-binstall" ]; then
     local tmp
@@ -2322,7 +2332,7 @@ pub fn build_autowarm_shell_cmd() -> String {
 
 pub async fn ensure_ctl_script(transport: &PadTransport) -> Result<()> {
     let check = format!(
-        "if grep -q '# pad-ctl-v7' {REMOTE_PAD_SCRIPT} 2>/dev/null; then exit 0; fi; \
+        "if grep -q '# pad-ctl-v8' {REMOTE_PAD_SCRIPT} 2>/dev/null; then exit 0; fi; \
          mkdir -p {REMOTE_PAD_TC} {REMOTE_PAD_WORK} && cat > {REMOTE_PAD_SCRIPT} && chmod +x {REMOTE_PAD_SCRIPT}"
     );
     let script = generate_remote_pad_ctl_script();
@@ -2372,10 +2382,44 @@ pub async fn trigger_autowarm(transport: &PadTransport) -> Result<()> {
     Ok(())
 }
 
+pub fn resolve_pad_windows_arch_from(env_override: Option<&str>, host_arch: &str) -> &'static str {
+    if let Some(raw) = env_override {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "arm64" | "aarch64" => return "aarch64",
+            "x64" | "x86_64" | "amd64" => return "x86_64",
+            _ => {}
+        }
+    }
+    if host_arch.eq_ignore_ascii_case("aarch64") {
+        "aarch64"
+    } else {
+        "x86_64"
+    }
+}
+
+pub fn resolve_pad_windows_arch() -> &'static str {
+    let env_val = std::env::var("COLAB_PAD_WIN_ARCH").ok();
+    resolve_pad_windows_arch_from(env_val.as_deref(), std::env::consts::ARCH)
+}
+
 pub fn build_pad_run_shell_cmd(
     user_cmd: &str,
     rel_workdir: Option<&str>,
     windows_target: bool,
+) -> Result<String> {
+    build_pad_run_shell_cmd_for_arch(
+        user_cmd,
+        rel_workdir,
+        windows_target,
+        resolve_pad_windows_arch(),
+    )
+}
+
+pub fn build_pad_run_shell_cmd_for_arch(
+    user_cmd: &str,
+    rel_workdir: Option<&str>,
+    windows_target: bool,
+    win_arch: &str,
 ) -> Result<String> {
     let sub = match rel_workdir {
         Some(r) => validate_safe_rel_path(r)?,
@@ -2388,7 +2432,26 @@ pub fn build_pad_run_shell_cmd(
     };
     let q_dir = shell_single_quote(&target_dir);
 
-    let win_exports = if windows_target {
+    let win_exports = if !windows_target {
+        ""
+    } else if win_arch.eq_ignore_ascii_case("aarch64") {
+        "/bin/bash /content/scratch/.toolchains/pad-ctl.sh win-shims >/dev/null 2>&1 || true; \
+         if [ -x /content/scratch/.toolchains/cargo/bin/rustup ]; then \
+           /content/scratch/.toolchains/cargo/bin/rustup target add aarch64-pc-windows-gnullvm >/dev/null 2>&1 || true; \
+         fi; \
+         export CARGO_BUILD_TARGET='aarch64-pc-windows-gnullvm' \
+         CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER='/content/scratch/.toolchains/bin/zig-cc-win' \
+         CC_aarch64_pc_windows_gnullvm='/content/scratch/.toolchains/bin/zig-cc-win' \
+         CXX_aarch64_pc_windows_gnullvm='/content/scratch/.toolchains/bin/zig-cxx-win' \
+         AR_aarch64_pc_windows_gnullvm='/content/scratch/.toolchains/bin/zig-ar' \
+         RANLIB_aarch64_pc_windows_gnullvm='/content/scratch/.toolchains/bin/zig-ranlib' \
+         WIN_CC='/content/scratch/.toolchains/bin/zig-cc-win' \
+         WIN_CXX='/content/scratch/.toolchains/bin/zig-cxx-win' \
+         WIN_AR='/content/scratch/.toolchains/bin/zig-ar' \
+         WIN_RANLIB='/content/scratch/.toolchains/bin/zig-ranlib' \
+         COLAB_PAD_ZIG_WIN_TARGET='aarch64-windows-gnu' \
+         COLAB_PAD_ZIG_TARGET='aarch64-windows'; "
+    } else {
         "/bin/bash /content/scratch/.toolchains/pad-ctl.sh win-shims >/dev/null 2>&1 || true; \
          if [ -x /content/scratch/.toolchains/cargo/bin/rustup ]; then \
            /content/scratch/.toolchains/cargo/bin/rustup target add x86_64-pc-windows-gnu >/dev/null 2>&1 || true; \
@@ -2403,9 +2466,8 @@ pub fn build_pad_run_shell_cmd(
          WIN_CXX='/content/scratch/.toolchains/bin/zig-cxx-win' \
          WIN_AR='/content/scratch/.toolchains/bin/zig-ar' \
          WIN_RANLIB='/content/scratch/.toolchains/bin/zig-ranlib' \
+         COLAB_PAD_ZIG_WIN_TARGET='x86_64-windows-gnu' \
          COLAB_PAD_ZIG_TARGET='x86_64-windows'; "
-    } else {
-        ""
     };
 
     Ok(format!(
@@ -2680,6 +2742,8 @@ else:
                     "debug",
                     "x86_64-pc-windows-gnu/release",
                     "x86_64-pc-windows-gnu/debug",
+                    "aarch64-pc-windows-gnullvm/release",
+                    "aarch64-pc-windows-gnullvm/debug",
                 ):
                     rdir = os.path.join(troot, rdir_rel)
                     if not os.path.isdir(rdir):
@@ -2938,7 +3002,7 @@ pub fn pad_tool_definitions() -> Value {
                         },
                         "windows_target": {
                             "type": "boolean",
-                            "description": "Set true when cross-compiling Rust/C/C++ to a Windows x86_64 .exe or .dll (auto-configures x86_64-pc-windows-gnu + zig-cc-win / zig-cxx-win + WIN_CC / WIN_CXX)."
+                            "description": "Set true when cross-compiling Rust/C/C++ to a native Windows .exe or .dll matching the host architecture (x86_64-pc-windows-gnu or aarch64-pc-windows-gnullvm via zig-cc-win / zig-cxx-win, overridable via COLAB_PAD_WIN_ARCH=x64|arm64)."
                         },
                         "timeout_secs": {
                             "type": "integer",
@@ -4170,10 +4234,28 @@ mod tests {
             }
         );
 
-        let shell = build_pad_run_shell_cmd("cargo build --release", Some("demo"), true).unwrap();
+        let shell =
+            build_pad_run_shell_cmd_for_arch("cargo build --release", Some("demo"), true, "x86_64")
+                .unwrap();
         assert!(shell.contains("CARGO_BUILD_TARGET='x86_64-pc-windows-gnu'"));
         assert!(shell.contains("nice -n 10"));
         assert!(shell.contains("flock -s /content/scratch/.toolchains/.lock"));
+
+        let arm_shell = build_pad_run_shell_cmd_for_arch(
+            "cargo build --release",
+            Some("demo"),
+            true,
+            "aarch64",
+        )
+        .unwrap();
+        assert!(arm_shell.contains("CARGO_BUILD_TARGET='aarch64-pc-windows-gnullvm'"));
+        assert!(arm_shell.contains("COLAB_PAD_ZIG_WIN_TARGET='aarch64-windows-gnu'"));
+        assert_eq!(
+            resolve_pad_windows_arch_from(Some("arm64"), "x86_64"),
+            "aarch64"
+        );
+        assert_eq!(resolve_pad_windows_arch_from(None, "aarch64"), "aarch64");
+        assert_eq!(resolve_pad_windows_arch_from(None, "x86_64"), "x86_64");
 
         let cuda_init = build_pad_init_shell_cmd(PadTemplate::Cuda, Some("ktest")).unwrap();
         assert!(cuda_init.contains("kernel.cu"));
@@ -4185,7 +4267,7 @@ mod tests {
         assert!(!ctl.contains("__ZIG_IDX__"));
         assert!(ctl.contains("cargo-binstall"));
         assert!(ctl.contains("zig-cc-win"));
-        assert!(ctl.contains("# pad-ctl-v7"));
+        assert!(ctl.contains("# pad-ctl-v8"));
         assert!(ctl.contains(":libsynchronization.a"));
     }
 
@@ -4341,14 +4423,17 @@ mod tests {
     #[test]
     fn ffi_win_shims_keepalive_creds_and_push_manifest_work_offline() {
         let ctl = generate_remote_pad_ctl_script();
-        assert!(ctl.contains("# pad-ctl-v7"));
+        assert!(ctl.contains("# pad-ctl-v8"));
         assert!(ctl.contains("zig-cxx-win"));
         assert!(ctl.contains("is_no_link"));
         assert!(ctl.contains("resolve_user_archive"));
         assert!(ctl.contains("archive_needs_cxx"));
         assert!(ctl.contains("x86_64-w64-mingw32-g++"));
+        assert!(ctl.contains("aarch64-w64-mingw32-g++"));
 
-        let win_sh = build_pad_run_shell_cmd("cargo build --release", Some("demo"), true).unwrap();
+        let win_sh =
+            build_pad_run_shell_cmd_for_arch("cargo build --release", Some("demo"), true, "x86_64")
+                .unwrap();
         assert!(win_sh
             .contains("CXX_x86_64_pc_windows_gnu='/content/scratch/.toolchains/bin/zig-cxx-win'"));
         assert!(win_sh.contains(

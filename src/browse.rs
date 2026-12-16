@@ -6,7 +6,7 @@ use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -754,7 +754,7 @@ fn is_blocked_ip(ip: IpAddr) -> bool {
     }
 }
 
-pub fn validate_autonomous_url(url: &Url) -> Result<()> {
+fn validate_autonomous_url_with(url: &Url, is_forbidden: fn(IpAddr) -> bool) -> Result<()> {
     if !matches!(url.scheme(), "http" | "https") {
         bail!(
             "Unsupported URL scheme '{}': only http and https are allowed.",
@@ -780,32 +780,27 @@ pub fn validate_autonomous_url(url: &Url) -> Result<()> {
     }
 
     if let Ok(ip) = host.parse::<IpAddr>() {
-        if is_blocked_ip(ip) {
+        if is_forbidden(ip) {
             bail!("Autonomous web tool blocked private/loopback IP '{ip}'.");
         }
     }
     Ok(())
 }
 
-async fn validate_autonomous_url_resolved(url: &Url) -> Result<()> {
-    validate_autonomous_url(url)?;
-    let host = url
-        .host_str()
-        .ok_or_else(|| anyhow!("URL is missing a valid host."))?
-        .trim_matches(['[', ']']);
-    if host.parse::<IpAddr>().is_ok() {
-        return Ok(());
-    }
-    let port = url.port_or_known_default().unwrap_or(443);
-    let addrs: Vec<_> = tokio::net::lookup_host((host, port))
-        .await
-        .with_context(|| format!("DNS lookup failed for '{host}'"))?
-        .collect();
+pub fn validate_autonomous_url(url: &Url) -> Result<()> {
+    validate_autonomous_url_with(url, is_blocked_ip)
+}
+
+fn validate_resolved_host_addrs(
+    host: &str,
+    addrs: &[SocketAddr],
+    is_forbidden: fn(IpAddr) -> bool,
+) -> Result<()> {
     if addrs.is_empty() {
         bail!("DNS lookup returned no addresses for '{host}'.");
     }
     for addr in addrs {
-        if is_blocked_ip(addr.ip()) {
+        if is_forbidden(addr.ip()) {
             bail!(
                 "Autonomous web tool blocked host '{host}' resolving to private/loopback IP '{}'.",
                 addr.ip()
@@ -813,6 +808,79 @@ async fn validate_autonomous_url_resolved(url: &Url) -> Result<()> {
         }
     }
     Ok(())
+}
+
+async fn fetch_autonomous_response_inner<F, Fut>(
+    start_url: &Url,
+    is_forbidden: fn(IpAddr) -> bool,
+    mut resolve_fn: F,
+) -> Result<reqwest::Response>
+where
+    F: FnMut(String, u16) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<SocketAddr>>>,
+{
+    let mut current = start_url.clone();
+    for hop in 0..=5 {
+        validate_autonomous_url_with(&current, is_forbidden)?;
+        let host = current
+            .host_str()
+            .ok_or_else(|| anyhow!("URL is missing a valid host."))?
+            .trim_matches(['[', ']'])
+            .to_string();
+
+        let mut builder = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none());
+
+        if host.parse::<IpAddr>().is_err() {
+            let port = current.port_or_known_default().unwrap_or(443);
+            let addrs = resolve_fn(host.clone(), port).await?;
+            validate_resolved_host_addrs(&host, &addrs, is_forbidden)?;
+            builder = builder.resolve_to_addrs(&host, &addrs);
+        }
+
+        let hop_client = builder
+            .build()
+            .context("Failed building pinned HTTP client")?;
+        let resp = hop_client
+            .get(current.clone())
+            .header("User-Agent", COLAB_USER_AGENT)
+            .send()
+            .await
+            .with_context(|| format!("HTTP GET failed for {current}"))?;
+
+        if resp.status().is_redirection() {
+            if hop >= 5 {
+                bail!("too many HTTP redirects (max 5)");
+            }
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    anyhow!("HTTP redirect ({}) missing Location header", resp.status())
+                })?;
+            current = current
+                .join(loc)
+                .with_context(|| format!("Invalid redirect Location '{loc}'"))?;
+            continue;
+        }
+        return Ok(resp);
+    }
+    bail!("too many HTTP redirects (max 5)")
+}
+
+async fn fetch_autonomous_response_pinned(url: &Url) -> Result<reqwest::Response> {
+    fetch_autonomous_response_inner(url, is_blocked_ip, |host, port| async move {
+        Ok(tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .with_context(|| format!("DNS lookup failed for '{host}'"))?
+            .collect())
+    })
+    .await
 }
 
 fn find_tag_close_gt(s: &str) -> Option<usize> {
@@ -2793,7 +2861,7 @@ pub async fn fetch_url_target(
 
     let parsed = Url::parse(raw_url.trim()).with_context(|| format!("Invalid URL '{raw_url}'"))?;
     if autonomous {
-        validate_autonomous_url_resolved(&parsed).await?;
+        validate_autonomous_url(&parsed)?;
     } else if !matches!(parsed.scheme(), "http" | "https") {
         bail!("Only http and https URLs are supported.");
     }
@@ -2816,13 +2884,17 @@ pub async fn fetch_url_target(
         }
     }
 
-    let client = external_http_client(http);
-    let resp = client
-        .get(parsed.clone())
-        .header("User-Agent", COLAB_USER_AGENT)
-        .send()
-        .await
-        .with_context(|| format!("HTTP GET failed for {canonical}"))?;
+    let resp = if autonomous {
+        fetch_autonomous_response_pinned(&parsed).await?
+    } else {
+        let client = external_http_client(http);
+        client
+            .get(parsed.clone())
+            .header("User-Agent", COLAB_USER_AGENT)
+            .send()
+            .await
+            .with_context(|| format!("HTTP GET failed for {canonical}"))?
+    };
 
     if !resp.status().is_success() {
         bail!("HTTP {} fetching {}", resp.status(), canonical);
@@ -3494,6 +3566,79 @@ mod tests {
         );
         let parsed_ddg = parse_ddg_lite_results(&unclosed_ddg, 3);
         assert_eq!(parsed_ddg.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn autonomous_redirect_blocks_dns_rebinding_and_pins_resolved_ips() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.2:0").await.unwrap();
+        let mock_public_addr = listener.local_addr().unwrap();
+        let port = mock_public_addr.port();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let pkt = if path == "/rebind" {
+                    "HTTP/1.1 302 Found\r\nLocation: http://rebind-internal.example/v1/models\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else if path == "/hop" {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://public-origin.example:{port}/ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\npinned-ok".to_string()
+                };
+                let _ = sock.write_all(pkt.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        fn test_forbidden(ip: IpAddr) -> bool {
+            if ip == "127.0.0.2".parse::<IpAddr>().unwrap() {
+                return false;
+            }
+            is_blocked_ip(ip)
+        }
+
+        let rebind_url =
+            Url::parse(&format!("http://public-origin.example:{port}/rebind")).unwrap();
+        let err = fetch_autonomous_response_inner(&rebind_url, test_forbidden, |host, p| {
+            let pub_addr = SocketAddr::new("127.0.0.2".parse().unwrap(), p);
+            async move {
+                if host == "public-origin.example" {
+                    Ok(vec![pub_addr])
+                } else {
+                    Ok(vec![SocketAddr::new("127.0.0.1".parse().unwrap(), 9931)])
+                }
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("127.0.0.1"),
+            "expected DNS rebinding redirect block, got: {err:#}"
+        );
+
+        let ok_url = Url::parse(&format!("http://public-origin.example:{port}/hop")).unwrap();
+        let resp = fetch_autonomous_response_inner(&ok_url, test_forbidden, |_host, p| {
+            let pub_addr = SocketAddr::new("127.0.0.2".parse().unwrap(), p);
+            async move { Ok(vec![pub_addr]) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(resp.text().await.unwrap(), "pinned-ok");
+        srv.await.unwrap();
     }
 
     #[test]

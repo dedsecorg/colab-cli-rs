@@ -47,3 +47,41 @@ jobs:
 
       - name: Run unit and CLI regression tests (${{ matrix.target }})
         run: cargo test --target ${{ matrix.target }} --locked
+
+      - name: Validate WinGet manifests and packaging generator
+        if: matrix.arch == 'x86_64'
+        shell: pwsh
+        run: |
+          $verYaml = Get-Content packaging/winget/dedsecorg.ColabCli.yaml -Raw
+          $locYaml = Get-Content packaging/winget/dedsecorg.ColabCli.locale.en-US.yaml -Raw
+          $instYaml = Get-Content packaging/winget/dedsecorg.ColabCli.installer.yaml -Raw
+
+          $verMatch = [regex]::Match($verYaml, '(?m)^PackageVersion:\s*([0-9]+\.[0-9]+\.[0-9]+)\s*$')
+          if (-not $verMatch.Success) { throw 'Invalid or missing PackageVersion in version manifest' }
+          $pkgVer = $verMatch.Groups[1].Value
+          if ($locYaml -notmatch "(?m)^PackageVersion:\s*$([regex]::Escape($pkgVer))\s*$") {
+            throw 'Locale manifest PackageVersion mismatch'
+          }
+          if ($instYaml -notmatch "(?m)^PackageVersion:\s*$([regex]::Escape($pkgVer))\s*$") {
+            throw 'Installer manifest PackageVersion mismatch'
+          }
+          if ($instYaml -notmatch 'Architecture:\s*x64' -or $instYaml -notmatch 'Architecture:\s*arm64') {
+            throw 'Installer manifest must declare both x64 and arm64 architectures'
+          }
+          $shaMatches = [regex]::Matches($instYaml, '(?m)^\s*InstallerSha256:\s*([0-9A-F]{64})\s*$')
+          if ($shaMatches.Count -lt 2) {
+            throw 'Installer manifest must include 64-hex SHA-256 digests for both x64 and arm64'
+          }
+
+          $smokeDir = Join-Path $env:RUNNER_TEMP 'winget-ci-smoke'
+          New-Item -ItemType Directory -Force $smokeDir | Out-Null
+          $dummyX64 = Join-Path $smokeDir 'dummy-x64.zip'
+          $dummyArm64 = Join-Path $smokeDir 'dummy-arm64.zip'
+          [System.IO.File]::WriteAllBytes($dummyX64, [byte[]](1..64))
+          [System.IO.File]::WriteAllBytes($dummyArm64, [byte[]](65..128))
+          & ./packaging/update-manifests.ps1 -Version '0.0.0-ci' -ZipPath $dummyX64 -Arm64ZipPath $dummyArm64 -OutDir $smokeDir
+          $smokeInst = Get-Content (Join-Path $smokeDir 'dedsecorg.ColabCli.installer.yaml') -Raw
+          if ($smokeInst -notmatch 'Architecture:\s*x64' -or $smokeInst -notmatch 'Architecture:\s*arm64') {
+            throw 'update-manifests.ps1 dual-arch smoke test failed'
+          }
+          Remove-Item -Recurse -Force $smokeDir

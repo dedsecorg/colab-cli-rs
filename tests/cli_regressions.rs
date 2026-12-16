@@ -132,3 +132,151 @@ fn dev_win_json_propagates_real_exit_code() {
     assert_eq!(doc["ok"], false);
     assert_eq!(doc["exit_code"], 7);
 }
+
+#[test]
+fn version_subcommand_and_flag_match_package_version() {
+    let home = tempfile::tempdir().unwrap();
+    let expected = env!("CARGO_PKG_VERSION");
+
+    let sub_out = colab(home.path()).arg("version").output().unwrap();
+    assert_success(sub_out.clone());
+    assert_eq!(
+        String::from_utf8_lossy(&sub_out.stdout).trim(),
+        format!("Version: {expected}")
+    );
+
+    let flag_out = colab(home.path()).arg("--version").output().unwrap();
+    assert_success(flag_out.clone());
+    assert_eq!(
+        String::from_utf8_lossy(&flag_out.stdout).trim(),
+        format!("colab {expected}")
+    );
+}
+
+#[test]
+fn chat_one_shot_streams_sse_expands_at_file_and_keeps_win_exec_off_by_default() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("note.txt"), "magic_payload_42").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured_chat_body = Arc::new(Mutex::new(String::new()));
+    let captured_clone = Arc::clone(&captured_chat_body);
+
+    let srv = std::thread::spawn(move || {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .ok();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                                for line in hdr_str.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(he) = header_end {
+                            if buf.len() >= he + content_len {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let req_text = String::from_utf8_lossy(&buf);
+            let path = req_text
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+
+            if path.starts_with("/v1/chat/completions") {
+                if let Some(he) = header_end {
+                    *captured_clone.lock().unwrap() =
+                        String::from_utf8_lossy(&buf[he..]).into_owned();
+                }
+                let sse = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Streamed \"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"reply ok\"}}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                break;
+            } else if path.starts_with("/props") {
+                let body = r#"{"default_generation_settings":{"n_ctx":32768}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else {
+                let body = r#"{"status":"ok"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+
+    let out = colab(home.path())
+        .current_dir(workspace.path())
+        .env_remove("COLAB_WIN_EXEC")
+        .args([
+            "chat",
+            "--endpoint",
+            &addr.to_string(),
+            "--no-preset",
+            "--web",
+            "off",
+            "-p",
+            "Check @note.txt",
+        ])
+        .output()
+        .unwrap();
+    assert_success(out.clone());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Streamed reply ok"),
+        "unexpected chat stdout: {stdout}"
+    );
+
+    srv.join().unwrap();
+    let body = captured_chat_body.lock().unwrap().clone();
+    assert!(
+        body.contains("magic_payload_42"),
+        "expected @note.txt payload in wire request: {body}"
+    );
+    assert!(
+        !body.contains("win_exec"),
+        "win_exec must not be exposed by default: {body}"
+    );
+}

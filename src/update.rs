@@ -327,12 +327,44 @@ fn is_safe_release_tag(tag: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
 }
 
+fn is_trusted_update_host(host: &str) -> bool {
+    let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if matches!(
+        h.as_str(),
+        "api.github.com"
+            | "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "raw.githubusercontent.com"
+            | "codeload.github.com"
+            | "127.0.0.1"
+            | "::1"
+            | "localhost"
+    ) {
+        return true;
+    }
+    std::env::var("COLAB_ALLOW_CUSTOM_UPDATE_HOST")
+        .ok()
+        .and_then(|v| parse_env_bool(&v))
+        .unwrap_or(false)
+}
+
 fn validate_update_endpoint_url(raw: &str) -> Result<()> {
     let parsed = Url::parse(raw).with_context(|| format!("Invalid update URL '{raw}'"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("Update URL '{raw}' must not embed userinfo credentials");
+    }
+    let host = parsed.host_str().unwrap_or("").trim_matches(['[', ']']);
     match parsed.scheme() {
-        "https" => Ok(()),
+        "https" => {
+            if !is_trusted_update_host(host) {
+                bail!(
+                    "Untrusted update host '{host}' in '{raw}' is blocked (set COLAB_ALLOW_CUSTOM_UPDATE_HOST=1 to allow custom mirrors)"
+                );
+            }
+            Ok(())
+        }
         "http" => {
-            let host = parsed.host_str().unwrap_or("").trim_matches(['[', ']']);
             if matches!(host, "127.0.0.1" | "::1" | "localhost") {
                 Ok(())
             } else {
@@ -1476,6 +1508,12 @@ mod tests {
         .is_err());
         assert!(!is_remote_newer("0.5.5", "notices"));
         assert!(build_release_api_urls("http://evil.example.com/releases/latest", None).is_err());
+        assert!(build_release_api_urls("https://evil.example.com/releases/latest", None).is_err());
+        assert!(build_release_api_urls(
+            "https://user:token@api.github.com/repos/dedsecorg/colab-cli-rs/releases/latest",
+            None
+        )
+        .is_err());
     }
 
     #[test]
