@@ -21,7 +21,7 @@ GPU choices are `T4`, `L4`, `G4`, `A100`, and `H100`. TPU choices are `v5e1` and
 
 HTTP 429 and 502 through 504, along with interrupted or timed-out connections, are treated as transient. HTTP 400, 403, and 412 move to the next target without retrying the rejected one. These status codes alone do not establish why Google declined a request.
 
-If an assignment request may have created a VM, the CLI checks the same allocation before moving on. If the outcome cannot be confirmed, it stops. Run `colab sessions` before trying again, then stop any unwanted runtime with `colab stop -s NAME`.
+If an assignment request may have created a VM, the CLI checks the same allocation before moving on. If the outcome cannot be confirmed, it stops. Run `colab sessions` before trying again, then stop any unwanted runtime with `colab stop -s NAME` (or `colab stop --all`). See [Architecture & security](architecture.md) for single-WebSocket session rotation and runtime recovery details.
 
 ## Live verification
 

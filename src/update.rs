@@ -1057,6 +1057,22 @@ pub fn run_winget_upgrade() -> Result<i32> {
     Ok(status.code().unwrap_or(1))
 }
 
+pub async fn apply_verified_release_in_place(
+    dl_http: &Client,
+    store: &SettingsStore,
+    release: &ReleaseInfo,
+    target_exe: &Path,
+) -> Result<PathBuf> {
+    let sha = resolve_expected_sha256(dl_http, release).await?;
+    let staged = download_verified_binary_to_stage(dl_http, release, target_exe, &sha).await?;
+    let backup = swap_executable_file(target_exe, &staged)?;
+    let _ = store.update(|s| {
+        s.pending_cleanup_exe = Some(backup.display().to_string());
+        Ok(())
+    });
+    Ok(backup)
+}
+
 pub async fn maybe_run_background_update(store: &SettingsStore) {
     cleanup_stale_old_binaries(store);
 
@@ -1109,16 +1125,9 @@ pub async fn maybe_run_background_update(store: &SettingsStore) {
         let Ok(raw_exe) = std::env::current_exe() else {
             return;
         };
+        // Resolve WinGet Links\colab.exe symlinks to the underlying portable package binary
+        // so auto-updates track GitHub Releases directly without waiting on WinGet catalog queues.
         let target_exe = resolve_install_exe_path(&raw_exe);
-        if is_winget_managed_path(&raw_exe) || is_winget_managed_path(&target_exe) {
-            if io::stderr().is_terminal() {
-                eprintln!(
-                    "[colab] Update available: v{CURRENT_VERSION} -> v{} (WinGet install detected; run 'colab update --winget').",
-                    release.version
-                );
-            }
-            return;
-        }
 
         let Ok(dl_http) = Client::builder()
             .user_agent(UPDATE_USER_AGENT)
@@ -1129,23 +1138,10 @@ pub async fn maybe_run_background_update(store: &SettingsStore) {
             return;
         };
 
-        let auto_res: Result<()> = async {
-            let sha = resolve_expected_sha256(&dl_http, &release).await?;
-            let staged =
-                download_verified_binary_to_stage(&dl_http, &release, &target_exe, &sha).await?;
-            let backup = swap_executable_file(&target_exe, &staged)?;
-            let _ = store.update(|s| {
-                s.pending_cleanup_exe = Some(backup.display().to_string());
-                Ok(())
-            });
-            Ok(())
-        }
-        .await;
-
-        match auto_res {
-            Ok(()) => {
+        match apply_verified_release_in_place(&dl_http, store, &release, &target_exe).await {
+            Ok(_) => {
                 eprintln!(
-                    "[colab] Auto-updated colab v{CURRENT_VERSION} -> v{} (SHA-256 verified; active on next run).",
+                    "[colab] Auto-updated colab v{CURRENT_VERSION} -> v{} (SHA-256 verified from GitHub Releases; active on next run).",
                     release.version
                 );
             }
@@ -1201,7 +1197,9 @@ pub fn format_status_human(snap: &UpdateStatusSnapshot) -> String {
         .unwrap_or_else(|| "<not checked yet>".to_string());
     let last_note = snap.last_check.as_deref().unwrap_or("<never>");
     let exe_note = match snap.executable_path.as_deref() {
-        Some(p) if snap.winget_managed => format!("{p} (WinGet-managed)"),
+        Some(p) if snap.winget_managed => {
+            format!("{p} (WinGet portable; updates directly from GitHub Releases)")
+        }
         Some(p) => p.to_string(),
         None => "<unknown>".to_string(),
     };
@@ -1238,7 +1236,7 @@ pub fn format_outcome_human(out: &UpdateOutcome) -> String {
             .map(|h| &h[..12.min(h.len())])
             .unwrap_or("ok");
         let winget_line = if out.winget_managed {
-            "\n  WinGet: Managed under WinGet Packages (run `colab update --winget` anytime to sync WinGet catalog version)."
+            "\n  WinGet: Updated portable binary directly from GitHub Releases (ahead of WinGet catalog sync)."
         } else {
             ""
         };
@@ -1463,7 +1461,9 @@ pub async fn execute_chat_update_command(cmd: ChatUpdateCommand, store: &Setting
         }
         ChatUpdateCommand::Winget => match run_winget_upgrade() {
             Ok(0) => "[update] WinGet upgrade completed (active on next `colab` run).".to_string(),
-            Ok(code) => format!("[update] `winget upgrade` exited with code {code}."),
+            Ok(code) => format!(
+                "[update] `winget upgrade` exited with code {code}. Tip: run `/update now` to install the latest SHA-256 verified release directly from GitHub Releases."
+            ),
             Err(e) => format!("[update] {e}"),
         },
     }
@@ -1989,6 +1989,47 @@ mod tests {
         let arm64_err = parse_release_json_for_target(&x64_only_release, "windows", "aarch64")
             .expect_err("arm64 updater must not silently install x86_64 colab.exe");
         assert!(arm64_err.to_string().contains("colab-arm64.exe"));
+    }
+
+    #[tokio::test]
+    async fn winget_portable_install_updates_directly_from_github_releases() {
+        let dir = tempfile::tempdir().unwrap();
+        let winget_pkg_dir = dir
+            .path()
+            .join("Microsoft")
+            .join("WinGet")
+            .join("Packages")
+            .join("dedsecorg.ColabCli_Microsoft.Winget.Source_8wekyb3d8bbwe");
+        fs::create_dir_all(&winget_pkg_dir).unwrap();
+        let exe_path = winget_pkg_dir.join("colab.exe");
+        let old_bytes = b"MZ-winget-v0.5.6-binary".to_vec();
+        fs::write(&exe_path, &old_bytes).unwrap();
+        assert!(is_winget_managed_path(&exe_path));
+
+        let (new_pe, new_sha) = build_mock_pe_payload(b"NEW-V0.5.7-DIRECT");
+        let mock_url = spawn_mock_release_server("v0.5.7", new_pe.clone(), new_sha.clone()).await;
+
+        let store = SettingsStore::with_path(dir.path().join("settings.json")).unwrap();
+        store
+            .update(|s| {
+                s.update_url = mock_url.clone();
+                s.auto_update = true;
+                Ok(())
+            })
+            .unwrap();
+
+        let http = Client::new();
+        let release = fetch_release_info(&http, &mock_url, None).await.unwrap();
+        let backup = apply_verified_release_in_place(&http, &store, &release, &exe_path)
+            .await
+            .unwrap();
+
+        assert_eq!(fs::read(&exe_path).unwrap(), new_pe);
+        assert_eq!(fs::read(&backup).unwrap(), old_bytes);
+        assert_eq!(
+            store.load().pending_cleanup_exe.as_deref(),
+            Some(backup.to_string_lossy().as_ref())
+        );
     }
 
     #[test]

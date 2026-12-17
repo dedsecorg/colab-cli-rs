@@ -1518,6 +1518,11 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                     );
                 }
                 if code != 0 {
+                    if !top_json {
+                        eprintln!(
+                            "[colab] Tip: Run 'colab update' (without --winget) to install the latest SHA-256 verified release directly from GitHub Releases without waiting for WinGet catalog sync."
+                        );
+                    }
                     std::process::exit(code);
                 }
                 return Ok(());
