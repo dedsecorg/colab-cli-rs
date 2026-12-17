@@ -16,6 +16,11 @@ use std::time::Duration as StdDuration;
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const WINGET_PACKAGE_ID: &str = "dedsecorg.ColabCli";
 pub const AUTO_CHECK_INTERVAL_HOURS: i64 = 6;
+pub const BG_FAILURE_BACKOFF_MINUTES: i64 = 30;
+
+fn failure_backoff_timestamp(now: DateTime<Utc>) -> DateTime<Utc> {
+    now - Duration::hours(AUTO_CHECK_INTERVAL_HOURS) + Duration::minutes(BG_FAILURE_BACKOFF_MINUTES)
+}
 
 const GH_API_HOST: &str = concat!("api", ".", "github", ".", "com");
 const REPO_RELEASES_WEB: &str = concat!(
@@ -520,7 +525,9 @@ pub fn parse_release_json_for_target(
 }
 
 pub fn parse_sha256_checksum(raw: &str, expected_filename: &str) -> Result<String> {
-    let mut fallback_hex: Option<String> = None;
+    let mut saw_named_entry = false;
+    let mut bare_hex: Option<String> = None;
+    let mut bare_count = 0usize;
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -529,6 +536,7 @@ pub fn parse_sha256_checksum(raw: &str, expected_filename: &str) -> Result<Strin
         if let Some((left, right)) = trimmed.split_once('=') {
             let candidate = right.trim().to_ascii_lowercase();
             if is_valid_sha256_hex(&candidate) {
+                saw_named_entry = true;
                 if left
                     .to_ascii_lowercase()
                     .contains(&expected_filename.to_ascii_lowercase())
@@ -547,6 +555,7 @@ pub fn parse_sha256_checksum(raw: &str, expected_filename: &str) -> Result<Strin
             continue;
         }
         if let Some(rest_name) = parts.next() {
+            saw_named_entry = true;
             let clean_name = rest_name
                 .trim_start_matches('*')
                 .rsplit(['/', '\\'])
@@ -556,12 +565,16 @@ pub fn parse_sha256_checksum(raw: &str, expected_filename: &str) -> Result<Strin
                 return Ok(candidate);
             }
         } else {
-            fallback_hex.get_or_insert(candidate);
+            bare_count += 1;
+            bare_hex.get_or_insert(candidate);
         }
     }
-    fallback_hex.ok_or_else(|| {
-        anyhow!("Could not parse a valid 64-character SHA-256 digest for '{expected_filename}'")
-    })
+    if !saw_named_entry && bare_count == 1 {
+        if let Some(hex) = bare_hex {
+            return Ok(hex);
+        }
+    }
+    bail!("Could not parse an unambiguous 64-character SHA-256 digest for '{expected_filename}'")
 }
 
 fn ambient_github_token_for_url(url: &str) -> Option<String> {
@@ -1074,6 +1087,11 @@ pub async fn maybe_run_background_update(store: &SettingsStore) {
 
     let update_url = effective_update_url(&settings);
     let Ok(release) = fetch_release_info(&check_http, &update_url, None).await else {
+        let backoff_ts = failure_backoff_timestamp(now);
+        let _ = store.update(|s| {
+            s.last_check = Some(backoff_ts);
+            Ok(())
+        });
         return;
     };
 
@@ -1088,6 +1106,20 @@ pub async fn maybe_run_background_update(store: &SettingsStore) {
     }
 
     if auto_enabled {
+        let Ok(raw_exe) = std::env::current_exe() else {
+            return;
+        };
+        let target_exe = resolve_install_exe_path(&raw_exe);
+        if is_winget_managed_path(&raw_exe) || is_winget_managed_path(&target_exe) {
+            if io::stderr().is_terminal() {
+                eprintln!(
+                    "[colab] Update available: v{CURRENT_VERSION} -> v{} (WinGet install detected; run 'colab update --winget').",
+                    release.version
+                );
+            }
+            return;
+        }
+
         let Ok(dl_http) = Client::builder()
             .user_agent(UPDATE_USER_AGENT)
             .connect_timeout(StdDuration::from_millis(BG_CHECK_TIMEOUT_MS))
@@ -1096,11 +1128,6 @@ pub async fn maybe_run_background_update(store: &SettingsStore) {
         else {
             return;
         };
-
-        let Ok(raw_exe) = std::env::current_exe() else {
-            return;
-        };
-        let target_exe = resolve_install_exe_path(&raw_exe);
 
         let auto_res: Result<()> = async {
             let sha = resolve_expected_sha256(&dl_http, &release).await?;
@@ -1506,6 +1533,19 @@ mod tests {
             "colab-arm64.exe"
         )
         .is_err());
+        let other_digest = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        assert!(
+            parse_sha256_checksum(
+                &format!("{digest}  colab.exe\n{other_digest}\n"),
+                "colab-arm64.exe"
+            )
+            .is_err(),
+            "named manifest must never fall back to an unnamed digest"
+        );
+        assert!(
+            parse_sha256_checksum(&format!("{digest}\n{other_digest}\n"), "colab.exe").is_err(),
+            "multiple bare digests must fail closed"
+        );
         assert!(!is_remote_newer("0.5.5", "notices"));
         assert!(build_release_api_urls("http://evil.example.com/releases/latest", None).is_err());
         assert!(build_release_api_urls("https://evil.example.com/releases/latest", None).is_err());
@@ -1949,5 +1989,18 @@ mod tests {
         let arm64_err = parse_release_json_for_target(&x64_only_release, "windows", "aarch64")
             .expect_err("arm64 updater must not silently install x86_64 colab.exe");
         assert!(arm64_err.to_string().contains("colab-arm64.exe"));
+    }
+
+    #[test]
+    fn failure_backoff_suppresses_immediate_recheck_until_window_elapses() {
+        let now = Utc::now();
+        let mut s = Settings {
+            last_check: Some(super::failure_backoff_timestamp(now)),
+            ..Settings::default()
+        };
+        assert!(!is_check_due(&s, now + Duration::minutes(5)));
+        assert!(is_check_due(&s, now + Duration::minutes(31)));
+        s.last_check = Some(now);
+        assert!(!is_check_due(&s, now + Duration::hours(5)));
     }
 }

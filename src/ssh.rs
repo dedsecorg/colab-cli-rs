@@ -12,8 +12,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::{
-    connect_async,
+    connect_async_with_config,
     tungstenite::{client::IntoClientRequest, error::Error as WsError, http::HeaderValue, Message},
+    MaybeTlsStream, WebSocketStream,
 };
 use url::Url;
 
@@ -257,8 +258,136 @@ pub async fn kill_stale_sshd(http: Client, session: &SessionState) {
     }
 }
 
+async fn probe_ssh_proxy_http_status(ws_url: &str) -> Option<u16> {
+    let mut parsed = Url::parse(ws_url).ok()?;
+    let http_scheme = match parsed.scheme() {
+        "wss" => "https",
+        "ws" => "http",
+        "https" => "https",
+        "http" => "http",
+        _ => return None,
+    };
+    let _ = parsed.set_scheme(http_scheme);
+
+    let proxy_token = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "colab-runtime-proxy-token" || k == "token")
+        .map(|(_, v)| v.into_owned());
+
+    let prefix = parsed.path().strip_suffix(SSH_PATH).unwrap_or("");
+    parsed.set_path(&format!("{}/api/sessions", prefix.trim_end_matches('/')));
+    {
+        let mut qp = parsed.query_pairs_mut();
+        qp.clear();
+        qp.append_pair("authuser", "0");
+        if let Some(ref tok) = proxy_token {
+            qp.append_pair("colab-runtime-proxy-token", tok);
+        }
+    }
+
+    let mut builder = Client::builder().timeout(std::time::Duration::from_secs(4));
+    if matches!(parsed.host_str(), Some("127.0.0.1" | "localhost")) {
+        builder = builder.no_proxy();
+    }
+    let http = builder.build().ok()?;
+    let mut req = http
+        .get(parsed.as_str())
+        .header("X-Colab-Client-Agent", COLAB_CLIENT_AGENT);
+    if let Some(ref tok) = proxy_token {
+        req = req.header("X-Colab-Runtime-Proxy-Token", tok);
+    }
+    Some(req.send().await.ok()?.status().as_u16())
+}
+
+pub(crate) fn classify_post101_outcome(
+    received_server_payload: bool,
+    stdin_open: bool,
+    close_frame: Option<(u16, &str)>,
+    transport_err: Option<&str>,
+    probed_status: Option<u16>,
+) -> std::result::Result<(), String> {
+    if !received_server_payload {
+        let mut details = Vec::new();
+        if let Some((code, reason)) = close_frame {
+            if reason.trim().is_empty() {
+                details.push(format!("WebSocket closed with code {code}"));
+            } else {
+                details.push(format!("WebSocket closed with {code} ({})", reason.trim()));
+            }
+        }
+        if let Some(err_txt) = transport_err {
+            details.push(format!("transport error: {err_txt}"));
+        }
+        match probed_status {
+            Some(200..=299) => details.push(
+                "runtime proxy is reachable, but /colab/ssh closed before sending the SSH banner \
+                 (likely active SSH session limit or stopped sshd - retry with `colab ssh --force`)"
+                    .to_string(),
+            ),
+            Some(404) => details.push(
+                "Colab runtime not found or unassigned (HTTP 404) - check `colab status` or run `colab new`"
+                    .to_string(),
+            ),
+            Some(st) => details.push(explain_handshake_failure(Some(st), b"")),
+            None if details.is_empty() => details.push(
+                "remote closed WebSocket stream with 0 bytes before SSH banner".to_string(),
+            ),
+            None => {}
+        }
+        return Err(details.join("; "));
+    }
+
+    if let Some(err_txt) = transport_err {
+        if stdin_open {
+            return Err(format!("SSH WebSocket stream interrupted: {err_txt}"));
+        }
+    }
+    Ok(())
+}
+
+const SSH_WS_ATTEMPT_TIMEOUTS: [std::time::Duration; 3] = [
+    std::time::Duration::from_secs(6),
+    std::time::Duration::from_secs(9),
+    std::time::Duration::from_secs(10),
+];
+const SSH_WS_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
+
+async fn connect_ssh_ws_with_timeouts(
+    req: tokio_tungstenite::tungstenite::http::Request<()>,
+    attempt_timeouts: &[std::time::Duration],
+) -> std::result::Result<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>, Option<WsError>> {
+    let last_idx = attempt_timeouts.len().saturating_sub(1);
+    for (attempt, &budget) in attempt_timeouts.iter().enumerate() {
+        match tokio::time::timeout(budget, connect_async_with_config(req.clone(), None, true)).await
+        {
+            Ok(Ok((stream, _))) => return Ok(stream),
+            Ok(Err(ws_err)) => return Err(Some(ws_err)),
+            Err(_) => {
+                if attempt < last_idx {
+                    tracing::debug!(
+                        "SSH WS handshake timed out after {:?}; retrying on fresh socket...",
+                        budget
+                    );
+                    tokio::time::sleep(SSH_WS_RETRY_BACKOFF).await;
+                    continue;
+                }
+                return Err(None);
+            }
+        }
+    }
+    Err(None)
+}
+
 /// Runs the bidirectional WebSocket <-> stdin/stdout bridge for `ssh.exe -o ProxyCommand=...`
 pub async fn run_proxy_bridge(ws_url: &str, pubkey: &str) -> i32 {
+    run_proxy_bridge_io(ws_url, pubkey, tokio::io::stdin(), tokio::io::stdout()).await
+}
+
+async fn run_proxy_bridge_io<R, W>(ws_url: &str, pubkey: &str, mut input: R, mut output: W) -> i32
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin,
+{
     let Ok(mut req) = ws_url.into_client_request() else {
         eprintln!("[colab] Invalid SSH WebSocket URL.");
         return 1;
@@ -279,27 +408,31 @@ pub async fn run_proxy_bridge(ws_url: &str, pubkey: &str) -> i32 {
         HeaderValue::from_static(COLAB_CLIENT_AGENT),
     );
 
-    let mut ws_stream = match tokio::time::timeout(
-        std::time::Duration::from_secs(25),
-        connect_async(req),
-    )
-    .await
-    {
-        Ok(Ok((stream, _))) => stream,
-        Ok(Err(WsError::Http(resp))) => {
+    let mut ws_stream = match connect_ssh_ws_with_timeouts(req, &SSH_WS_ATTEMPT_TIMEOUTS).await {
+        Ok(stream) => stream,
+        Err(Some(WsError::Http(resp))) => {
             let status = Some(resp.status().as_u16());
             let body = resp.body().as_deref().unwrap_or(&[]);
             let msg = explain_handshake_failure(status, body);
             eprintln!("[colab] {msg}");
             return 1;
         }
-        Ok(Err(e)) => {
-            eprintln!(
-                "[colab] WebSocket connection failed: {e}. Check your network and `colab status`."
-            );
+        Err(Some(e)) => {
+            match probe_ssh_proxy_http_status(ws_url).await {
+                Some(404) => eprintln!(
+                    "[colab] WebSocket connection dropped ({e}): runtime not found (HTTP 404). Check `colab status` or run `colab new`."
+                ),
+                Some(st) if !(200..300).contains(&st) => {
+                    let msg = explain_handshake_failure(Some(st), b"");
+                    eprintln!("[colab] {msg} (transport: {e})");
+                }
+                _ => eprintln!(
+                    "[colab] WebSocket connection failed: {e}. Check your network and `colab status`."
+                ),
+            }
             return 1;
         }
-        Err(_) => {
+        Err(None) => {
             eprintln!(
                 "[colab] WebSocket SSH handshake timed out after 25s. Check your network and `colab status`."
             );
@@ -307,13 +440,11 @@ pub async fn run_proxy_bridge(ws_url: &str, pubkey: &str) -> i32 {
         }
     };
 
-    let mut stdout = tokio::io::stdout();
     let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
-    tokio::spawn(async move {
-        let mut stdin = tokio::io::stdin();
+    let stdin_reader = tokio::spawn(async move {
         let mut buf = [0u8; 16384];
         loop {
-            match stdin.read(&mut buf).await {
+            match input.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     if stdin_tx.send(buf[..n].to_vec()).await.is_err() {
@@ -328,50 +459,104 @@ pub async fn run_proxy_bridge(ws_url: &str, pubkey: &str) -> i32 {
     ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let _ = ping_tick.tick().await;
 
+    let mut stdin_open = true;
+    let mut received_server_payload = false;
+    let mut close_detail: Option<(u16, String)> = None;
+    let mut ws_failure: Option<String> = None;
+    let mut drain_deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+
     loop {
         tokio::select! {
-            maybe_chunk = stdin_rx.recv() => {
+            maybe_chunk = stdin_rx.recv(), if stdin_open => {
                 match maybe_chunk {
                     Some(chunk) => {
-                        if ws_stream.send(Message::Binary(chunk)).await.is_err() {
+                        if let Err(e) = ws_stream.send(Message::Binary(chunk)).await {
+                            ws_failure = Some(e.to_string());
                             break;
                         }
                     }
                     None => {
-                        let _ = ws_stream.close(None).await;
-                        break;
+                        stdin_open = false;
+                        let _ = ws_stream.send(Message::Close(None)).await;
+                        drain_deadline = Some(Box::pin(tokio::time::sleep(
+                            std::time::Duration::from_secs(2),
+                        )));
                     }
                 }
+            }
+            _ = async {
+                if let Some(ref mut dl) = drain_deadline {
+                    dl.as_mut().await;
+                }
+            }, if drain_deadline.is_some() => {
+                break;
             }
             maybe_msg = ws_stream.next() => {
                 match maybe_msg {
                     Some(Ok(Message::Binary(data))) => {
-                        if stdout.write_all(&data).await.is_err() || stdout.flush().await.is_err() {
+                        if !data.is_empty() {
+                            received_server_payload = true;
+                        }
+                        if output.write_all(&data).await.is_err() || output.flush().await.is_err() {
                             break;
                         }
                     }
                     Some(Ok(Message::Text(txt))) => {
-                        if stdout.write_all(txt.as_bytes()).await.is_err()
-                            || stdout.flush().await.is_err()
+                        if !txt.is_empty() {
+                            received_server_payload = true;
+                        }
+                        if output.write_all(txt.as_bytes()).await.is_err()
+                            || output.flush().await.is_err()
                         {
                             break;
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        if ws_stream.send(Message::Pong(payload)).await.is_err() {
+                        if let Err(e) = ws_stream.send(Message::Pong(payload)).await {
+                            ws_failure = Some(e.to_string());
                             break;
                         }
                     }
                     Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {}
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(Message::Close(frame_opt))) => {
+                        if let Some(cf) = frame_opt {
+                            close_detail = Some((u16::from(cf.code), cf.reason.to_string()));
+                        }
+                        break;
+                    }
+                    Some(Err(e)) => {
+                        ws_failure = Some(e.to_string());
+                        break;
+                    }
+                    None => break,
                 }
             }
-            _ = ping_tick.tick() => {
-                if ws_stream.send(Message::Ping(Vec::new())).await.is_err() {
+            _ = ping_tick.tick(), if stdin_open => {
+                if let Err(e) = ws_stream.send(Message::Ping(Vec::new())).await {
+                    ws_failure = Some(e.to_string());
                     break;
                 }
             }
         }
+    }
+
+    stdin_reader.abort();
+
+    let probed = if !received_server_payload {
+        probe_ssh_proxy_http_status(ws_url).await
+    } else {
+        None
+    };
+    let close_ref = close_detail.as_ref().map(|(c, r)| (*c, r.as_str()));
+    if let Err(reason) = classify_post101_outcome(
+        received_server_payload,
+        stdin_open,
+        close_ref,
+        ws_failure.as_deref(),
+        probed,
+    ) {
+        eprintln!("[colab] SSH proxy connection dropped: {reason}");
+        return 1;
     }
 
     0
@@ -392,15 +577,38 @@ fn ssh_null_device() -> &'static str {
 }
 
 fn quote_win_cmd_arg(arg: &str) -> String {
-    if arg.is_empty()
-        || arg.contains([
+    if !arg.is_empty()
+        && !arg.contains([
             ' ', '\t', '"', '\'', '&', '|', '<', '>', '^', '%', '(', ')', ';', '!',
         ])
     {
-        format!("\"{}\"", arg.replace('"', "\\\""))
-    } else {
-        arg.to_string()
+        return arg.to_string();
     }
+    let mut out = String::with_capacity(arg.len() + 4);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
 }
 
 #[derive(Debug, Clone, Default)]
@@ -452,10 +660,11 @@ pub fn build_proxy_command_line_ext(
         argv.push(auth_provider.as_str().to_string());
     }
     if let Some(ref oauth_cfg) = extra.oauth_config_path {
-        if !oauth_cfg.chars().any(|c| c.is_control()) {
-            argv.push("--client-oauth-config".to_string());
-            argv.push(oauth_cfg.replace('\\', "/"));
+        if oauth_cfg.chars().any(|c| c.is_control()) {
+            anyhow::bail!("OAuth client config path contains control characters.");
         }
+        argv.push("--client-oauth-config".to_string());
+        argv.push(oauth_cfg.replace('\\', "/"));
     }
     match extra.use_public_api {
         Some(true) => argv.push("--public-api".to_string()),
@@ -526,6 +735,31 @@ fn build_ssh_base_args(proxy_cmd: &str, identity: Option<&str>) -> Vec<String> {
     args
 }
 
+fn kill_ssh_pid_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+    }
+}
+
+fn terminate_ssh_child(child: &mut std::process::Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    kill_ssh_pid_tree(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 pub struct MultiplexedTunnelGuard {
     child: std::process::Child,
 }
@@ -538,8 +772,7 @@ impl MultiplexedTunnelGuard {
 
 impl Drop for MultiplexedTunnelGuard {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        terminate_ssh_child(&mut self.child);
     }
 }
 
@@ -606,6 +839,9 @@ pub async fn bootstrap_remote_cmd_once(
         Ok(Ok(status)) => anyhow::bail!("Remote SSH bootstrap exited with status {status}"),
         Ok(Err(e)) => Err(e.into()),
         Err(_) => {
+            if let Some(pid) = child.id() {
+                kill_ssh_pid_tree(pid);
+            }
             let _ = child.kill().await;
             let _ = child.wait().await;
             anyhow::bail!("Remote SSH bootstrap timed out after {timeout_secs}s")
@@ -700,8 +936,7 @@ impl PortForwardGuard {
 
 impl Drop for PortForwardGuard {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        terminate_ssh_child(&mut self.child);
     }
 }
 
@@ -784,5 +1019,116 @@ mod tests {
             quote_posix_shell_word("print('hi') | cat"),
             "'print('\\''hi'\\'') | cat'"
         );
+        assert_eq!(quote_win_cmd_arg(r"C:\my dir\"), r#""C:\my dir\\""#);
+        assert_eq!(quote_win_cmd_arg(r#"a\"b"#), r#""a\\\"b""#);
+        assert_eq!(quote_win_cmd_arg(""), r#""""#);
+    }
+
+    #[test]
+    fn classify_post101_flags_zero_frame_drops_and_allows_clean_post_banner_eof() {
+        let cap_err = classify_post101_outcome(
+            false,
+            true,
+            Some((1008, "already-active-session")),
+            None,
+            Some(429),
+        )
+        .expect_err("zero-frame close must return Err");
+        assert!(cap_err.contains("1008"));
+        assert!(cap_err.contains("HTTP 429"));
+
+        let sshd_err =
+            classify_post101_outcome(false, true, None, Some("UnexpectedEof"), Some(200))
+                .expect_err("zero-frame EOF must return Err");
+        assert!(sshd_err.contains("--force"));
+
+        assert!(
+            classify_post101_outcome(true, false, None, Some("UnexpectedEof"), None).is_ok(),
+            "trailing TLS EOF after local stdin EOF and valid SSH session should succeed"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_proxy_bridge_io_exits_nonzero_on_zero_frame_drop_and_zero_after_banner() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            // 1) WS upgrade completes 101 then immediately closes with 0 payload frames
+            let (tcp1, _) = listener.accept().await.unwrap();
+            let mut ws1 = tokio_tungstenite::accept_async(tcp1).await.unwrap();
+            let _ = ws1
+                .send(Message::Close(Some(
+                    tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                        code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
+                        reason: "session limit".into(),
+                    },
+                )))
+                .await;
+
+            // 2) Follow-up HTTP probe to GET /api/sessions returns 401 Unauthorized
+            let (mut tcp2, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = tcp2.read(&mut req_buf).await;
+            let _ = tcp2
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                .await;
+
+            // 3) Second bridge call sends valid SSH banner then closes cleanly
+            let (tcp3, _) = listener.accept().await.unwrap();
+            let mut ws3 = tokio_tungstenite::accept_async(tcp3).await.unwrap();
+            let _ = ws3
+                .send(Message::Binary(b"SSH-2.0-OpenSSH_8.9\r\n".to_vec()))
+                .await;
+            let _ = ws3.send(Message::Close(None)).await;
+        });
+
+        let ws_url = format!("ws://{addr}/colab/ssh?colab-runtime-proxy-token=t1");
+        let pk = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host";
+
+        let (in_r1, _in_w1) = tokio::io::duplex(64);
+        let (_out_r1, out_w1) = tokio::io::duplex(256);
+        assert_eq!(run_proxy_bridge_io(&ws_url, pk, in_r1, out_w1).await, 1);
+
+        let (in_r2, in_w2) = tokio::io::duplex(64);
+        drop(in_w2);
+        let (mut out_r2, out_w2) = tokio::io::duplex(256);
+        assert_eq!(run_proxy_bridge_io(&ws_url, pk, in_r2, out_w2).await, 0);
+        let mut banner = Vec::new();
+        out_r2.read_to_end(&mut banner).await.unwrap();
+        assert_eq!(banner, b"SSH-2.0-OpenSSH_8.9\r\n");
+
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn connect_ssh_ws_retries_stalled_first_handshake_and_succeeds() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (_stalled_tcp, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+
+            let (good_tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(good_tcp).await.unwrap();
+            let _ = ws.close(None).await;
+        });
+
+        let req = format!("ws://{addr}/colab/ssh")
+            .into_client_request()
+            .unwrap();
+        let budgets = [
+            std::time::Duration::from_millis(120),
+            std::time::Duration::from_secs(2),
+        ];
+        let stream = connect_ssh_ws_with_timeouts(req, &budgets).await;
+        assert!(
+            stream.is_ok(),
+            "retry after stalled SSH WS upgrade should succeed"
+        );
+        let _ = srv.await;
     }
 }

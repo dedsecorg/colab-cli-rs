@@ -18,7 +18,10 @@ use client::{
 };
 use regex::Regex;
 use reqwest::{Client, StatusCode};
-use runtime::{exit_code_from_outputs, is_terminal_error, render_output_item, ColabRuntime};
+use runtime::{
+    exit_code_from_outputs, is_terminal_error, is_unauthorized_error, render_output_item,
+    ColabRuntime,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use state::{HistoryLogger, SessionState, SettingsStore, StateStore};
@@ -560,6 +563,27 @@ enum Commands {
     TestPublicApi,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UnauthorizedRecoveryPlan {
+    RetryWithRotatedCreds,
+    KeepSessionUnpruned,
+    PruneDeadAssignment,
+}
+
+fn plan_unauthorized_recovery(
+    old_url: &str,
+    old_token: &str,
+    refreshed: Option<(&str, &str)>,
+) -> UnauthorizedRecoveryPlan {
+    match refreshed {
+        Some((new_url, new_tok)) if new_tok != old_token || new_url != old_url => {
+            UnauthorizedRecoveryPlan::RetryWithRotatedCreds
+        }
+        Some(_) => UnauthorizedRecoveryPlan::KeepSessionUnpruned,
+        None => UnauthorizedRecoveryPlan::PruneDeadAssignment,
+    }
+}
+
 struct AppContext {
     http: Client,
     store: StateStore,
@@ -613,6 +637,7 @@ impl AppContext {
 
     fn prune_session(&self, name: &str) {
         let _ = self.store.remove(name);
+        pad::clear_local_pad_bridge_info(name);
         self.history
             .log_event(name, "session_terminated", json!({ "reason": "pruned" }));
     }
@@ -644,6 +669,7 @@ impl AppContext {
 
         let (local, pruned_names) = self.store.reconcile_assignments(&remote_by_ep)?;
         for name in &pruned_names {
+            pad::clear_local_pad_bridge_info(name);
             self.history
                 .log_event(name, "session_terminated", json!({ "reason": "pruned" }));
         }
@@ -689,32 +715,162 @@ impl AppContext {
         }
     }
 
+    async fn resolve_fast_session_name(&self, explicit: Option<&str>) -> Result<String> {
+        if let Some(s) = explicit {
+            state::validate_session_name(s)?;
+            return Ok(s.to_string());
+        }
+        let local = self.store.list();
+        if local.len() == 1 {
+            if let Some((name, st)) = local.into_iter().next() {
+                let fresh = st
+                    .token_expires_at
+                    .map(|exp| exp - Utc::now() > Duration::minutes(5))
+                    .unwrap_or(false);
+                if fresh {
+                    return Ok(name);
+                }
+            }
+        }
+        self.resolve_session_name(None).await
+    }
+
+    async fn build_pad_transport(
+        &self,
+        s: &SessionState,
+        identity: Option<&str>,
+    ) -> Result<pad::PadTransport> {
+        let pref = pad::PadTransportPreference::from_env();
+        match pref {
+            pad::PadTransportPreference::Kernel => Ok(pad::PadTransport::Kernel {
+                session_name: s.name.clone(),
+                params: pad::PadKernelParams::for_scratchpad(
+                    self.http.clone(),
+                    &s.name,
+                    &s.url,
+                    &s.token,
+                ),
+            }),
+            pad::PadTransportPreference::Ssh => {
+                which::which("ssh").context(
+                    "COLAB_PAD_TRANSPORT=ssh requested, but OpenSSH ('ssh') was not found on PATH",
+                )?;
+                let _ = ssh::resolve_pubkey(identity).map_err(|code| {
+                    anyhow::anyhow!(
+                        "COLAB_PAD_TRANSPORT=ssh requested, but SSH public key resolution failed (exit {code})"
+                    )
+                })?;
+                let proxy_cmd = ssh::build_proxy_command_line_ext(
+                    &s.name,
+                    identity,
+                    "cmd",
+                    self.auth_provider,
+                    self.config_override.as_deref(),
+                    &self.proxy_forward_flags(),
+                )?;
+                Ok(pad::PadTransport::Ssh {
+                    session_name: s.name.clone(),
+                    proxy_cmd,
+                    identity: identity.map(str::to_string),
+                })
+            }
+            pad::PadTransportPreference::Bridge => {
+                pad::try_connect_existing_bridge(&self.http, &s.name)
+                    .await
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "COLAB_PAD_TRANSPORT=bridge requested, but no healthy loopback mux bridge is active for session '{}'",
+                            s.name
+                        )
+                    })
+            }
+            pad::PadTransportPreference::Auto => {
+                if let Some(bridge) = pad::try_connect_existing_bridge(&self.http, &s.name).await {
+                    Ok(bridge)
+                } else {
+                    Ok(pad::PadTransport::Kernel {
+                        session_name: s.name.clone(),
+                        params: pad::PadKernelParams::for_scratchpad(
+                            self.http.clone(),
+                            &s.name,
+                            &s.url,
+                            &s.token,
+                        ),
+                    })
+                }
+            }
+        }
+    }
+
+    async fn list_fresh_sessions(&self) -> Vec<SessionState> {
+        let local = self.store.list();
+        if local.is_empty() {
+            return Vec::new();
+        }
+        let any_stale = local.values().any(|s| match s.token_expires_at {
+            Some(exp) => exp - Utc::now() <= Duration::minutes(5),
+            None => true,
+        });
+        let map = if any_stale {
+            match self.sync_sessions().await {
+                Ok((synced, _)) => synced,
+                Err(_) => local,
+            }
+        } else {
+            local
+        };
+        let mut active: Vec<SessionState> = map.into_values().collect();
+        active.sort_by(|a, b| a.name.cmp(&b.name));
+        active
+    }
+
+    fn sync_runtime_kernel_state(&self, name: &str, rt: &ColabRuntime) -> Result<()> {
+        let new_kid = rt.kernel_id.clone();
+        let new_sid = Some(rt.session_id.clone());
+        self.store.update_session(name, |entry| {
+            entry.kernel_id = new_kid;
+            entry.session_id = new_sid;
+        })?;
+        Ok(())
+    }
+
+    async fn force_refresh_session(&self, name: &str) -> Result<Option<SessionState>> {
+        let Some(prev) = self.store.get(name) else {
+            return Ok(None);
+        };
+        let client = self.client().await?;
+        let assignments = client.list_assignments(Some(&self.settings_store)).await?;
+        if let Some(found) = assignments.iter().find(|a| a.endpoint == prev.endpoint) {
+            let refreshed = self.store.refresh_session_credentials(
+                name,
+                &found.endpoint,
+                found.runtime_proxy_info.token.clone(),
+                found.runtime_proxy_info.url.clone(),
+                found.runtime_proxy_info.expires_at(),
+            )?;
+            if let Some(ref fresh) = refreshed {
+                pad::update_live_session_creds(name, &prev.url, &fresh.url, &fresh.token);
+            }
+            Ok(refreshed)
+        } else {
+            self.prune_session(name);
+            Ok(None)
+        }
+    }
+
     async fn get_fresh_session(
         &self,
         name: &str,
         ignore_missing: bool,
     ) -> Result<Option<SessionState>> {
         let mut s_opt = self.store.get(name);
-        if let Some(ref mut s) = s_opt {
+        if let Some(ref s) = s_opt {
             let needs_refresh = match s.token_expires_at {
                 Some(exp) => exp - Utc::now() <= Duration::minutes(5),
                 None => true,
             };
             if needs_refresh {
-                let client = self.client().await?;
-                let assignments = client.list_assignments(Some(&self.settings_store)).await?;
-                if let Some(found) = assignments.iter().find(|a| a.endpoint == s.endpoint) {
-                    s_opt = self.store.refresh_session_credentials(
-                        name,
-                        &found.endpoint,
-                        found.runtime_proxy_info.token.clone(),
-                        found.runtime_proxy_info.url.clone(),
-                        found.runtime_proxy_info.expires_at(),
-                    )?;
-                } else {
-                    self.prune_session(name);
-                    s_opt = None;
-                }
+                s_opt = self.force_refresh_session(name).await?;
             }
         }
         if s_opt.is_none() && !ignore_missing {
@@ -722,6 +878,37 @@ impl AppContext {
             std::process::exit(1);
         }
         Ok(s_opt)
+    }
+
+    /// On `HTTP 401`, forces a `list_assignments` lookup before pruning the session.
+    /// - `Ok(Some(fresh))` => proxy token rotated while VM is alive; caller can retry once.
+    /// - `Ok(None)` => runtime confirmed gone and pruned; caller should exit 1.
+    /// - `Err(())` => non-terminal error or live assignment with unchanged creds; keep session.
+    async fn recover_401_or_prune_terminal(
+        &self,
+        s: &SessionState,
+        err: &anyhow::Error,
+    ) -> std::result::Result<Option<SessionState>, ()> {
+        if is_unauthorized_error(err) {
+            match self.force_refresh_session(&s.name).await {
+                Ok(fresh_opt) => {
+                    let pair = fresh_opt
+                        .as_ref()
+                        .map(|f| (f.url.as_str(), f.token.as_str()));
+                    match plan_unauthorized_recovery(&s.url, &s.token, pair) {
+                        UnauthorizedRecoveryPlan::RetryWithRotatedCreds => Ok(fresh_opt),
+                        UnauthorizedRecoveryPlan::KeepSessionUnpruned => Err(()),
+                        UnauthorizedRecoveryPlan::PruneDeadAssignment => Ok(None),
+                    }
+                }
+                Err(_) => Err(()),
+            }
+        } else if is_terminal_error(err) {
+            self.prune_session(&s.name);
+            Ok(None)
+        } else {
+            Err(())
+        }
     }
 
     async fn require_fresh_session(&self, name: &str) -> Result<SessionState> {
@@ -782,6 +969,7 @@ impl AppContext {
         };
 
         self.store.add(&s)?;
+        pad::clear_local_pad_bridge_info(&name);
         let mut ev = json!({
             "endpoint": endpoint,
             "variant": s.variant,
@@ -807,9 +995,17 @@ impl AppContext {
             );
             let _ = rt.shutdown_kernel().await;
         }
+        if let Some((pad_kid, pad_sid)) = pad::load_persisted_pad_kernel_ids(name, &s.url) {
+            if Some(pad_kid.as_str()) != s.kernel_id.as_deref() {
+                let pad_rt =
+                    ColabRuntime::new(self.http.clone(), &s.url, &s.token, Some(pad_kid), pad_sid);
+                let _ = pad_rt.shutdown_kernel().await;
+            }
+        }
         let client = self.client().await?;
         client.unassign(&s.endpoint).await?;
         self.store.remove(name)?;
+        pad::clear_local_pad_bridge_info(name);
         self.history
             .log_event(name, "session_terminated", json!({ "reason": reason }));
         Ok(())
@@ -1455,17 +1651,11 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 Ok(())
             });
 
-            let active = ctx.store.list();
-            for mut s in active.values().cloned() {
-                s.token.clear();
-                s.token_expires_at = None;
-                let _ = ctx.store.add(&s);
-            }
-            if !active.is_empty() {
+            let active_count = ctx.store.clear_all_proxy_tokens().unwrap_or(0);
+            if active_count > 0 {
                 eprintln!(
-                   "[colab] Warning: {} local session(s) may still be running on the previous account.",
-                   active.len()
-               );
+                    "[colab] Warning: {active_count} local session(s) may still be running on the previous account."
+                );
             }
         }
 
@@ -1563,51 +1753,13 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
             action,
         } => {
             let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let name = ctx.resolve_session_name(session.as_deref()).await?;
+            let name = ctx.resolve_fast_session_name(session.as_deref()).await?;
             let Some(s) = ctx.get_fresh_session(&name, false).await? else {
                 eprintln!("[colab] Session '{name}' not found.");
                 std::process::exit(1);
             };
 
-            let kernel_params = pad::KernelFallbackParams {
-                http: ctx.http.clone(),
-                url: s.url.clone(),
-                token: s.token.clone(),
-                kernel_id: std::sync::Arc::new(std::sync::Mutex::new(s.kernel_id.clone())),
-                session_id: s.session_id.clone(),
-            };
-
-            let transport =
-                if let Some(bridge) = pad::try_connect_existing_bridge(&ctx.http, &s.name).await {
-                    bridge
-                } else if which::which("ssh").is_ok()
-                    && ssh::resolve_pubkey(identity.as_deref()).is_ok()
-                {
-                    match ssh::build_proxy_command_line_ext(
-                        &s.name,
-                        identity.as_deref(),
-                        "cmd",
-                        ctx.auth_provider,
-                        ctx.config_override.as_deref(),
-                        &ctx.proxy_forward_flags(),
-                    ) {
-                        Ok(proxy_cmd) => pad::PadTransport::Ssh {
-                            session_name: s.name.clone(),
-                            proxy_cmd,
-                            identity,
-                            kernel_fallback: Some(kernel_params),
-                        },
-                        Err(_) => pad::PadTransport::Kernel {
-                            session_name: s.name.clone(),
-                            params: kernel_params,
-                        },
-                    }
-                } else {
-                    pad::PadTransport::Kernel {
-                        session_name: s.name.clone(),
-                        params: kernel_params,
-                    }
-                };
+            let transport = ctx.build_pad_transport(&s, identity.as_deref()).await?;
 
             let repl_cmd = match action.unwrap_or(PadAction::Status) {
                 PadAction::Status => pad::PadReplCommand::Status,
@@ -1713,57 +1865,6 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
             action,
         } => {
             let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let build_dev_transport = |s: &SessionState| {
-                let http_cl = ctx.http.clone();
-                let id_cl = identity.clone();
-                let auth_p = ctx.auth_provider;
-                let cfg_ov = ctx.config_override.clone();
-                let p_flags = ctx.proxy_forward_flags();
-                let s_cl = s.clone();
-                async move {
-                    let kernel_params = pad::KernelFallbackParams {
-                        http: http_cl.clone(),
-                        url: s_cl.url.clone(),
-                        token: s_cl.token.clone(),
-                        kernel_id: std::sync::Arc::new(std::sync::Mutex::new(
-                            s_cl.kernel_id.clone(),
-                        )),
-                        session_id: s_cl.session_id.clone(),
-                    };
-                    if let Some(bridge) =
-                        pad::try_connect_existing_bridge(&http_cl, &s_cl.name).await
-                    {
-                        bridge
-                    } else if which::which("ssh").is_ok()
-                        && ssh::resolve_pubkey(id_cl.as_deref()).is_ok()
-                    {
-                        match ssh::build_proxy_command_line_ext(
-                            &s_cl.name,
-                            id_cl.as_deref(),
-                            "cmd",
-                            auth_p,
-                            cfg_ov.as_deref(),
-                            &p_flags,
-                        ) {
-                            Ok(proxy_cmd) => pad::PadTransport::Ssh {
-                                session_name: s_cl.name.clone(),
-                                proxy_cmd,
-                                identity: id_cl,
-                                kernel_fallback: Some(kernel_params),
-                            },
-                            Err(_) => pad::PadTransport::Kernel {
-                                session_name: s_cl.name.clone(),
-                                params: kernel_params,
-                            },
-                        }
-                    } else {
-                        pad::PadTransport::Kernel {
-                            session_name: s_cl.name.clone(),
-                            params: kernel_params,
-                        }
-                    }
-                }
-            };
 
             match action.unwrap_or(DevAction::Status {
                 session: None,
@@ -1775,16 +1876,35 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 } => {
                     let json_out = json_out || sub_json;
                     let session = session.or(sub_session);
-                    let local_sessions = ctx.store.list();
-                    let active_name = session.clone().or_else(|| {
+                    let mut local_sessions = ctx.store.list();
+                    let mut active_name = session.clone().or_else(|| {
                         if local_sessions.len() == 1 {
                             local_sessions.keys().next().cloned()
                         } else {
                             None
                         }
                     });
+                    if let Some(sn) = active_name.clone() {
+                        match ctx.get_fresh_session(&sn, true).await {
+                            Ok(Some(fresh)) => {
+                                local_sessions.insert(sn, fresh);
+                            }
+                            Ok(None) => {
+                                local_sessions = ctx.store.list();
+                                if session.is_none() {
+                                    active_name = None;
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
                     let bridge_info = match active_name.as_deref() {
-                        Some(sn) => pad::probe_bridge_descriptor(&ctx.http, sn).await,
+                        Some(sn) => {
+                            let rt_creds = local_sessions
+                                .get(sn)
+                                .map(|s| (s.url.as_str(), s.token.as_str()));
+                            pad::probe_bridge_descriptor_with_runtime(&ctx.http, sn, rt_creds).await
+                        }
                         None => json!({ "present": false, "healthy": false }),
                     };
                     let settings = ctx.settings_store.load();
@@ -1819,10 +1939,11 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                             workspace_root.display()
                         );
                         println!(
-                            "  session: {} (tracked: {}) | mux bridge healthy: {} | ssh ready: {} | keepalive: {}",
+                            "  session: {} (tracked: {}) | mux bridge healthy: {} | pad kernel: {} | ssh ready: {} | keepalive: {}",
                             active_name.as_deref().unwrap_or("none"),
                             local_sessions.len(),
                             bridge_info["healthy"].as_bool().unwrap_or(false),
+                            if bridge_info["pad_kernel_id"].is_string() { "warm" } else { "cold" },
                             ssh_ready,
                             if pad::is_runtime_keepalive_enabled() { "on" } else { "off" }
                         );
@@ -1856,12 +1977,12 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                     let json_out = json_out || sub_json;
                     let session = session.or(sub_session);
                     let t0 = std::time::Instant::now();
-                    let name = ctx.resolve_session_name(session.as_deref()).await?;
+                    let name = ctx.resolve_fast_session_name(session.as_deref()).await?;
                     let Some(s) = ctx.get_fresh_session(&name, false).await? else {
                         eprintln!("[colab] Session '{name}' not found.");
                         std::process::exit(1);
                     };
-                    let transport = build_dev_transport(&s).await;
+                    let transport = ctx.build_pad_transport(&s, identity.as_deref()).await?;
                     let tx_kind = transport.kind_label();
                     let _ = pad::ensure_ctl_script(&transport).await;
                     let cmd_joined = join_remote_shell_argv(&command);
@@ -1940,12 +2061,12 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                     let session = session.or(sub_session);
                     let t0 = std::time::Instant::now();
                     let maybe_tx = if pull_before || push_after {
-                        let name = ctx.resolve_session_name(session.as_deref()).await?;
+                        let name = ctx.resolve_fast_session_name(session.as_deref()).await?;
                         let Some(s) = ctx.get_fresh_session(&name, false).await? else {
                             eprintln!("[colab] Session '{name}' not found.");
                             std::process::exit(1);
                         };
-                        Some(build_dev_transport(&s).await)
+                        Some(ctx.build_pad_transport(&s, identity.as_deref()).await?)
                     } else {
                         None
                     };
@@ -2163,11 +2284,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                         found.endpoint, found.accelerator
                     );
                     client.unassign(&found.endpoint).await?;
-                    for (loc_name, loc_s) in ctx.store.list() {
-                        if loc_s.endpoint == found.endpoint {
-                            let _ = ctx.store.remove(&loc_name);
-                        }
-                    }
+                    let _ = ctx.store.remove_by_endpoint(&found.endpoint);
                     println!("[colab] Session terminated.");
                 }
                 Err(ambiguous) => {
@@ -2186,7 +2303,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
 
         Commands::RestartKernel { session } => {
             let name = ctx.resolve_session_name(session.as_deref()).await?;
-            let mut s = ctx.require_fresh_session(&name).await?;
+            let s = ctx.require_fresh_session(&name).await?;
             let mut rt = ColabRuntime::new(
                 ctx.http.clone(),
                 &s.url,
@@ -2194,10 +2311,28 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 s.kernel_id.clone(),
                 s.session_id.clone(),
             );
-            rt.restart_kernel().await?;
-            s.kernel_id = rt.kernel_id;
-            s.session_id = Some(rt.session_id);
-            ctx.store.add(&s)?;
+            if let Err(e) = rt.restart_kernel().await {
+                match ctx.recover_401_or_prune_terminal(&s, &e).await {
+                    Ok(Some(fresh)) => {
+                        rt = ColabRuntime::new(
+                            ctx.http.clone(),
+                            &fresh.url,
+                            &fresh.token,
+                            fresh.kernel_id.clone(),
+                            fresh.session_id.clone(),
+                        );
+                        rt.restart_kernel().await?;
+                    }
+                    Ok(None) => {
+                        eprintln!(
+                            "[colab] Session '{name}' appears to be lost (404/401). Cleaning up."
+                        );
+                        std::process::exit(1);
+                    }
+                    Err(()) => return Err(e),
+                }
+            }
+            ctx.sync_runtime_kernel_state(&name, &rt)?;
         }
 
         Commands::Url {
@@ -2366,7 +2501,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
             let envs = parse_env_vars(&env);
             let env_prelude = build_env_prelude(&envs);
             let name = ctx.resolve_session_name(session.as_deref()).await?;
-            let mut s = ctx.require_fresh_session(&name).await?;
+            let s = ctx.require_fresh_session(&name).await?;
 
             let mut notebook_json: Option<Value> = None;
             // (cell_index_in_nb, code_str, optional_id)
@@ -2423,33 +2558,18 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 s.session_id.clone(),
             );
 
-            if let Err(e) = rt
-               .execute_code(
-                   "import os, warnings; warnings.filterwarnings('ignore', message='To exit: use'); \
-                   os.makedirs('/content', exist_ok=True); os.chdir('/content')",
-                   false,
-                   Some(30.0),
-                   None,
-                   None,
-               )
-               .await
-           {
-               if is_terminal_error(&e) {
-                   eprintln!("[colab] Session '{name}' appears to be lost (404/401). Cleaning up.");
-                   ctx.prune_session(&name);
-                   std::process::exit(1);
-               }
-               return Err(e);
-           }
+            const EXEC_PREFLIGHT_PY: &str =
+                "import os, warnings; warnings.filterwarnings('ignore', message='To exit: use'); \
+                os.makedirs('/content', exist_ok=True); os.chdir('/content')";
 
-            s.kernel_id = rt.kernel_id.clone();
-            s.session_id = Some(rt.session_id.clone());
             let label = file
                 .as_ref()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_else(|| "stdin".to_string());
-            s.running = Some(format!("exec({label})"));
-            ctx.store.add(&s)?;
+            let running_tag = format!("exec({label})");
+            ctx.store.update_session(&name, |entry| {
+                entry.running = Some(running_tag);
+            })?;
             let _running_guard = SessionRunningGuard::new(&ctx.store, &name);
 
             let title_re = Regex::new(r"(?m)^\s*#\s*@title\s+(.*)").unwrap();
@@ -2477,21 +2597,66 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                     );
                 }
 
-                s.last_execution = Some((
+                let last_exec = (
                     label.clone(),
                     identifier,
                     Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-                ));
-                ctx.store.add(&s)?;
+                );
+                ctx.store.update_session(&name, |entry| {
+                    entry.last_execution = Some(last_exec);
+                })?;
 
                 let img_ref = output_image.as_deref();
-                let mut hook = |out: &Value| render_output_item(out, img_ref, true);
-                let outputs = tokio::select! {
-                    res = rt.execute_code(&full_code, false, Some(timeout), Some(&mut hook), None) => res?,
-                    _ = tokio::signal::ctrl_c() => {
-                        anyhow::bail!("Execution interrupted by Ctrl+C");
+                let setup_py = (step_idx == 0).then_some(EXEC_PREFLIGHT_PY);
+                let mut cell_res = {
+                    let mut hook = |out: &Value| render_output_item(out, img_ref, true);
+                    tokio::select! {
+                        res = rt.execute_code_with_setup(setup_py, None, &full_code, false, Some(timeout), Some(&mut hook), None) => res,
+                        _ = tokio::signal::ctrl_c() => {
+                            Err(anyhow::anyhow!("Execution interrupted by Ctrl+C"))
+                        }
                     }
                 };
+                if step_idx == 0 {
+                    if let Err(ref e) = cell_res {
+                        match ctx.recover_401_or_prune_terminal(&s, e).await {
+                            Ok(Some(fresh)) => {
+                                rt = ColabRuntime::new(
+                                    ctx.http.clone(),
+                                    &fresh.url,
+                                    &fresh.token,
+                                    fresh.kernel_id.clone(),
+                                    fresh.session_id.clone(),
+                                );
+                                let mut hook = |out: &Value| render_output_item(out, img_ref, true);
+                                cell_res = tokio::select! {
+                                    res = rt.execute_code_with_setup(setup_py, None, &full_code, false, Some(timeout), Some(&mut hook), None) => res,
+                                    _ = tokio::signal::ctrl_c() => {
+                                        Err(anyhow::anyhow!("Execution interrupted by Ctrl+C"))
+                                    }
+                                };
+                                if let Err(ref e2) = cell_res {
+                                    if is_terminal_error(e2) {
+                                        eprintln!(
+                                            "[colab] Session '{name}' appears to be lost (404/401). Cleaning up."
+                                        );
+                                        ctx.prune_session(&name);
+                                        std::process::exit(1);
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                eprintln!(
+                                    "[colab] Session '{name}' appears to be lost (404/401). Cleaning up."
+                                );
+                                std::process::exit(1);
+                            }
+                            Err(()) => {}
+                        }
+                    }
+                }
+                let _ = ctx.sync_runtime_kernel_state(&name, &rt);
+                let outputs = cell_res?;
 
                 if let (Some(nb), Some(cidx)) = (notebook_json.as_mut(), nb_cell_idx) {
                     nb["cells"][*cidx]["outputs"] = Value::Array(outputs.clone());
@@ -2515,8 +2680,13 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 }
             }
 
-            s.running = None;
-            ctx.store.add(&s)?;
+            let end_kid = rt.kernel_id.clone();
+            let end_sid = Some(rt.session_id.clone());
+            ctx.store.update_session(&name, |entry| {
+                entry.running = None;
+                entry.kernel_id = end_kid;
+                entry.session_id = end_sid;
+            })?;
             drop(_running_guard);
 
             if let (Some(nb), Some(fpath)) = (notebook_json, file.as_ref()) {
@@ -2539,7 +2709,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
             output_image,
         } => {
             let name = ctx.resolve_session_name(session.as_deref()).await?;
-            let mut s = ctx.require_fresh_session(&name).await?;
+            let s = ctx.require_fresh_session(&name).await?;
             let mut rt = ColabRuntime::new(
                 ctx.http.clone(),
                 &s.url,
@@ -2548,28 +2718,8 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 s.session_id.clone(),
             );
 
-            if let Err(e) = rt
-                .execute_code(
-                    "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')",
-                    false,
-                    Some(30.0),
-                    None,
-                    None,
-                )
-                .await
-            {
-                if is_terminal_error(&e) {
-                    eprintln!(
-                        "[colab] Session '{name}' appears to be lost (404/401). Cleaning up."
-                    );
-                    ctx.prune_session(&name);
-                    std::process::exit(1);
-                }
-                return Err(e);
-            }
-
-            s.kernel_id = rt.kernel_id.clone();
-            s.session_id = Some(rt.session_id.clone());
+            const REPL_PREFLIGHT_PY: &str =
+                "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')";
 
             if !io::stdin().is_terminal() {
                 let mut piped = String::new();
@@ -2578,10 +2728,62 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                     return Ok(());
                 }
                 let img_ref = output_image.as_deref();
-                let mut hook = |out: &Value| render_output_item(out, img_ref, false);
-                let outputs = rt
-                    .execute_code(&piped, false, None, Some(&mut hook), None)
-                    .await?;
+                let mut piped_res = {
+                    let mut hook = |out: &Value| render_output_item(out, img_ref, false);
+                    rt.execute_code_with_setup(
+                        Some(REPL_PREFLIGHT_PY),
+                        None,
+                        &piped,
+                        false,
+                        None,
+                        Some(&mut hook),
+                        None,
+                    )
+                    .await
+                };
+                if let Err(ref e) = piped_res {
+                    match ctx.recover_401_or_prune_terminal(&s, e).await {
+                        Ok(Some(fresh)) => {
+                            rt = ColabRuntime::new(
+                                ctx.http.clone(),
+                                &fresh.url,
+                                &fresh.token,
+                                fresh.kernel_id.clone(),
+                                fresh.session_id.clone(),
+                            );
+                            let mut hook = |out: &Value| render_output_item(out, img_ref, false);
+                            piped_res = rt
+                                .execute_code_with_setup(
+                                    Some(REPL_PREFLIGHT_PY),
+                                    None,
+                                    &piped,
+                                    false,
+                                    None,
+                                    Some(&mut hook),
+                                    None,
+                                )
+                                .await;
+                            if let Err(ref e2) = piped_res {
+                                if is_terminal_error(e2) {
+                                    eprintln!(
+                                        "[colab] Session '{name}' appears to be lost (404/401). Cleaning up."
+                                    );
+                                    ctx.prune_session(&name);
+                                    std::process::exit(1);
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            eprintln!(
+                                "[colab] Session '{name}' appears to be lost (404/401). Cleaning up."
+                            );
+                            std::process::exit(1);
+                        }
+                        Err(()) => {}
+                    }
+                }
+                ctx.sync_runtime_kernel_state(&name, &rt)?;
+                let outputs = piped_res?;
                 ctx.history.log_event(
                     &name,
                     "execution",
@@ -2591,8 +2793,51 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 return Ok(());
             }
 
-            s.running = Some("repl".to_string());
-            ctx.store.add(&s)?;
+            if let Err(e) = rt
+                .execute_code(REPL_PREFLIGHT_PY, false, Some(30.0), None, None)
+                .await
+            {
+                match ctx.recover_401_or_prune_terminal(&s, &e).await {
+                    Ok(Some(fresh)) => {
+                        rt = ColabRuntime::new(
+                            ctx.http.clone(),
+                            &fresh.url,
+                            &fresh.token,
+                            fresh.kernel_id.clone(),
+                            fresh.session_id.clone(),
+                        );
+                        if let Err(e2) = rt
+                            .execute_code(REPL_PREFLIGHT_PY, false, Some(30.0), None, None)
+                            .await
+                        {
+                            if is_terminal_error(&e2) {
+                                eprintln!(
+                                    "[colab] Session '{name}' appears to be lost (404/401). Cleaning up."
+                                );
+                                ctx.prune_session(&name);
+                                std::process::exit(1);
+                            }
+                            return Err(e2);
+                        }
+                    }
+                    Ok(None) => {
+                        eprintln!(
+                            "[colab] Session '{name}' appears to be lost (404/401). Cleaning up."
+                        );
+                        std::process::exit(1);
+                    }
+                    Err(()) => return Err(e),
+                }
+            }
+
+            let new_kid = rt.kernel_id.clone();
+            let new_sid = Some(rt.session_id.clone());
+
+            ctx.store.update_session(&name, |entry| {
+                entry.kernel_id = new_kid;
+                entry.session_id = new_sid;
+                entry.running = Some("repl".to_string());
+            })?;
             let _running_guard = SessionRunningGuard::new(&ctx.store, &name);
             ctx.history.log_event(&name, "repl_started", json!({}));
 
@@ -2613,19 +2858,22 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                             break;
                         }
                         let _ = rl.add_history_entry(code);
-                        s.last_execution = Some((
+                        let last_exec = (
                             "REPL".to_string(),
                             None,
                             Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-                        ));
-                        let _ = ctx.store.add(&s);
+                        );
+                        let _ = ctx.store.update_session(&name, |entry| {
+                            entry.last_execution = Some(last_exec);
+                        });
 
                         let img_ref = output_image.as_deref();
                         let mut hook = |out: &Value| render_output_item(out, img_ref, false);
-                        match rt
+                        let step_res = rt
                             .execute_code(code, false, None, Some(&mut hook), None)
-                            .await
-                        {
+                            .await;
+                        let _ = ctx.sync_runtime_kernel_state(&name, &rt);
+                        match step_res {
                             Ok(outputs) => {
                                 println!();
                                 ctx.history.log_event(
@@ -2649,8 +2897,13 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 }
             }
 
-            s.running = None;
-            ctx.store.add(&s)?;
+            let end_kid = rt.kernel_id;
+            let end_sid = Some(rt.session_id);
+            ctx.store.update_session(&name, |entry| {
+                entry.running = None;
+                entry.kernel_id = end_kid;
+                entry.session_id = end_sid;
+            })?;
             println!("[*] Goodbye!");
         }
 
@@ -2732,28 +2985,36 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
             let mut cleanup_reason = "run_completed";
 
             let exec_res: Result<()> = async {
-                rt.execute_code(
-                    "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')",
-                    false,
-                    Some(30.0),
-                    None,
-                    None,
-                )
-                .await?;
+                let _ = rt.create_kernel().await?;
 
                 s.kernel_id = rt.kernel_id.clone();
                 s.session_id = Some(rt.session_id.clone());
-                s.running = Some(format!("run({basename})"));
-                s.last_execution = Some((
+                let run_tag = format!("run({basename})");
+                let last_exec = (
                     script.to_string_lossy().to_string(),
                     None,
                     Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-                ));
-                ctx.store.add(&s)?;
+                );
+                s.running = Some(run_tag.clone());
+                s.last_execution = Some(last_exec.clone());
+                ctx.store.update_session(&name, |entry| {
+                    entry.kernel_id = s.kernel_id.clone();
+                    entry.session_id = s.session_id.clone();
+                    entry.running = Some(run_tag);
+                    entry.last_execution = Some(last_exec);
+                })?;
 
                 let mut hook = |out: &Value| render_output_item(out, None, true);
                 let outputs = rt
-                    .execute_code(&payload, false, Some(timeout), Some(&mut hook), None)
+                    .execute_code_with_setup(
+                        Some("import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')"),
+                        None,
+                        &payload,
+                        false,
+                        Some(timeout),
+                        Some(&mut hook),
+                        None,
+                    )
                     .await?;
 
                 exit_code = exit_code_from_outputs(&outputs);
@@ -2775,7 +3036,9 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
             }
 
             s.running = None;
-            let _ = ctx.store.add(&s);
+            let _ = ctx.store.update_session(&name, |entry| {
+                entry.running = None;
+            });
 
             if !keep {
                 if let Err(e) = ctx.stop_one(&name, &s, cleanup_reason).await {
@@ -2803,7 +3066,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 eprintln!("[colab] No packages or requirements specified.");
                 std::process::exit(1);
             }
-            let mut s = ctx.require_fresh_session(&name).await?;
+            let s = ctx.require_fresh_session(&name).await?;
             let mut cmd_items = Vec::new();
 
             if let Some(req_file) = requirement {
@@ -2840,8 +3103,9 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
             );
 
             println!("[colab] Installing packages on {name} (preferring uv)...");
-            s.running = Some("automation(install)".to_string());
-            ctx.store.add(&s)?;
+            ctx.store.update_session(&name, |entry| {
+                entry.running = Some("automation(install)".to_string());
+            })?;
             let _running_guard = SessionRunningGuard::new(&ctx.store, &name);
             ctx.history.log_event(
                 &name,
@@ -2860,10 +3124,13 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
             let result = rt
                 .execute_code(&code, false, None, Some(&mut hook), None)
                 .await;
-            s.running = None;
-            s.kernel_id = rt.kernel_id;
-            s.session_id = Some(rt.session_id);
-            ctx.store.add(&s)?;
+            let new_kid = rt.kernel_id;
+            let new_sid = Some(rt.session_id);
+            ctx.store.update_session(&name, |entry| {
+                entry.running = None;
+                entry.kernel_id = new_kid;
+                entry.session_id = new_sid;
+            })?;
             let outputs = result?;
             ctx.history.log_event(
                 &name,
@@ -2876,13 +3143,14 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
 
         Commands::Drivemount { session, path } => {
             let name = ctx.resolve_session_name(session.as_deref()).await?;
-            let mut s = ctx.require_fresh_session(&name).await?;
+            let s = ctx.require_fresh_session(&name).await?;
             let client = ctx.client().await?;
             let code = format!("from google.colab import drive\ndrive.mount({path:?})");
 
             println!("[colab] Mounting Google Drive to '{path}' on {name}...");
-            s.running = Some("automation(drivemount)".to_string());
-            ctx.store.add(&s)?;
+            ctx.store.update_session(&name, |entry| {
+                entry.running = Some("automation(drivemount)".to_string());
+            })?;
             let _running_guard = SessionRunningGuard::new(&ctx.store, &name);
             ctx.history.log_event(
                 &name,
@@ -2908,10 +3176,13 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 )
                 .await;
 
-            s.running = None;
-            s.kernel_id = rt.kernel_id;
-            s.session_id = Some(rt.session_id);
-            ctx.store.add(&s)?;
+            let new_kid = rt.kernel_id;
+            let new_sid = Some(rt.session_id);
+            ctx.store.update_session(&name, |entry| {
+                entry.running = None;
+                entry.kernel_id = new_kid;
+                entry.session_id = new_sid;
+            })?;
             let outputs = result?;
             ctx.history.log_event(
                 &name,
@@ -2923,7 +3194,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
 
         Commands::Auth { session } => {
             let name = ctx.resolve_session_name(session.as_deref()).await?;
-            let mut s = ctx.require_fresh_session(&name).await?;
+            let s = ctx.require_fresh_session(&name).await?;
             let code = "import os\nos.environ['USE_AUTH_EPHEM'] = '0'\nfrom google.colab import auth\nauth.authenticate_user()";
             println!("[colab] Starting Google Auth flow on {name}...");
             let mut rt = ColabRuntime::new(
@@ -2934,16 +3205,16 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                 s.session_id.clone(),
             );
             let mut hook = |out: &Value| render_output_item(out, None, false);
-            let outputs = rt
+            let auth_res = rt
                 .execute_code(code, true, Some(600.0), Some(&mut hook), None)
-                .await?;
+                .await;
+            ctx.sync_runtime_kernel_state(&name, &rt)?;
+            let outputs = auth_res?;
             ctx.history.log_event(
                 &name,
                 "automation_result",
                 json!({ "op": "auth", "outputs": outputs }),
             );
-            s.kernel_id = rt.kernel_id;
-            ctx.store.add(&s)?;
             exit_on_kernel_error(&outputs);
         }
 
@@ -3092,6 +3363,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
 
             // 2. OpenSSH ProxyCommand WebSocket-stdio bridge mode (`--proxy-mode`)
             if proxy_mode {
+                auth::set_noninteractive_mode(true);
                 let (s, created) = if ssh_mode == "cmd" {
                     let name = ctx.resolve_session_name(session.as_deref()).await?;
                     (ctx.require_fresh_session(&name).await?, false)
@@ -3196,45 +3468,48 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
         } => {
             let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
-            let chosen = if endpoint.is_some() {
-                None
+            let (chosen, refreshed) = if endpoint.is_some() {
+                (None, Vec::new())
             } else {
-                let mut active: Vec<SessionState> = ctx.store.list().into_values().collect();
-                active.sort_by(|a, b| a.name.cmp(&b.name));
-
-                let mut refreshed = Vec::new();
-                for s in active {
-                    if let Ok(Some(fresh)) = ctx.get_fresh_session(&s.name, false).await {
-                        refreshed.push(fresh);
-                    }
-                }
-
                 if let Some(ref sname) = session {
                     state::validate_session_name(sname)?;
                 }
-                chat::pick_or_bootstrap_session(&refreshed, session.as_deref(), &workspace_root)?
+                let refreshed = ctx.list_fresh_sessions().await;
+                let picked = chat::pick_or_bootstrap_session(
+                    &refreshed,
+                    session.as_deref(),
+                    &workspace_root,
+                )?;
+                (picked, refreshed)
             };
 
-            let pad_kernel_fb = match chosen.as_deref() {
-                Some(sn) => ctx
-                    .get_fresh_session(sn, true)
-                    .await
-                    .ok()
-                    .flatten()
-                    .or_else(|| ctx.store.get(sn))
-                    .map(|s| pad::KernelFallbackParams {
-                        http: ctx.http.clone(),
-                        url: s.url,
-                        token: s.token,
-                        kernel_id: std::sync::Arc::new(std::sync::Mutex::new(s.kernel_id)),
-                        session_id: s.session_id,
-                    }),
+            let pad_kernel = match chosen.as_deref() {
+                Some(sn) => {
+                    let existing = refreshed.into_iter().find(|s| s.name == sn);
+                    let resolved = match existing {
+                        Some(s) => Some(s),
+                        None => ctx
+                            .get_fresh_session(sn, true)
+                            .await
+                            .ok()
+                            .flatten()
+                            .or_else(|| ctx.store.get(sn)),
+                    };
+                    resolved.map(|s| {
+                        pad::PadKernelParams::for_scratchpad(
+                            ctx.http.clone(),
+                            &s.name,
+                            &s.url,
+                            &s.token,
+                        )
+                    })
+                }
                 None => None,
             };
             async {
                 let ka_session = chosen.clone();
-                let ka_fb = pad_kernel_fb.clone();
-                let chat_fut = chat::run_chat_with_kernel_fallback(
+                let ka_kernel = pad_kernel.clone();
+                let chat_fut = chat::run_chat_with_pad_kernel(
                     chat::ChatOptions {
                         identity,
                         port,
@@ -3257,15 +3532,15 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                     ctx.auth_provider,
                     ctx.config_override.as_deref(),
                     &workspace_root,
-                    pad_kernel_fb,
+                    pad_kernel,
                 );
                 let keepalive_fut = async {
                     if !pad::is_runtime_keepalive_enabled() {
                         std::future::pending::<()>().await;
                     }
-                    match (ka_session.as_deref(), ka_fb.as_ref()) {
-                        (Some(sn), Some(fb)) => {
-                            let seed_url = fb.url.clone();
+                    match (ka_session.as_deref(), ka_kernel.as_ref()) {
+                        (Some(sn), Some(kp)) => {
+                            let seed_url = kp.url.clone();
                             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                             if let Ok(Some(fresh)) = ctx.get_fresh_session(sn, true).await {
                                 pad::update_live_session_creds(
@@ -3275,7 +3550,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                                     &fresh.token,
                                 );
                             }
-                            let _ = pad::touch_runtime_keepalive(sn, fb).await;
+                            let _ = pad::touch_runtime_keepalive(sn, kp).await;
                             let mut tick =
                                 tokio::time::interval(std::time::Duration::from_secs(240));
                             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -3290,7 +3565,7 @@ async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
                                         &fresh.token,
                                     );
                                 }
-                                let _ = pad::touch_runtime_keepalive(sn, fb).await;
+                                let _ = pad::touch_runtime_keepalive(sn, kp).await;
                             }
                         }
                         _ => std::future::pending::<()>().await,
@@ -3633,5 +3908,32 @@ mod flag_tests {
             split_editor_command("\"C:\\Program Files\\VS Code\\Code.exe\" --wait -n").unwrap();
         assert_eq!(ed_prog, "C:\\Program Files\\VS Code\\Code.exe");
         assert_eq!(ed_args, vec!["--wait", "-n"]);
+
+        assert_eq!(
+            plan_unauthorized_recovery(
+                "https://m-s-1.googleusercontent.com",
+                "tok-old",
+                Some(("https://m-s-1.googleusercontent.com", "tok-rotated")),
+            ),
+            UnauthorizedRecoveryPlan::RetryWithRotatedCreds
+        );
+        assert_eq!(
+            plan_unauthorized_recovery(
+                "https://m-s-1.googleusercontent.com",
+                "tok-same",
+                Some(("https://m-s-1.googleusercontent.com", "tok-same")),
+            ),
+            UnauthorizedRecoveryPlan::KeepSessionUnpruned
+        );
+        assert_eq!(
+            plan_unauthorized_recovery("https://m-s-1.googleusercontent.com", "tok-old", None),
+            UnauthorizedRecoveryPlan::PruneDeadAssignment
+        );
+        assert!(is_unauthorized_error(&anyhow::anyhow!(
+            "HTTP 401: Runtime proxy token expired or invalid"
+        )));
+        assert!(!is_unauthorized_error(&anyhow::anyhow!(
+            "HTTP 404: Runtime session lost"
+        )));
     }
 }

@@ -810,6 +810,20 @@ fn validate_resolved_host_addrs(
     Ok(())
 }
 
+fn shared_no_redirect_ip_client() -> Option<&'static Client> {
+    static IP_CLIENT: OnceLock<Option<Client>> = OnceLock::new();
+    IP_CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
 async fn fetch_autonomous_response_inner<F, Fut>(
     start_url: &Url,
     is_forbidden: fn(IpAddr) -> bool,
@@ -828,27 +842,45 @@ where
             .trim_matches(['[', ']'])
             .to_string();
 
-        let mut builder = Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::none());
-
-        if host.parse::<IpAddr>().is_err() {
+        let resp = if host.parse::<IpAddr>().is_err() {
             let port = current.port_or_known_default().unwrap_or(443);
             let addrs = resolve_fn(host.clone(), port).await?;
             validate_resolved_host_addrs(&host, &addrs, is_forbidden)?;
-            builder = builder.resolve_to_addrs(&host, &addrs);
-        }
-
-        let hop_client = builder
-            .build()
-            .context("Failed building pinned HTTP client")?;
-        let resp = hop_client
-            .get(current.clone())
-            .header("User-Agent", COLAB_USER_AGENT)
-            .send()
-            .await
-            .with_context(|| format!("HTTP GET failed for {current}"))?;
+            let hop_client = Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(15))
+                .pool_max_idle_per_host(0)
+                .redirect(reqwest::redirect::Policy::none())
+                .resolve_to_addrs(&host, &addrs)
+                .build()
+                .context("Failed building pinned HTTP client")?;
+            hop_client
+                .get(current.clone())
+                .header("User-Agent", COLAB_USER_AGENT)
+                .send()
+                .await
+                .with_context(|| format!("HTTP GET failed for {current}"))?
+        } else if let Some(ip_client) = shared_no_redirect_ip_client() {
+            ip_client
+                .get(current.clone())
+                .header("User-Agent", COLAB_USER_AGENT)
+                .send()
+                .await
+                .with_context(|| format!("HTTP GET failed for {current}"))?
+        } else {
+            Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(15))
+                .pool_max_idle_per_host(0)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .context("Failed building HTTP client")?
+                .get(current.clone())
+                .header("User-Agent", COLAB_USER_AGENT)
+                .send()
+                .await
+                .with_context(|| format!("HTTP GET failed for {current}"))?
+        };
 
         if resp.status().is_redirection() {
             if hop >= 5 {
@@ -1217,7 +1249,9 @@ async fn gh_get(http: &Client, api_url: &str, accept: &str) -> Result<reqwest::R
         .with_context(|| format!("GitHub request failed: {api_url}"))?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_response_text_capped(resp, 16 * 1024)
+            .await
+            .unwrap_or_default();
         bail!(
             "GitHub API HTTP {status} on {api_url}: {}",
             body.chars().take(200).collect::<String>()
@@ -1331,7 +1365,9 @@ pub async fn fetch_github_target(
             )
             .await
             {
-                Ok(r) => r.text().await.unwrap_or_default(),
+                Ok(r) => read_response_text_capped(r, MAX_EXTERNAL_HTML_DOWNLOAD_BYTES)
+                    .await
+                    .unwrap_or_default(),
                 Err(_) => String::new(),
             };
             let summary = format!(
@@ -1456,14 +1492,14 @@ pub async fn fetch_github_target(
         }
         GitHubTarget::Commit { owner, repo, sha } => {
             let (spdx, _) = ensure_repo_meta(http, ledger, owner, repo).await?;
-            let diff = gh_get(
+            let diff_resp = gh_get(
                 http,
                 &format!("{GH_API_BASE}/repos/{owner}/{repo}/commits/{sha}"),
                 "application/vnd.github.diff",
             )
-            .await?
-            .text()
             .await?;
+            let diff =
+                read_response_text_capped(diff_resp, MAX_EXTERNAL_HTML_DOWNLOAD_BYTES).await?;
             let short_sha: String = sha.chars().take(10).collect();
             (format!("{owner}/{repo}@{short_sha}"), spdx, diff, true)
         }
@@ -2752,7 +2788,10 @@ pub async fn fetch_package_target(
                         .await
                     {
                         if c_resp.status().is_success() {
-                            if let Ok(txt) = c_resp.text().await {
+                            if let Ok(txt) =
+                                read_response_text_capped(c_resp, MAX_EXTERNAL_HTML_DOWNLOAD_BYTES)
+                                    .await
+                            {
                                 if !txt.trim().is_empty() {
                                     readme_raw = txt;
                                     break;
@@ -2776,14 +2815,18 @@ pub async fn fetch_package_target(
                     if p_resp.status().is_success()
                         && p_resp.content_length().unwrap_or(0) <= 2_500_000
                     {
-                        if let Ok(p_json) = p_resp.json::<Value>().await {
-                            if let Some(rm) = p_json
-                                .get("readme")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty() && *s != "ERROR: No README data found!")
-                            {
-                                readme_raw = rm.to_string();
+                        if let Ok(raw_pack) = read_response_text_capped(p_resp, 2_500_000).await {
+                            if let Ok(p_json) = serde_json::from_str::<Value>(&raw_pack) {
+                                if let Some(rm) = p_json
+                                    .get("readme")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| {
+                                        !s.is_empty() && *s != "ERROR: No README data found!"
+                                    })
+                                {
+                                    readme_raw = rm.to_string();
+                                }
                             }
                         }
                     }
@@ -3226,7 +3269,9 @@ async fn search_web_and_github(http: &Client, query: &str, scope: &str) -> Resul
         .await
     {
         if resp.status().is_success() {
-            if let Ok(html) = resp.text().await {
+            if let Ok(html) =
+                read_response_text_capped(resp, MAX_EXTERNAL_HTML_DOWNLOAD_BYTES).await
+            {
                 let hits = parse_ddg_lite_results(&html, 6);
                 if !hits.is_empty() {
                     let mut out = format!("Web search results for '{query}':\n");

@@ -1988,7 +1988,7 @@ impl TurnMetrics {
                 self.prompt_total_override = Some(pt);
             }
             if let Some(ct) = u.get("completion_tokens").and_then(Value::as_u64) {
-                if self.gen_tokens.is_none() {
+                if val.get("timings").is_none() || self.gen_tokens.is_none() {
                     self.gen_tokens = Some(ct);
                 }
             }
@@ -2203,6 +2203,28 @@ impl Default for ContextStats {
     }
 }
 
+fn estimate_tool_schema_overhead_tokens(
+    web_enabled: bool,
+    pad_enabled: bool,
+    win_enabled: bool,
+    emoji_off_hint: bool,
+) -> u64 {
+    let mut tok = 0u64;
+    if web_enabled {
+        tok += 420;
+    }
+    if pad_enabled {
+        tok += 520;
+    }
+    if win_enabled {
+        tok += 240;
+    }
+    if emoji_off_hint {
+        tok += 12;
+    }
+    tok
+}
+
 impl ContextStats {
     fn estimate_tokens(&self, bytes: usize) -> u64 {
         if bytes == 0 {
@@ -2223,12 +2245,24 @@ impl ContextStats {
             .sum()
     }
 
+    #[allow(dead_code)]
     fn observe_turn(
         &mut self,
         history_after_reply: &[ChatMessage],
         reply_bytes: usize,
         metrics: &TurnMetrics,
         web_enabled: bool,
+    ) {
+        let overhead = estimate_tool_schema_overhead_tokens(web_enabled, false, false, false);
+        self.observe_turn_with_overhead(history_after_reply, reply_bytes, metrics, overhead);
+    }
+
+    fn observe_turn_with_overhead(
+        &mut self,
+        history_after_reply: &[ChatMessage],
+        reply_bytes: usize,
+        metrics: &TurnMetrics,
+        schema_overhead: u64,
     ) {
         // Multi-hop tool turns carry transient `role: "tool"` payloads in server timings that
         // are not stored in `history_after_reply`; skip ratio calibration on those turns.
@@ -2246,7 +2280,6 @@ impl ContextStats {
                 .iter()
                 .map(|m| m.content.len() + 16)
                 .sum();
-            let schema_overhead = if web_enabled { 420u64 } else { 0u64 };
             let net_prompt_tok = prompt_tok.saturating_sub(schema_overhead);
 
             if prompt_bytes >= 512 && net_prompt_tok > 0 {
@@ -2739,7 +2772,7 @@ pub async fn run_chat(
     config_override: Option<&Path>,
     workspace_root: &Path,
 ) -> Result<()> {
-    run_chat_with_kernel_fallback(
+    run_chat_with_pad_kernel(
         opts,
         session_name,
         auth_provider,
@@ -2750,17 +2783,19 @@ pub async fn run_chat(
     .await
 }
 
-pub async fn run_chat_with_kernel_fallback(
+pub async fn run_chat_with_pad_kernel(
     opts: ChatOptions,
     session_name: Option<&str>,
     auth_provider: AuthProvider,
     config_override: Option<&Path>,
     workspace_root: &Path,
-    kernel_fallback: Option<crate::pad::KernelFallbackParams>,
+    pad_kernel: Option<crate::pad::PadKernelParams>,
 ) -> Result<()> {
     let http = Client::builder()
         .no_proxy()
-        .pool_max_idle_per_host(0)
+        .pool_max_idle_per_host(4)
+        .pool_idle_timeout(Duration::from_secs(45))
+        .tcp_keepalive(Duration::from_secs(30))
         .tcp_nodelay(true)
         .connect_timeout(Duration::from_secs(10))
         .build()?;
@@ -2810,7 +2845,7 @@ pub async fn run_chat_with_kernel_fallback(
     impl Drop for BridgeCleanupGuard {
         fn drop(&mut self) {
             if let Some(ref s) = self.0 {
-                crate::pad::clear_local_pad_bridge_info(s);
+                crate::pad::clear_local_pad_bridge_tunnel_endpoint(s);
             }
         }
     }
@@ -3056,7 +3091,7 @@ pub async fn run_chat_with_kernel_fallback(
             if let Some(existing) = crate::pad::try_connect_existing_bridge(&http, sname).await {
                 Some(existing)
             } else {
-                kernel_fallback
+                pad_kernel
                     .clone()
                     .map(|params| crate::pad::PadTransport::Kernel {
                         session_name: sname.to_string(),
@@ -3162,6 +3197,22 @@ pub async fn run_chat_with_kernel_fallback(
             role: "user".to_string(),
             content: format!("{at_ctx}{rem_ctx}{one_shot}"),
         });
+        if let Some(max_c) = server_max_ctx {
+            let (evicted, est_after, ceiling) =
+                auto_trim_history_for_budget(&mut history, max_c, opts.max_tokens, &mut ctx_stats);
+            if !evicted.is_empty() {
+                if let Ok(mut st) = shared_clip.lock() {
+                    mark_trimmed_in_transcript(&mut st.transcript, &evicted);
+                    refresh_eviction_breadcrumbs(&mut history, &st.source_ledger);
+                }
+                eprintln!(
+                    "\x1b[33m[colab] Context exceeded 95% ceiling ({} tok) — auto-trimmed {} oldest message(s) (pinned KV prefix preserved; now ~{} tok).\x1b[0m",
+                    format_u64_commas(ceiling),
+                    evicted.len(),
+                    format_u64_commas(est_after)
+                );
+            }
+        }
         let outcome = stream_completion(
             &http,
             &active_base_url,
@@ -3174,13 +3225,23 @@ pub async fn run_chat_with_kernel_fallback(
             false,
         )
         .await?;
-        println!();
-        if let StreamOutcome::Completed(ref reply, ref metrics) = outcome {
-            let total_chars: usize =
-                history.iter().map(|m| m.content.len()).sum::<usize>() + reply.len();
-            eprintln!("{}", metrics.format_footer(server_max_ctx, total_chars));
+        match outcome {
+            StreamOutcome::Completed(ref reply, ref metrics) => {
+                println!();
+                let total_chars: usize =
+                    history.iter().map(|m| m.content.len()).sum::<usize>() + reply.len();
+                eprintln!("{}", metrics.format_footer(server_max_ctx, total_chars));
+                return Ok(());
+            }
+            StreamOutcome::Disconnected(_partial, reason) => {
+                println!();
+                bail!("Inference stream disconnected before completion: {reason}");
+            }
+            StreamOutcome::Aborted(_partial, _metrics) => {
+                eprintln!();
+                bail!("Generation aborted via Ctrl+C.");
+            }
         }
-        return Ok(());
     }
 
     eprintln!(
@@ -3758,7 +3819,10 @@ pub async fn run_chat_with_kernel_fallback(
 
                 if let Some(pad_parsed) = crate::pad::PadReplCommand::parse(trimmed) {
                     match pad_parsed {
-                        Err(e) => eprintln!("[pad] {e}"),
+                        Err(e) => {
+                            eprintln!("[pad] {e}");
+                            pending_pasted_lines.clear();
+                        }
                         Ok(crate::pad::PadReplCommand::Help) => {
                             eprintln!("{}", crate::pad::format_pad_help());
                         }
@@ -3788,6 +3852,7 @@ pub async fn run_chat_with_kernel_fallback(
                                 eprintln!(
                             "[pad] Scratchpad requires an active Colab session (currently connected to a standalone local endpoint)."
                         );
+                                pending_pasted_lines.clear();
                             } else {
                                 let next_val = enable.unwrap_or(!pad_auto_enabled);
                                 pad_auto_enabled = next_val;
@@ -3821,11 +3886,13 @@ pub async fn run_chat_with_kernel_fallback(
                                 .await
                                 {
                                     eprintln!("[pad] Error: {e}");
+                                    pending_pasted_lines.clear();
                                 }
                             } else {
                                 eprintln!(
                             "[pad] No Colab runtime attached to this chat session. Connect with `colab chat -s <session>` or use `colab pad ...`."
                         );
+                                pending_pasted_lines.clear();
                             }
                         }
                     }
@@ -4099,13 +4166,18 @@ pub async fn run_chat_with_kernel_fallback(
                                 active_pad_transport,
                                 Some(crate::pad::PadTransport::Bridge { .. })
                             ) {
-                                active_pad_transport = match (session_name, kernel_fallback.clone())
-                                {
+                                active_pad_transport = match (session_name, pad_kernel.clone()) {
                                     (Some(sn), Some(params)) => {
-                                        Some(crate::pad::PadTransport::Kernel {
-                                            session_name: sn.to_string(),
-                                            params,
-                                        })
+                                        if let Some(existing) =
+                                            crate::pad::try_connect_existing_bridge(&http, sn).await
+                                        {
+                                            Some(existing)
+                                        } else {
+                                            Some(crate::pad::PadTransport::Kernel {
+                                                session_name: sn.to_string(),
+                                                params,
+                                            })
+                                        }
                                     }
                                     _ => None,
                                 };
@@ -4251,23 +4323,39 @@ pub async fn run_chat_with_kernel_fallback(
                 if let Some(rest) = trimmed.strip_prefix("/attach ") {
                     let _ = rl.add_history_entry(trimmed);
                     let raw_p = rest.trim().trim_matches('"');
-                    let p = PathBuf::from(raw_p);
-                    match fs::read_to_string(&p) {
-                        Ok(content) => {
-                            let fname = p
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_else(|| raw_p.to_string());
+                    let candidate = {
+                        let p = PathBuf::from(raw_p);
+                        if p.is_absolute() {
+                            p
+                        } else {
+                            workspace_root.join(p)
+                        }
+                    };
+                    let remaining_attach = attach_budget.saturating_sub(pending_attachment.len());
+                    match read_clean_utf8_file(&candidate, remaining_attach) {
+                        Ok(Some(content)) => {
+                            let label = candidate
+                                .strip_prefix(workspace_root)
+                                .unwrap_or(&candidate)
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            let len = content.len();
                             pending_attachment.push_str(&format!(
-                                "--- BEGIN FILE: {fname} ---\n{content}\n--- END FILE: {fname} ---\n\n"
+                                "--- BEGIN FILE: {label} ---\n{content}\n--- END FILE: {label} ---\n\n"
                             ));
                             eprintln!(
                                 "[colab] Queued '{}' ({} bytes) for your next message.",
-                                fname,
-                                content.len()
+                                label, len
                             );
                         }
-                        Err(e) => eprintln!("[colab] Could not read '{}': {e}", p.display()),
+                        Ok(None) => eprintln!(
+                            "[colab] Skipped '{}' (binary, non-UTF8, symlink, or non-regular file).",
+                            candidate.display()
+                        ),
+                        Err(e) => eprintln!(
+                            "[colab] Could not attach '{}': {e}",
+                            candidate.display()
+                        ),
                     }
                     continue;
                 }
@@ -4447,7 +4535,19 @@ pub async fn run_chat_with_kernel_fallback(
                             role: "assistant".to_string(),
                             content: reply.clone(),
                         });
-                        ctx_stats.observe_turn(&history, reply_bytes, &metrics, web_enabled);
+                        let pad_active = pad_auto_enabled && active_pad_transport.is_some();
+                        let schema_overhead = estimate_tool_schema_overhead_tokens(
+                            web_enabled,
+                            pad_active,
+                            win_exec_enabled,
+                            !emoji_enabled,
+                        );
+                        ctx_stats.observe_turn_with_overhead(
+                            &history,
+                            reply_bytes,
+                            &metrics,
+                            schema_overhead,
+                        );
                         let total_chars: usize = history.iter().map(|m| m.content.len()).sum();
                         println!();
                         eprintln!("{}\n", metrics.format_footer(server_max_ctx, total_chars));
@@ -4591,19 +4691,25 @@ pub async fn run_chat_with_kernel_fallback(
 
 const UNLIMITED_TOOL_HOPS: usize = 64;
 const MAX_TRANSIENT_TOOL_WIRE_BYTES: usize = 384 * 1024;
+const MAX_SSE_LINE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 #[allow(dead_code)]
 const MAX_WEB_TOOL_HOPS: usize = 6;
 
 fn drain_sse_lines(sse_buf: &mut Vec<u8>, flush_eof: bool) -> Vec<String> {
     let mut out = Vec::new();
-    while let Some(nl_pos) = sse_buf.iter().position(|&b| b == b'\n') {
-        let line = String::from_utf8_lossy(&sse_buf[..nl_pos])
+    let mut cursor = 0usize;
+    while let Some(rel_nl) = sse_buf[cursor..].iter().position(|&b| b == b'\n') {
+        let line_end = cursor + rel_nl;
+        let line = String::from_utf8_lossy(&sse_buf[cursor..line_end])
             .trim()
             .to_string();
-        sse_buf.drain(..=nl_pos);
         if !line.is_empty() {
             out.push(line);
         }
+        cursor = line_end + 1;
+    }
+    if cursor > 0 {
+        sse_buf.drain(..cursor);
     }
     if flush_eof && !sse_buf.is_empty() {
         let tail = String::from_utf8_lossy(sse_buf).trim().to_string();
@@ -4611,8 +4717,30 @@ fn drain_sse_lines(sse_buf: &mut Vec<u8>, flush_eof: bool) -> Vec<String> {
         if !tail.is_empty() {
             out.push(tail);
         }
+    } else if sse_buf.len() > MAX_SSE_LINE_BUFFER_BYTES {
+        sse_buf.clear();
     }
     out
+}
+
+fn append_budget_skipped_tool_results<I>(
+    wire_messages: &mut Vec<Value>,
+    remaining_calls: I,
+    reason: &str,
+) where
+    I: IntoIterator<Item = PendingToolCall>,
+{
+    for call in remaining_calls {
+        wire_messages.push(json!({
+            "role": "tool",
+            "tool_call_id": call.id,
+            "name": call.name,
+            "content": format!(
+                "[colab: {reason}; '{}' skipped. Write your complete final answer in plain text/Markdown now using the context already gathered.]",
+                call.name
+            ),
+        }));
+    }
 }
 
 fn build_strict_openai_wire_body(
@@ -4733,11 +4861,16 @@ async fn stream_completion(
         {
             if let Some(orig) = last_user.get("content").and_then(Value::as_str) {
                 let mut notes = Vec::new();
+                let pad_note_owned;
                 if web_enabled {
                     notes.push("Browser tools active (gh_view, web_read, web_search): call ONLY when external repos/packages/URLs (crate:<name>, docs:<crate>[::Item], pypi:<pkg>, npm:<pkg>) need verification; cite [S#] + SPDX license.");
                 }
                 if pad_tools_enabled {
-                    notes.push("Remote Colab Linux/CUDA scratchpad tools active (pad_write, pad_exec, pad_read in /content/scratch/work with prebuilt Rust/Cargo, Zig/zig-cc-win/zig-cxx-win C+C++ Windows FFI shims, GCC/CMake/NVCC, Node/npm, Python/uv, Git): batch shell inspection/build/test commands into single pad_exec calls, and pass windows_target=true on pad_exec when cross-compiling Rust/C to Windows x86_64 .exe.");
+                    let win_arch = crate::pad::resolve_pad_windows_arch();
+                    pad_note_owned = format!(
+                        "Remote Colab Linux/CUDA scratchpad tools active (pad_write, pad_exec, pad_read in /content/scratch/work with prebuilt Rust/Cargo, Zig/zig-cc-win/zig-cxx-win C+C++ Windows FFI shims, GCC/CMake/NVCC, Node/npm, Python/uv, Git): batch shell inspection/build/test commands into single pad_exec calls, and pass windows_target=true on pad_exec when cross-compiling Rust/C/C++ to Windows {win_arch} .exe/.dll."
+                    );
+                    notes.push(pad_note_owned.as_str());
                 }
                 if win_tools_enabled {
                     if dev_root_enabled {
@@ -4757,12 +4890,14 @@ async fn stream_completion(
 
     let started = Instant::now();
     let mut metrics = TurnMetrics::default();
-    let mut first_token_at: Option<Instant> = None;
+    let mut last_hop_gen_secs: f64 = 0.0;
     let mut printed_answer_prefix = false;
     let mut tools_supported_on_backend = web_enabled || pad_tools_enabled || win_tools_enabled;
     let mut strict_openai_mode = false;
     let mut cached_model_id: Option<String> = None;
     let mut accumulated_tool_wire_bytes: usize = 0;
+    let mut wire_budget_exhausted = false;
+    let mut post_budget_synthesis_attempted = false;
     let max_tool_hops = if configured_tool_hops == 0 {
         UNLIMITED_TOOL_HOPS
     } else {
@@ -4941,17 +5076,21 @@ async fn stream_completion(
         let mut stream = resp.bytes_stream();
         let mut sse_buf: Vec<u8> = Vec::new();
         let mut hop_reply = String::new();
+        let mut hop_first_token_at: Option<Instant> = None;
         let mut in_reasoning = false;
         let mut hidden_reasoning_chunks: u64 = 0;
         let mut pending_calls: std::collections::BTreeMap<usize, PendingToolCall> =
             std::collections::BTreeMap::new();
+        metrics.emitted_chunks = 0;
 
         loop {
             let maybe_chunk = tokio::select! {
                 biased;
                 _ = tokio::signal::ctrl_c() => {
                     close_reasoning_ui(&mut in_reasoning, thinking_mode, false);
-                    metrics.elapsed_secs = first_token_at.unwrap_or(started).elapsed().as_secs_f64();
+                    metrics.elapsed_secs = hop_first_token_at
+                        .map(|t| t.elapsed().as_secs_f64())
+                        .unwrap_or_else(|| started.elapsed().as_secs_f64());
                     return Ok(StreamOutcome::Aborted(hop_reply, metrics));
                 }
                 chunk = stream.next() => chunk,
@@ -4993,8 +5132,8 @@ async fn stream_completion(
                             })
                         {
                             if !rtok.is_empty() {
-                                if first_token_at.is_none() {
-                                    first_token_at = Some(Instant::now());
+                                if hop_first_token_at.is_none() {
+                                    hop_first_token_at = Some(Instant::now());
                                 }
                                 metrics.emitted_chunks += 1;
                                 match thinking_mode {
@@ -5074,8 +5213,8 @@ async fn stream_completion(
                                     printed_answer_prefix = true;
                                     print!("model> ");
                                 }
-                                if first_token_at.is_none() {
-                                    first_token_at = Some(Instant::now());
+                                if hop_first_token_at.is_none() {
+                                    hop_first_token_at = Some(Instant::now());
                                 }
                                 metrics.emitted_chunks += 1;
                                 print!("{tok}");
@@ -5091,6 +5230,9 @@ async fn stream_completion(
             }
         }
 
+        if let Some(t0) = hop_first_token_at {
+            last_hop_gen_secs = t0.elapsed().as_secs_f64();
+        }
         close_reasoning_ui(&mut in_reasoning, thinking_mode, true);
 
         if pending_calls.is_empty() || !tools_supported_on_backend {
@@ -5098,15 +5240,26 @@ async fn stream_completion(
                 print!("model> ");
                 io::stdout().flush()?;
             }
-            metrics.elapsed_secs = first_token_at.unwrap_or(started).elapsed().as_secs_f64();
+            metrics.elapsed_secs = if last_hop_gen_secs > 0.0 {
+                last_hop_gen_secs
+            } else {
+                started.elapsed().as_secs_f64()
+            };
             return Ok(StreamOutcome::Completed(hop_reply, metrics));
         }
 
-        if hop > max_tool_hops {
+        if hop > max_tool_hops || post_budget_synthesis_attempted {
             let fallback = if hop_reply.trim().is_empty() {
-                format!(
-                    "[Reached {max_tool_hops}/{max_tool_hops} browser tool hops without final text synthesis. Narrow the query or attach a specific file via @gh:owner/repo/path.]"
-                )
+                if wire_budget_exhausted {
+                    format!(
+                        "[Reached {} KiB transient tool payload budget without final text synthesis. Narrow the tool output or attach specific files.]",
+                        MAX_TRANSIENT_TOOL_WIRE_BYTES / 1024
+                    )
+                } else {
+                    format!(
+                        "[Reached {max_tool_hops}/{max_tool_hops} autonomous tool hops without final text synthesis. Narrow the query or adjust `/hops <N>`.]"
+                    )
+                }
             } else {
                 hop_reply
             };
@@ -5117,7 +5270,11 @@ async fn stream_completion(
                 print!("{fallback}");
             }
             io::stdout().flush()?;
-            metrics.elapsed_secs = first_token_at.unwrap_or(started).elapsed().as_secs_f64();
+            metrics.elapsed_secs = if last_hop_gen_secs > 0.0 {
+                last_hop_gen_secs
+            } else {
+                started.elapsed().as_secs_f64()
+            };
             return Ok(StreamOutcome::Completed(fallback, metrics));
         }
 
@@ -5154,26 +5311,28 @@ async fn stream_completion(
             "tool_calls": tc_wire,
         }));
 
-        if hop == max_tool_hops {
+        if hop == max_tool_hops || wire_budget_exhausted {
+            post_budget_synthesis_attempted = true;
+            let reason = if wire_budget_exhausted {
+                format!(
+                    "Tool payload budget ({} KiB) exhausted for this turn",
+                    MAX_TRANSIENT_TOOL_WIRE_BYTES / 1024
+                )
+            } else {
+                format!(
+                    "Tool budget ({max_tool_hops}/{max_tool_hops} hops) exhausted for this turn"
+                )
+            };
             eprintln!(
-                "\x1b[2m[web] (tool hop limit {max_tool_hops}/{max_tool_hops} reached — requesting final synthesis without network fetch)\x1b[0m"
+                "\x1b[2m[colab] ({reason} — requesting final synthesis without tool execution)\x1b[0m"
             );
-            for call in resolved_calls {
-                wire_messages.push(json!({
-                    "role": "tool",
-                    "tool_call_id": call.id,
-                    "name": call.name,
-                    "content": format!(
-                        "[colab: Tool budget ({max_tool_hops}/{max_tool_hops} hops) exhausted for this turn; '{}' skipped. Write your complete final answer in plain text/Markdown now using the context already gathered.]",
-                        call.name
-                    ),
-                }));
-            }
+            append_budget_skipped_tool_results(&mut wire_messages, resolved_calls, &reason);
             continue;
         }
 
         let is_last_fetch_hop = hop + 1 == max_tool_hops;
-        for call in resolved_calls {
+        let mut calls_iter = resolved_calls.into_iter();
+        while let Some(call) = calls_iter.next() {
             let call_t0 = Instant::now();
             let is_win_call = call.name == "win_exec";
             let is_pad_call = matches!(call.name.as_str(), "pad_write" | "pad_exec" | "pad_read");
@@ -5197,7 +5356,11 @@ async fn stream_completion(
                     let res = tokio::select! {
                         r = crate::pad::execute_win_tool_with_options(pad_runner.as_ref(), &local_ws_root, &call.arguments, win_timeout_secs, dev_root_enabled) => r,
                         _ = tokio::signal::ctrl_c() => {
-                            metrics.elapsed_secs = first_token_at.unwrap_or(started).elapsed().as_secs_f64();
+                            metrics.elapsed_secs = if last_hop_gen_secs > 0.0 {
+                                last_hop_gen_secs
+                            } else {
+                                started.elapsed().as_secs_f64()
+                            };
                             return Ok(StreamOutcome::Aborted(String::new(), metrics));
                         }
                     };
@@ -5218,7 +5381,11 @@ async fn stream_completion(
                     let res = tokio::select! {
                         r = crate::pad::execute_pad_tool(runner, &call.name, &call.arguments) => r,
                         _ = tokio::signal::ctrl_c() => {
-                            metrics.elapsed_secs = first_token_at.unwrap_or(started).elapsed().as_secs_f64();
+                            metrics.elapsed_secs = if last_hop_gen_secs > 0.0 {
+                                last_hop_gen_secs
+                            } else {
+                                started.elapsed().as_secs_f64()
+                            };
                             return Ok(StreamOutcome::Aborted(String::new(), metrics));
                         }
                     };
@@ -5243,7 +5410,11 @@ async fn stream_completion(
                     let res = tokio::select! {
                         r = crate::browse::execute_web_tool(http, &call.name, &call.arguments, &mut ledger_snap) => r,
                         _ = tokio::signal::ctrl_c() => {
-                            metrics.elapsed_secs = first_token_at.unwrap_or(started).elapsed().as_secs_f64();
+                            metrics.elapsed_secs = if last_hop_gen_secs > 0.0 {
+                                last_hop_gen_secs
+                            } else {
+                                started.elapsed().as_secs_f64()
+                            };
                             return Ok(StreamOutcome::Aborted(String::new(), metrics));
                         }
                     };
@@ -5266,6 +5437,9 @@ async fn stream_completion(
             accumulated_tool_wire_bytes =
                 accumulated_tool_wire_bytes.saturating_add(tool_out.len());
             let budget_exhausted = accumulated_tool_wire_bytes >= MAX_TRANSIENT_TOOL_WIRE_BYTES;
+            if budget_exhausted {
+                wire_budget_exhausted = true;
+            }
 
             if dev_mode_enabled {
                 eprintln!(
@@ -5291,6 +5465,11 @@ async fn stream_completion(
                 "content": tool_out,
             }));
             if budget_exhausted {
+                let reason = format!(
+                    "Tool payload budget ({} KiB) reached for this turn",
+                    MAX_TRANSIENT_TOOL_WIRE_BYTES / 1024
+                );
+                append_budget_skipped_tool_results(&mut wire_messages, calls_iter, &reason);
                 break;
             }
         }
@@ -5300,7 +5479,11 @@ async fn stream_completion(
         print!("model> ");
         io::stdout().flush()?;
     }
-    metrics.elapsed_secs = first_token_at.unwrap_or(started).elapsed().as_secs_f64();
+    metrics.elapsed_secs = if last_hop_gen_secs > 0.0 {
+        last_hop_gen_secs
+    } else {
+        started.elapsed().as_secs_f64()
+    };
     Ok(StreamOutcome::Completed(String::new(), metrics))
 }
 
@@ -6101,5 +6284,89 @@ mod tests {
         assert_eq!(reparsed.sources[0].title, "demo --> arrow");
         assert_eq!(reparsed.active_messages.len(), 2);
         assert_eq!(reparsed.active_messages[1].content, "Clean single reply.");
+    }
+
+    #[test]
+    fn budget_exhaustion_preserves_one_to_one_tool_call_ids_and_metrics_refresh() {
+        let mut wire_messages = vec![json!({
+            "role": "assistant",
+            "content": Value::Null,
+            "tool_calls": [
+                { "id": "call_0_0", "type": "function", "function": { "name": "pad_read", "arguments": "{}" } },
+                { "id": "call_0_1", "type": "function", "function": { "name": "pad_exec", "arguments": "{}" } },
+                { "id": "call_0_2", "type": "function", "function": { "name": "win_exec", "arguments": "{}" } }
+            ]
+        })];
+
+        // First call hit the 384 KiB budget; remaining two must still emit matching role="tool" entries
+        wire_messages.push(json!({
+            "role": "tool",
+            "tool_call_id": "call_0_0",
+            "name": "pad_read",
+            "content": "large payload...",
+        }));
+        let remaining = vec![
+            PendingToolCall {
+                id: "call_0_1".into(),
+                name: "pad_exec".into(),
+                arguments: "{}".into(),
+            },
+            PendingToolCall {
+                id: "call_0_2".into(),
+                name: "win_exec".into(),
+                arguments: "{}".into(),
+            },
+        ];
+        append_budget_skipped_tool_results(
+            &mut wire_messages,
+            remaining,
+            "Tool payload budget (384 KiB) reached for this turn",
+        );
+
+        assert_eq!(wire_messages.len(), 4);
+        assert_eq!(wire_messages[1]["tool_call_id"], "call_0_0");
+        assert_eq!(wire_messages[2]["tool_call_id"], "call_0_1");
+        assert_eq!(wire_messages[3]["tool_call_id"], "call_0_2");
+        assert!(wire_messages[2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("'pad_exec' skipped"));
+
+        // OpenAI multi-hop `usage.completion_tokens` updates across hops instead of sticking on hop 0
+        let mut m = TurnMetrics::default();
+        m.ingest_sse_json(&json!({
+            "usage": { "prompt_tokens": 500, "completion_tokens": 24, "total_tokens": 524 }
+        }));
+        assert_eq!(m.gen_tokens, Some(24));
+        m.ingest_sse_json(&json!({
+            "usage": { "prompt_tokens": 1200, "completion_tokens": 412, "total_tokens": 1612 }
+        }));
+        assert_eq!(m.gen_tokens, Some(412));
+
+        // Pad + Win schema overhead prevents false 0.42 tok/byte clamping on short prompts
+        let mut stats = ContextStats::default();
+        let short_hist = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: "fn demo(x: u32) -> u32 { x * 2 }\n".repeat(20), // ~660 bytes
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "Checked.".into(),
+            },
+        ];
+        let overhead = estimate_tool_schema_overhead_tokens(false, true, true, true);
+        assert_eq!(overhead, 520 + 240 + 12);
+        let pad_win_metrics = TurnMetrics {
+            prompt_total_override: Some(195 + overhead),
+            gen_tokens: Some(30),
+            ..Default::default()
+        };
+        stats.observe_turn_with_overhead(&short_hist, 8, &pad_win_metrics, overhead);
+        assert!(
+            stats.tokens_per_byte < 0.34,
+            "pad+win schema overhead must be subtracted during calibration, got {}",
+            stats.tokens_per_byte
+        );
     }
 }

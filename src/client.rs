@@ -1038,6 +1038,28 @@ fn drive_propagation_requires_explicit_success() {
     }
 }
 
+const CONTENTS_UPLOAD_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+const CONTENTS_UPLOAD_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+fn build_contents_upload_payload(
+    filename: &str,
+    remote_path: &str,
+    chunk_bytes: &[u8],
+    chunk_index: Option<i32>,
+) -> Value {
+    let mut payload = serde_json::json!({
+        "name": filename,
+        "path": remote_path,
+        "type": "file",
+        "format": "base64",
+        "content": B64.encode(chunk_bytes),
+    });
+    if let Some(c) = chunk_index {
+        payload["chunk"] = Value::from(c);
+    }
+    payload
+}
+
 /// Jupyter Contents REST client (`contents.py`)
 pub struct ContentsClient {
     http: Client,
@@ -1095,28 +1117,75 @@ impl ContentsClient {
     }
 
     pub async fn upload(&self, local_path: &Path, remote_path: &str) -> Result<()> {
-        let bytes = fs::read(local_path)?;
-        let b64 = B64.encode(&bytes);
+        let mut file = fs::File::open(local_path)?;
+        let total_len = file.metadata()?.len();
+        if total_len > CONTENTS_UPLOAD_MAX_BYTES {
+            bail!(
+                "Local file '{}' ({total_len} B) exceeds 512 MiB Jupyter Contents upload limit; transfer large archives over `colab ssh` instead.",
+                local_path.display()
+            );
+        }
         let filename = remote_path.rsplit('/').next().unwrap_or(remote_path);
-        let payload = serde_json::json!({
-            "name": filename,
-            "path": remote_path,
-            "type": "file",
-            "format": "base64",
-            "content": b64,
-            "chunk": 1,
-        });
         let url = self.build_url(remote_path, None)?;
-        self.http
-            .put(url)
-            .header("X-Colab-Client-Agent", COLAB_CLIENT_AGENT)
-            .header("X-Colab-Runtime-Proxy-Token", &self.token)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| e.without_url())?
-            .error_for_status()
-            .map_err(|e| e.without_url())?;
+
+        if total_len <= CONTENTS_UPLOAD_CHUNK_BYTES as u64 {
+            let mut bytes = Vec::with_capacity(total_len as usize);
+            std::io::Read::read_to_end(&mut file, &mut bytes)?;
+            let payload = build_contents_upload_payload(filename, remote_path, &bytes, None);
+            self.http
+                .put(url)
+                .header("X-Colab-Client-Agent", COLAB_CLIENT_AGENT)
+                .header("X-Colab-Runtime-Proxy-Token", &self.token)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| e.without_url())?
+                .error_for_status()
+                .map_err(|e| e.without_url())?;
+            return Ok(());
+        }
+
+        let mut buf = vec![0u8; CONTENTS_UPLOAD_CHUNK_BYTES];
+        let mut offset = 0u64;
+        let mut step = 1i32;
+        loop {
+            let mut filled = 0usize;
+            while filled < buf.len() {
+                let n = std::io::Read::read(&mut file, &mut buf[filled..])?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            if filled == 0 {
+                break;
+            }
+            offset += filled as u64;
+            let is_last = offset >= total_len || filled < buf.len();
+            let chunk_opt = if step == 1 && is_last {
+                None
+            } else if is_last {
+                Some(-1)
+            } else {
+                Some(step)
+            };
+            let payload =
+                build_contents_upload_payload(filename, remote_path, &buf[..filled], chunk_opt);
+            self.http
+                .put(url.clone())
+                .header("X-Colab-Client-Agent", COLAB_CLIENT_AGENT)
+                .header("X-Colab-Runtime-Proxy-Token", &self.token)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| e.without_url())?
+                .error_for_status()
+                .map_err(|e| e.without_url())?;
+            if is_last {
+                break;
+            }
+            step = step.saturating_add(1);
+        }
         Ok(())
     }
 
@@ -1201,6 +1270,13 @@ mod contents_tests {
         );
         assert!(decode_contents_base64("").unwrap().is_empty());
         assert!(decode_contents_base64("AA!C").is_err());
+
+        let single = super::build_contents_upload_payload("a.py", "dir/a.py", b"print(1)", None);
+        assert!(single.get("chunk").is_none());
+        let first = super::build_contents_upload_payload("b.bin", "b.bin", b"123", Some(1));
+        let last = super::build_contents_upload_payload("b.bin", "b.bin", b"456", Some(-1));
+        assert_eq!(first["chunk"].as_i64(), Some(1));
+        assert_eq!(last["chunk"].as_i64(), Some(-1));
     }
 }
 

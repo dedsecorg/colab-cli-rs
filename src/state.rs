@@ -14,13 +14,15 @@ pub fn validate_session_name(raw: &str) -> Result<&str> {
         || raw.len() > 128
         || raw == "."
         || raw == ".."
+        || raw.starts_with('.')
+        || raw.ends_with('.')
         || raw.contains("..")
         || !raw
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
     {
         bail!(
-            "Invalid session name {raw:?}: use 1..=128 ASCII letters, digits, '.', '-', or '_' (no '..' or path separators)."
+            "Invalid session name {raw:?}: use 1..=128 ASCII letters, digits, '.', '-', or '_' (no leading/trailing '.', '..', or path separators)."
         );
     }
     let stem = raw.split('.').next().unwrap_or(raw);
@@ -212,6 +214,99 @@ pub fn expand_tilde(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
+pub(crate) fn is_transient_windows_fs_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+pub fn strip_utf8_bom(s: &str) -> &str {
+    s.strip_prefix('\u{feff}').unwrap_or(s)
+}
+
+fn read_text_with_sharing_retry(path: &Path) -> std::io::Result<Option<String>> {
+    let delays = [10u64, 25, 60, 0];
+    let mut last_err = None;
+    for delay_ms in delays {
+        match File::open(path) {
+            Ok(mut f) => {
+                let mut buf = String::new();
+                return match f.read_to_string(&mut buf) {
+                    Ok(_) => {
+                        if buf.starts_with('\u{feff}') {
+                            buf.drain(..'\u{feff}'.len_utf8());
+                        }
+                        Ok(Some(buf))
+                    }
+                    Err(e) if delay_ms > 0 && is_transient_windows_fs_error(&e) => {
+                        last_err = Some(e);
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                        continue;
+                    }
+                    Err(e) => Err(e),
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if delay_ms > 0 && is_transient_windows_fs_error(&e) => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("transient read retry exhausted")))
+}
+
+struct FileLockGuard {
+    file: File,
+}
+
+impl FileLockGuard {
+    fn open_lock_file(lock_path: &Path) -> Result<File> {
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let delays = [10u64, 25, 60, 0];
+        let mut last_err = None;
+        for delay_ms in delays {
+            match OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(lock_path)
+            {
+                Ok(f) => return Ok(f),
+                Err(e) if delay_ms > 0 && is_transient_windows_fs_error(&e) => {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(last_err
+            .unwrap_or_else(|| std::io::Error::other("failed opening lock file"))
+            .into())
+    }
+
+    fn acquire_shared(lock_path: &Path) -> Result<Self> {
+        let file = Self::open_lock_file(lock_path)?;
+        file.lock_shared()?;
+        Ok(Self { file })
+    }
+
+    fn acquire_exclusive(lock_path: &Path) -> Result<Self> {
+        let file = Self::open_lock_file(lock_path)?;
+        file.lock_exclusive()?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 struct LockedFile {
     path: PathBuf,
     lock_path: PathBuf,
@@ -227,21 +322,11 @@ impl LockedFile {
     }
 
     fn read_locked(&self) -> Result<Option<String>> {
-        if !self.path.exists() {
+        if !self.path.exists() && !self.lock_path.exists() {
             return Ok(None);
         }
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&self.lock_path)?;
-        lock_file.lock_shared()?;
-        let mut f = File::open(&self.path)?;
-        let mut buf = String::new();
-        f.read_to_string(&mut buf)?;
-        let _ = lock_file.unlock();
-        Ok(Some(buf))
+        let _guard = FileLockGuard::acquire_shared(&self.lock_path)?;
+        Ok(read_text_with_sharing_retry(&self.path)?)
     }
 
     fn update_locked<F>(&self, f_mut: F) -> Result<()>
@@ -251,58 +336,31 @@ impl LockedFile {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&self.lock_path)?;
-        lock_file.lock_exclusive()?;
+        let _guard = FileLockGuard::acquire_exclusive(&self.lock_path)?;
 
-        let existing = match fs::read_to_string(&self.path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => {
-                let _ = lock_file.unlock();
-                return Err(e.into());
-            }
-        };
+        let existing = read_text_with_sharing_retry(&self.path)?.unwrap_or_default();
         let input = if existing.trim().is_empty() {
             None
         } else {
             Some(existing.as_str())
         };
 
-        let updated = match f_mut(input) {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = lock_file.unlock();
-                return Err(e);
-            }
-        };
+        let updated = f_mut(input)?;
 
         let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
         let mut tmp = tempfile::NamedTempFile::new_in(parent)
             .context("Failed creating temporary state file")?;
-        if let Err(e) = tmp
-            .write_all(updated.as_bytes())
+        tmp.write_all(updated.as_bytes())
             .and_then(|()| tmp.flush())
-            .and_then(|()| tmp.as_file().sync_all())
-        {
-            let _ = lock_file.unlock();
-            return Err(e.into());
-        }
+            .and_then(|()| tmp.as_file().sync_all())?;
 
         let mut cur_tmp = tmp;
         let persist_res = 'retry: {
             let mut attempt_err = None;
-            for delay_ms in [15u64, 40, 0] {
+            for delay_ms in [15u64, 35, 75, 140, 0] {
                 match cur_tmp.persist(&self.path) {
                     Ok(file) => break 'retry Ok(file),
-                    Err(e)
-                        if delay_ms > 0
-                            && e.error.kind() == std::io::ErrorKind::PermissionDenied =>
-                    {
+                    Err(e) if delay_ms > 0 && is_transient_windows_fs_error(&e.error) => {
                         cur_tmp = e.file;
                         std::thread::sleep(std::time::Duration::from_millis(delay_ms));
                     }
@@ -314,7 +372,6 @@ impl LockedFile {
             }
             Err(attempt_err.unwrap_or_else(|| std::io::Error::other("persist failed")))
         };
-        let _ = lock_file.unlock();
         persist_res.map(|_| ()).map_err(|err| {
             anyhow::anyhow!(
                 "Failed atomically persisting '{}': {}",
@@ -325,13 +382,22 @@ impl LockedFile {
     }
 
     fn parse_or_backup_corrupt<T: DeserializeOwned + Default>(&self, raw: Option<&str>) -> T {
-        let Some(text) = raw.filter(|s| !s.trim().is_empty()) else {
+        let Some(text) = raw.map(strip_utf8_bom).filter(|s| !s.trim().is_empty()) else {
             return T::default();
         };
         match serde_json::from_str::<T>(text) {
             Ok(val) => val,
             Err(err) => {
-                let backup = PathBuf::from(format!("{}.corrupt.bak", self.path.display()));
+                let primary_backup = PathBuf::from(format!("{}.corrupt.bak", self.path.display()));
+                let backup = if primary_backup.exists() {
+                    PathBuf::from(format!(
+                        "{}.corrupt.{}.bak",
+                        self.path.display(),
+                        Utc::now().timestamp_millis()
+                    ))
+                } else {
+                    primary_backup
+                };
                 let _ = fs::write(&backup, text.as_bytes());
                 eprintln!(
                     "[colab] Warning: Corrupt JSON in '{}' ({err}); backed up to '{}' and reset.",
@@ -360,12 +426,25 @@ impl StateStore {
     }
 
     pub fn list(&self) -> HashMap<String, SessionState> {
-        self.inner
+        let Some(raw) = self
+            .inner
             .read_locked()
             .ok()
             .flatten()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return HashMap::new();
+        };
+        match serde_json::from_str(&raw) {
+            Ok(map) => map,
+            Err(err) => {
+                eprintln!(
+                    "[colab] Warning: Could not parse '{}': {err}",
+                    self.inner.path.display()
+                );
+                HashMap::new()
+            }
+        }
     }
 
     pub fn get(&self, name: &str) -> Option<SessionState> {
@@ -375,9 +454,69 @@ impl StateStore {
     pub fn add(&self, state: &SessionState) -> Result<()> {
         self.inner.update_locked(|raw| {
             let mut map: HashMap<String, SessionState> = self.inner.parse_or_backup_corrupt(raw);
-            map.insert(state.name.clone(), state.clone());
+            let mut merged = state.clone();
+            if let Some(prev) = map.get(&state.name) {
+                if prev.endpoint == state.endpoint
+                    && !prev.token.is_empty()
+                    && !state.token.is_empty()
+                {
+                    let prev_is_fresher = match (prev.token_expires_at, state.token_expires_at) {
+                        (Some(p_exp), Some(n_exp)) => p_exp > n_exp,
+                        (Some(_), None) => true,
+                        _ => false,
+                    };
+                    if prev_is_fresher {
+                        merged.token = prev.token.clone();
+                        merged.url = prev.url.clone();
+                        merged.token_expires_at = prev.token_expires_at;
+                    }
+                }
+            }
+            map.insert(state.name.clone(), merged);
             Ok(serde_json::to_string_pretty(&map)?)
         })
+    }
+
+    pub fn update_session<F>(&self, name: &str, f: F) -> Result<Option<SessionState>>
+    where
+        F: FnOnce(&mut SessionState),
+    {
+        let mut updated = None;
+        self.inner.update_locked(|raw| {
+            let mut map: HashMap<String, SessionState> = self.inner.parse_or_backup_corrupt(raw);
+            if let Some(entry) = map.get_mut(name) {
+                f(entry);
+                updated = Some(entry.clone());
+            }
+            Ok(serde_json::to_string_pretty(&map)?)
+        })?;
+        Ok(updated)
+    }
+
+    pub fn clear_all_proxy_tokens(&self) -> Result<usize> {
+        let mut count = 0usize;
+        self.inner.update_locked(|raw| {
+            let mut map: HashMap<String, SessionState> = self.inner.parse_or_backup_corrupt(raw);
+            count = map.len();
+            for entry in map.values_mut() {
+                entry.token.clear();
+                entry.token_expires_at = None;
+            }
+            Ok(serde_json::to_string_pretty(&map)?)
+        })?;
+        Ok(count)
+    }
+
+    pub fn remove_by_endpoint(&self, endpoint: &str) -> Result<usize> {
+        let mut removed = 0usize;
+        self.inner.update_locked(|raw| {
+            let mut map: HashMap<String, SessionState> = self.inner.parse_or_backup_corrupt(raw);
+            let before = map.len();
+            map.retain(|_, v| v.endpoint != endpoint);
+            removed = before.saturating_sub(map.len());
+            Ok(serde_json::to_string_pretty(&map)?)
+        })?;
+        Ok(removed)
     }
 
     pub fn remove(&self, name: &str) -> Result<()> {
@@ -475,13 +614,25 @@ impl SettingsStore {
     }
 
     pub fn load(&self) -> Settings {
-        let mut settings: Settings = self
+        let mut settings: Settings = match self
             .inner
             .read_locked()
             .ok()
             .flatten()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(raw) => match serde_json::from_str(&raw) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!(
+                        "[colab] Warning: Could not parse '{}': {err}",
+                        self.inner.path.display()
+                    );
+                    Settings::default()
+                }
+            },
+            None => Settings::default(),
+        };
         settings.normalize();
         settings
     }
@@ -560,10 +711,20 @@ impl HistoryLogger {
             "event_type".to_string(),
             Value::String(event_type.to_string()),
         );
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(path)
+        {
             if let Ok(mut line) = serde_json::to_string(&Value::Object(obj)) {
                 line.push('\n');
+                let locked = f.lock_exclusive().is_ok();
                 let _ = f.write_all(line.as_bytes());
+                let _ = f.flush();
+                if locked {
+                    let _ = f.unlock();
+                }
             }
         }
     }
@@ -598,16 +759,43 @@ impl HistoryLogger {
 
     pub fn read_history(&self, session_name: &str) -> Result<Vec<Value>> {
         let path = self.log_path(session_name)?;
-        let raw = match fs::read_to_string(&path) {
-            Ok(raw) => raw,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("Could not read history '{}'", path.display()))
+        let delays = [10u64, 25, 60, 0];
+        let mut last_err = None;
+        let mut file_opt = None;
+        for delay_ms in delays {
+            match File::open(&path) {
+                Ok(f) => {
+                    file_opt = Some(f);
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(err) if delay_ms > 0 && is_transient_windows_fs_error(&err) => {
+                    last_err = Some(err);
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("Could not read history '{}'", path.display()))
+                }
             }
+        }
+        let mut f = match file_opt {
+            Some(f) => f,
+            None => return Err(
+                last_err.unwrap_or_else(|| std::io::Error::other("history open failed"))
+            )
+            .with_context(|| format!("Could not read history '{}'", path.display())),
         };
+        let locked = f.lock_shared().is_ok();
+        let mut raw = String::new();
+        let read_res = f.read_to_string(&mut raw);
+        if locked {
+            let _ = f.unlock();
+        }
+        read_res.with_context(|| format!("Could not read history '{}'", path.display()))?;
         Ok(raw
             .lines()
+            .map(strip_utf8_bom)
             .filter(|l| !l.trim().is_empty())
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect())
@@ -639,6 +827,8 @@ mod tests {
             "C:vm",
             "bad..name",
             "bad name",
+            ".hidden",
+            "trailing.",
         ] {
             assert!(validate_session_name(bad).is_err(), "should reject {bad:?}");
         }
@@ -718,5 +908,90 @@ mod tests {
         assert_eq!(live.url, "https://new.example");
         assert_eq!(live.kernel_id.as_deref(), Some("kid-concurrent"));
         assert_eq!(live.running.as_deref(), Some("exec"));
+
+        // Second corruption preserves the first `.corrupt.bak` and writes a timestamped backup.
+        fs::write(&settings_path, "{ broken again ").unwrap();
+        let _ = store.update(|_| Ok(())).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("settings.json.corrupt.bak")).unwrap(),
+            "{ broken json "
+        );
+        let extra_baks = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with("settings.json.corrupt.") && n != "settings.json.corrupt.bak"
+            })
+            .count();
+        assert_eq!(extra_baks, 1);
+
+        // Stale caller `add()` must not clobber a concurrently refreshed proxy token on same endpoint.
+        let mut stale_caller_copy = live.clone();
+        stale_caller_copy.token = "expired_tok".to_string();
+        stale_caller_copy.url = "https://expired.example".to_string();
+        stale_caller_copy.token_expires_at = Some(exp - chrono::Duration::minutes(30));
+        stale_caller_copy.running = None;
+        state_store.add(&stale_caller_copy).unwrap();
+
+        let after_stale_add = state_store.get("live").unwrap();
+        assert_eq!(after_stale_add.token, "new_tok");
+        assert_eq!(after_stale_add.url, "https://new.example");
+        assert_eq!(after_stale_add.token_expires_at, Some(exp));
+        assert_eq!(after_stale_add.running, None);
+
+        // `update_session` mutates targeted fields without resurrecting deleted entries.
+        assert!(state_store
+            .update_session("missing", |s| s.running = Some("ghost".to_string()))
+            .unwrap()
+            .is_none());
+        state_store
+            .update_session("live", |s| s.kernel_id = Some("kid-2".to_string()))
+            .unwrap();
+        assert_eq!(
+            state_store.get("live").unwrap().kernel_id.as_deref(),
+            Some("kid-2")
+        );
+
+        // `clear_all_proxy_tokens` and `remove_by_endpoint` work atomically.
+        assert_eq!(state_store.clear_all_proxy_tokens().unwrap(), 1);
+        assert!(state_store.get("live").unwrap().token.is_empty());
+        assert_eq!(state_store.remove_by_endpoint("ep-live").unwrap(), 1);
+        assert!(state_store.list().is_empty());
+
+        // `HistoryLogger` locked append + read round-trips cleanly.
+        let hist = HistoryLogger {
+            log_dir: dir.path().join("history"),
+        };
+        fs::create_dir_all(&hist.log_dir).unwrap();
+        hist.log_event("live", "execution", serde_json::json!({ "code": "1+1" }));
+        hist.log_event(
+            "live",
+            "session_terminated",
+            serde_json::json!({ "reason": "done" }),
+        );
+        let events = hist.read_history("live").unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["event_type"], "execution");
+        assert_eq!(events[1]["reason"], "done");
+
+        // UTF-8 BOM prefixed JSON files (e.g. written by Windows PowerShell 5.1 Set-Content -Encoding UTF8)
+        // must parse cleanly without warnings or false-positive `.corrupt.bak` files.
+        let bom_sessions = dir.path().join("bom_sessions.json");
+        let bom_payload = "\u{feff}{\"bom-vm\":{\"name\":\"bom-vm\",\"token\":\"tok\",\"url\":\"https://example.colab.dev\",\"endpoint\":\"m-s-bom\"}}";
+        fs::write(&bom_sessions, bom_payload.as_bytes()).unwrap();
+        let bom_store = StateStore::new(Some(&bom_sessions)).unwrap();
+        let loaded_bom = bom_store
+            .get("bom-vm")
+            .expect("BOM sessions.json should parse");
+        assert_eq!(loaded_bom.endpoint, "m-s-bom");
+        bom_store
+            .update_session("bom-vm", |s| s.kernel_id = Some("kid-bom".to_string()))
+            .unwrap();
+        assert!(!dir.path().join("bom_sessions.json.corrupt.bak").exists());
+        assert_eq!(
+            bom_store.get("bom-vm").unwrap().kernel_id.as_deref(),
+            Some("kid-bom")
+        );
     }
 }

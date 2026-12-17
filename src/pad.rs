@@ -2,12 +2,15 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64_STD, Engine as _};
+use fs2::FileExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -21,6 +24,7 @@ pub const REMOTE_PAD_READY: &str = "/content/scratch/.toolchains/.ready";
 pub const REMOTE_PAD_SCRIPT: &str = "/content/scratch/.toolchains/pad-ctl.sh";
 pub const REMOTE_PAD_LOG: &str = "/content/scratch/.toolchains/bootstrap.log";
 pub const REMOTE_PAD_BRIDGE_PORT: u16 = 9932;
+pub const CURRENT_PAD_CTL_REV: &str = "pad-ctl-v8 (rev 10)";
 
 pub fn generate_pad_bridge_token() -> String {
     format!(
@@ -61,6 +65,19 @@ pub fn resolve_live_creds_for_url(seed_url: &str, seed_token: &str) -> (String, 
     (seed_url.to_string(), seed_token.to_string())
 }
 
+pub fn resolve_live_creds_for_session(
+    session_name: &str,
+    seed_url: &str,
+    seed_token: &str,
+) -> (String, String) {
+    if let Ok(map) = live_cred_store().lock() {
+        if let Some(found) = map.get(session_name).or_else(|| map.get(seed_url)) {
+            return found.clone();
+        }
+    }
+    (seed_url.to_string(), seed_token.to_string())
+}
+
 pub fn is_runtime_keepalive_enabled() -> bool {
     match std::env::var("COLAB_KEEPALIVE") {
         Ok(v) => !matches!(
@@ -71,7 +88,22 @@ pub fn is_runtime_keepalive_enabled() -> bool {
     }
 }
 
-pub async fn touch_runtime_keepalive(session_name: &str, params: &KernelFallbackParams) -> bool {
+pub(crate) fn build_keepalive_api_url(base_url: &str, api_path: &str, proxy_token: &str) -> String {
+    let trimmed_base = base_url.trim_end_matches('/');
+    let rel = api_path.trim_start_matches('/');
+    if let Ok(mut parsed) = url::Url::parse(trimmed_base) {
+        let prefix = parsed.path().trim_end_matches('/');
+        parsed.set_path(&format!("{prefix}/{rel}"));
+        parsed
+            .query_pairs_mut()
+            .append_pair("authuser", "0")
+            .append_pair("colab-runtime-proxy-token", proxy_token);
+        return parsed.into();
+    }
+    format!("{trimmed_base}/{rel}?authuser=0")
+}
+
+pub async fn touch_runtime_keepalive(session_name: &str, params: &PadKernelParams) -> bool {
     let (url_cl, tok_cl) = if let Ok(map) = live_cred_store().lock() {
         map.get(session_name)
             .or_else(|| map.get(&params.url))
@@ -81,58 +113,150 @@ pub async fn touch_runtime_keepalive(session_name: &str, params: &KernelFallback
         (params.url.clone(), params.token.clone())
     };
 
-    let api_sessions = format!("{}/api/sessions", url_cl.trim_end_matches('/'));
-    let _ = params
+    let api_sessions = build_keepalive_api_url(&url_cl, "/api/sessions", &tok_cl);
+    let sessions_ok = params
         .http
         .get(&api_sessions)
         .header("X-Colab-Runtime-Proxy-Token", &tok_cl)
         .header("X-Colab-Client-Agent", crate::client::COLAB_CLIENT_AGENT)
         .timeout(Duration::from_secs(10))
         .send()
-        .await;
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false);
 
-    let http_cl = params.http.clone();
+    let api_kernels = build_keepalive_api_url(&url_cl, "/api/kernels", &tok_cl);
+    let Ok(resp) = params
+        .http
+        .get(&api_kernels)
+        .header("X-Colab-Runtime-Proxy-Token", &tok_cl)
+        .header("X-Colab-Client-Agent", crate::client::COLAB_CLIENT_AGENT)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let kernels: Vec<Value> = resp.json().await.unwrap_or_default();
+
     let kid_cl = params.kernel_id.lock().ok().and_then(|g| g.clone());
-    let sid_cl = params.session_id.clone();
-
-    let res: Result<String> = async {
-        let mut rt = ColabRuntime::new(
-            http_cl.clone(),
-            &url_cl,
-            &tok_cl,
-            kid_cl.clone(),
-            sid_cl.clone(),
-        );
-        match rt.ensure_kernel().await {
-            Ok(active_kid) => {
-                if rt
-                    .execute_code("pass", true, Some(15.0), None, None)
-                    .await
-                    .is_ok()
-                {
-                    return Ok(active_kid);
+    let busy_kernel = kernels.iter().find(|k| {
+        matches!(
+            k.get("execution_state").and_then(Value::as_str),
+            Some("busy" | "starting")
+        )
+    });
+    if let Some(bk) = busy_kernel {
+        if kid_cl.is_none() {
+            if let Some(id) = bk.get("id").and_then(Value::as_str) {
+                if let Ok(mut guard) = params.kernel_id.lock() {
+                    *guard = Some(id.to_string());
                 }
             }
-            Err(_) if kid_cl.is_some() => {}
-            Err(e) => return Err(e),
         }
-        let mut fresh_rt = ColabRuntime::new(http_cl, &url_cl, &tok_cl, None, sid_cl);
-        let new_kid = fresh_rt.ensure_kernel().await?;
-        let _ = fresh_rt
-            .execute_code("pass", true, Some(15.0), None, None)
-            .await?;
-        Ok(new_kid)
+        return true;
     }
-    .await;
 
-    if let Ok(valid_kid) = res {
-        if let Ok(mut guard) = params.kernel_id.lock() {
-            *guard = Some(valid_kid);
+    let target_kernel = kid_cl
+        .as_deref()
+        .and_then(|id| {
+            kernels
+                .iter()
+                .find(|k| k.get("id").and_then(Value::as_str) == Some(id))
+        })
+        .or_else(|| kernels.first());
+
+    if let Some(k) = target_kernel {
+        if let Some(found_id) = k.get("id").and_then(Value::as_str) {
+            let mut rt = ColabRuntime::new(
+                params.http.clone(),
+                &url_cl,
+                &tok_cl,
+                Some(found_id.to_string()),
+                params.session_id.clone(),
+            );
+            let exec_ok = rt
+                .execute_code_with_cold_prelude(
+                    Some(cached_kernel_ctl_seed_prelude()),
+                    "pass",
+                    true,
+                    Some(15.0),
+                    None,
+                    None,
+                )
+                .await
+                .is_ok();
+            let active_kid = rt.kernel_id.clone();
+            if active_kid.as_deref() != Some(found_id) {
+                let now_seeded = exec_ok && active_kid.is_some();
+                params
+                    .kernel_ctl_seeded
+                    .store(now_seeded, Ordering::Relaxed);
+                if let Ok(mut guard) = params.kernel_id.lock() {
+                    *guard = active_kid.clone();
+                }
+                params.persist_kernel_state(
+                    &url_cl,
+                    active_kid.as_deref(),
+                    Some(&rt.session_id),
+                    now_seeded.then_some(CURRENT_PAD_CTL_REV),
+                );
+            } else if exec_ok && kid_cl.is_none() {
+                if let Ok(mut guard) = params.kernel_id.lock() {
+                    *guard = Some(found_id.to_string());
+                }
+            }
+            return exec_ok;
         }
-        true
-    } else {
-        false
     }
+
+    if sessions_ok
+        && try_connect_existing_bridge(&params.http, session_name)
+            .await
+            .is_some()
+    {
+        return true;
+    }
+
+    let mut fresh_rt = ColabRuntime::new(
+        params.http.clone(),
+        &url_cl,
+        &tok_cl,
+        None,
+        params.session_id.clone(),
+    );
+    if fresh_rt
+        .execute_code_with_cold_prelude(
+            Some(cached_kernel_ctl_seed_prelude()),
+            "pass",
+            true,
+            Some(15.0),
+            None,
+            None,
+        )
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    let Some(new_kid) = fresh_rt.kernel_id.clone() else {
+        return false;
+    };
+    let fresh_sid = fresh_rt.session_id.clone();
+    params.kernel_ctl_seeded.store(true, Ordering::Relaxed);
+    params.persist_kernel_state(
+        &url_cl,
+        Some(&new_kid),
+        Some(&fresh_sid),
+        Some(CURRENT_PAD_CTL_REV),
+    );
+    if let Ok(mut guard) = params.kernel_id.lock() {
+        *guard = Some(new_kid);
+    }
+    true
 }
 pub const LOCAL_PAD_DEFAULT_DIR: &str = ".colab/pad";
 
@@ -635,6 +759,10 @@ PID_FILE = TC_DIR + "/.bridge.pid"
 TOK_FILE = TC_DIR + "/.bridge.token"
 os.makedirs(TC_DIR, exist_ok=True)
 os.makedirs(WORK_DIR, exist_ok=True)
+try:
+    os.setsid()
+except OSError:
+    pass
 
 try:
     req = urllib.request.Request(
@@ -681,6 +809,9 @@ class ReusableTCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 60
+
     def log_message(self, fmt, *args):
         pass
 
@@ -689,7 +820,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Connection", "close")
+        if status >= 400:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(raw)
 
@@ -724,25 +856,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
         timeout = float(body.get("timeout", 180))
         inp = base64.b64decode(in_b64) if in_b64 else None
         try:
-            kw = {"capture_output": True, "timeout": timeout}
-            if inp is not None:
-                kw["input"] = inp
-            else:
-                kw["stdin"] = subprocess.DEVNULL
-            p = subprocess.run(["/bin/bash", "-c", cmd], **kw)
-            self._send_json(200, {
-                "code": p.returncode,
-                "stdout_b64": base64.b64encode(p.stdout).decode("ascii"),
-                "stderr_b64": base64.b64encode(p.stderr).decode("ascii"),
-            })
-        except subprocess.TimeoutExpired as e:
-            out_b = e.stdout if isinstance(e.stdout, bytes) else b""
-            err_b = (e.stderr if isinstance(e.stderr, bytes) else b"") + f"\nCommand timed out after {timeout}s".encode("utf-8")
-            self._send_json(200, {
-                "code": 124,
-                "stdout_b64": base64.b64encode(out_b).decode("ascii"),
-                "stderr_b64": base64.b64encode(err_b).decode("ascii"),
-            })
+            p = subprocess.Popen(
+                ["/bin/bash", "-c", cmd],
+                stdin=subprocess.PIPE if inp is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            try:
+                out_b, err_b = p.communicate(input=inp, timeout=timeout)
+                self._send_json(200, {
+                    "code": p.returncode,
+                    "stdout_b64": base64.b64encode(out_b).decode("ascii"),
+                    "stderr_b64": base64.b64encode(err_b).decode("ascii"),
+                })
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                out_b, err_b = p.communicate()
+                err_b = (err_b or b"") + f"\nCommand timed out after {timeout}s".encode("utf-8")
+                self._send_json(200, {
+                    "code": 124,
+                    "stdout_b64": base64.b64encode(out_b or b"").decode("ascii"),
+                    "stderr_b64": base64.b64encode(err_b).decode("ascii"),
+                })
         except Exception as e:
             self._send_json(500, {"error": str(e)})
 
@@ -758,25 +897,46 @@ ReusableTCPServer(("127.0.0.1", PORT), Handler).serve_forever()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
     format!(
-        "mkdir -p /content/scratch/.toolchains /content/scratch/work; printf %s {b64} | base64 -d >/content/scratch/.toolchains/pad-bridge.py; nohup python3 -u /content/scratch/.toolchains/pad-bridge.py {port} {safe_tok} </dev/null >/content/scratch/.toolchains/bridge.log 2>&1 & sleep 0.2"
+        "mkdir -p /content/scratch/.toolchains /content/scratch/work; printf %s {b64} | base64 -d >/content/scratch/.toolchains/pad-bridge.py; setsid nohup python3 -u /content/scratch/.toolchains/pad-bridge.py {port} {safe_tok} </dev/null >/content/scratch/.toolchains/bridge.log 2>&1 & sleep 0.2"
     )
 }
+pub fn is_local_loopback_bridge_endpoint(endpoint: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(endpoint) else {
+        return false;
+    };
+    parsed.scheme() == "http"
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.port().is_some()
+        && matches!(parsed.host_str(), Some("127.0.0.1" | "[::1]" | "::1"))
+}
+
 pub async fn is_pad_bridge_healthy(http: &Client, endpoint: &str, token: &str) -> bool {
+    if !is_local_loopback_bridge_endpoint(endpoint) {
+        return false;
+    }
     let url = format!("{}/health", endpoint.trim_end_matches('/'));
-    match http
+    let Ok(resp) = http
         .get(&url)
         .header("X-Colab-Pad-Token", token)
         .timeout(Duration::from_secs(3))
         .send()
         .await
-    {
-        Ok(resp) => resp.status().is_success(),
-        Err(_) => false,
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
     }
+    resp.json::<Value>()
+        .await
+        .ok()
+        .and_then(|v| v.get("status").and_then(Value::as_str).map(|s| s == "ok"))
+        .unwrap_or(false)
 }
 
-fn bridge_state_file_path(session_name: &str) -> Option<PathBuf> {
-    let safe: String = session_name
+fn sanitize_bridge_session_stem(session_name: &str) -> String {
+    session_name
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
@@ -785,48 +945,294 @@ fn bridge_state_file_path(session_name: &str) -> Option<PathBuf> {
                 '_'
             }
         })
-        .collect();
+        .collect()
+}
+
+pub fn bridge_state_file_path_in(dir: &Path, session_name: &str) -> PathBuf {
+    let safe = sanitize_bridge_session_stem(session_name);
+    dir.join(format!("pad-bridge-{safe}.json"))
+}
+
+fn bridge_state_file_path(session_name: &str) -> Option<PathBuf> {
     crate::state::default_colab_dir()
         .ok()
-        .map(|d| d.join(format!("pad-bridge-{safe}.json")))
+        .map(|d| bridge_state_file_path_in(&d, session_name))
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PadBridgeLocalState {
+    #[serde(default)]
+    pub session: String,
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_kernel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctl_rev: Option<String>,
+}
+
+struct BridgeLockGuard(File);
+
+impl Drop for BridgeLockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn acquire_bridge_file_lock(path: &Path, exclusive: bool) -> Option<BridgeLockGuard> {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let lock_path = PathBuf::from(format!("{}.lock", path.display()));
+    let mut file_opt = None;
+    for delay_ms in [10u64, 25, 60, 0] {
+        match OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+        {
+            Ok(f) => {
+                file_opt = Some(f);
+                break;
+            }
+            Err(e) if delay_ms > 0 && crate::state::is_transient_windows_fs_error(&e) => {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            Err(_) => return None,
+        }
+    }
+    let file = file_opt?;
+    let locked = if exclusive {
+        file.lock_exclusive()
+    } else {
+        file.lock_shared()
+    };
+    locked.ok()?;
+    Some(BridgeLockGuard(file))
+}
+
+fn read_bridge_raw_text(path: &Path) -> Option<String> {
+    for delay_ms in [10u64, 25, 60, 0] {
+        match File::open(path) {
+            Ok(mut f) => {
+                let mut buf = String::new();
+                match f.read_to_string(&mut buf) {
+                    Ok(_) => return Some(crate::state::strip_utf8_bom(&buf).to_string()),
+                    Err(e) if delay_ms > 0 && crate::state::is_transient_windows_fs_error(&e) => {
+                        std::thread::sleep(Duration::from_millis(delay_ms));
+                    }
+                    Err(_) => return None,
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) if delay_ms > 0 && crate::state::is_transient_windows_fs_error(&e) => {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+pub fn read_pad_bridge_state_at(path: &Path) -> Option<PadBridgeLocalState> {
+    if !path.exists() {
+        return None;
+    }
+    let _guard = acquire_bridge_file_lock(path, false);
+    let raw = read_bridge_raw_text(path)?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    serde_json::from_str::<PadBridgeLocalState>(&raw).ok()
+}
+
+pub fn try_update_pad_bridge_state_at<F>(path: &Path, session_name: &str, f: F) -> Result<()>
+where
+    F: FnOnce(&mut PadBridgeLocalState),
+{
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed creating state dir '{}'", parent.display()))?;
+    }
+    let _guard = acquire_bridge_file_lock(path, true)
+        .ok_or_else(|| anyhow!("Failed acquiring exclusive lock for '{}'", path.display()))?;
+    let mut state = read_bridge_raw_text(path)
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|raw| serde_json::from_str::<PadBridgeLocalState>(&raw).ok())
+        .unwrap_or_default();
+    if state.session.is_empty() {
+        state.session = session_name.to_string();
+    }
+    f(&mut state);
+
+    let serialized =
+        serde_json::to_vec_pretty(&state).context("Failed serializing pad bridge state")?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("Failed creating atomic temp file in '{}'", parent.display()))?;
+    tmp.write_all(&serialized)
+        .and_then(|()| tmp.flush())
+        .and_then(|()| tmp.as_file().sync_all())
+        .with_context(|| format!("Failed flushing atomic pad state for '{}'", path.display()))?;
+
+    let mut cur_tmp = tmp;
+    for delay_ms in [15u64, 35, 75, 140, 0] {
+        match cur_tmp.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(e) if delay_ms > 0 && crate::state::is_transient_windows_fs_error(&e.error) => {
+                cur_tmp = e.file;
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            Err(e) => {
+                return Err(anyhow::Error::from(e.error))
+                    .with_context(|| format!("Failed atomically persisting '{}'", path.display()));
+            }
+        }
+    }
+    bail!("Exhausted atomic persist retries for '{}'", path.display())
+}
+
+pub fn update_pad_bridge_state_at<F>(path: &Path, session_name: &str, f: F)
+where
+    F: FnOnce(&mut PadBridgeLocalState),
+{
+    let _ = try_update_pad_bridge_state_at(path, session_name, f);
+}
+
+pub fn load_or_prepare_pad_bridge_state_at(
+    path: &Path,
+    session_name: &str,
+    runtime_url: &str,
+) -> PadBridgeLocalState {
+    let norm_url = runtime_url.trim_end_matches('/');
+    if let Some(st) = read_pad_bridge_state_at(path) {
+        if norm_url.is_empty() || st.runtime_url.as_deref() == Some(norm_url) {
+            return st;
+        }
+        let mut updated_out = st.clone();
+        update_pad_bridge_state_at(path, session_name, |cur| {
+            if cur.runtime_url.is_some() && cur.runtime_url.as_deref() != Some(norm_url) {
+                cur.endpoint.clear();
+                cur.pad_kernel_id = None;
+                cur.pad_session_id = None;
+                cur.ctl_rev = None;
+            }
+            cur.runtime_url = Some(norm_url.to_string());
+            updated_out = cur.clone();
+        });
+        return updated_out;
+    }
+    PadBridgeLocalState {
+        session: session_name.to_string(),
+        runtime_url: (!norm_url.is_empty()).then(|| norm_url.to_string()),
+        ..Default::default()
+    }
+}
+
+pub fn load_persisted_pad_kernel_ids(
+    session_name: &str,
+    runtime_url: &str,
+) -> Option<(String, Option<String>)> {
+    let path = bridge_state_file_path(session_name)?;
+    let st = read_pad_bridge_state_at(&path)?;
+    let norm_url = runtime_url.trim_end_matches('/');
+    if !norm_url.is_empty() && st.runtime_url.as_deref() != Some(norm_url) {
+        return None;
+    }
+    st.pad_kernel_id.map(|kid| (kid, st.pad_session_id))
+}
+
+pub fn persist_pad_kernel_state_at(
+    path: &Path,
+    session_name: &str,
+    runtime_url: &str,
+    kernel_id: Option<&str>,
+    session_id: Option<&str>,
+    ctl_rev: Option<&str>,
+) {
+    let norm_url = runtime_url.trim_end_matches('/');
+    update_pad_bridge_state_at(path, session_name, |st| {
+        if !norm_url.is_empty() {
+            if st.runtime_url.is_some() && st.runtime_url.as_deref() != Some(norm_url) {
+                st.ctl_rev = None;
+                st.endpoint.clear();
+            }
+            st.runtime_url = Some(norm_url.to_string());
+        }
+        st.pad_kernel_id = kernel_id.map(str::to_string);
+        if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
+            st.pad_session_id = Some(sid.to_string());
+        }
+        if let Some(rev) = ctl_rev {
+            st.ctl_rev = Some(rev.to_string());
+        } else if kernel_id.is_none() {
+            st.ctl_rev = None;
+        }
+    });
 }
 
 pub fn load_or_generate_pad_bridge_token(session_name: &str) -> String {
     if let Some(path) = bridge_state_file_path(session_name) {
-        if let Ok(raw) = fs::read_to_string(path) {
-            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                if let Some(tok) = val
-                    .get("token")
-                    .and_then(Value::as_str)
-                    .filter(|s| s.len() >= 32 && s.chars().all(|c| c.is_ascii_alphanumeric()))
-                {
-                    return tok.to_string();
-                }
+        if let Some(st) = read_pad_bridge_state_at(&path) {
+            if st.token.len() >= 32 && st.token.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return st.token;
             }
         }
     }
     generate_pad_bridge_token()
 }
 
+pub fn save_local_pad_bridge_info_at(path: &Path, session_name: &str, endpoint: &str, token: &str) {
+    if !endpoint.is_empty() && !is_local_loopback_bridge_endpoint(endpoint) {
+        return;
+    }
+    update_pad_bridge_state_at(path, session_name, |st| {
+        st.session = session_name.to_string();
+        st.endpoint = endpoint.to_string();
+        st.token = token.to_string();
+    });
+}
+
 pub fn save_local_pad_bridge_info(session_name: &str, endpoint: &str, token: &str) {
     if let Some(path) = bridge_state_file_path(session_name) {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let body = json!({
-            "session": session_name,
-            "endpoint": endpoint,
-            "token": token,
-        });
-        if let Ok(bytes) = serde_json::to_vec(&body) {
-            let _ = fs::write(path, bytes);
-        }
+        save_local_pad_bridge_info_at(&path, session_name, endpoint, token);
+    }
+}
+
+pub fn clear_local_pad_bridge_tunnel_endpoint_at(path: &Path, session_name: &str) {
+    if !path.exists() {
+        return;
+    }
+    let mut should_remove = false;
+    update_pad_bridge_state_at(path, session_name, |st| {
+        st.endpoint.clear();
+        should_remove = st.token.is_empty() && st.pad_kernel_id.is_none() && st.ctl_rev.is_none();
+    });
+    if should_remove {
+        let _guard = acquire_bridge_file_lock(path, true);
+        let _ = fs::remove_file(path);
+    }
+}
+
+pub fn clear_local_pad_bridge_tunnel_endpoint(session_name: &str) {
+    if let Some(path) = bridge_state_file_path(session_name) {
+        clear_local_pad_bridge_tunnel_endpoint_at(&path, session_name);
     }
 }
 
 pub fn clear_local_pad_bridge_info(session_name: &str) {
+    invalidate_ctl_script_cache(session_name);
     if let Some(path) = bridge_state_file_path(session_name) {
-        let _ = fs::remove_file(path);
+        let _guard = acquire_bridge_file_lock(&path, true);
+        let _ = fs::remove_file(&path);
     }
 }
 
@@ -835,51 +1241,190 @@ pub async fn try_connect_existing_bridge(
     session_name: &str,
 ) -> Option<PadTransport> {
     let path = bridge_state_file_path(session_name)?;
-    let raw = fs::read_to_string(&path).ok()?;
-    let val: Value = serde_json::from_str(&raw).ok()?;
-    let endpoint = val.get("endpoint")?.as_str()?.to_string();
-    let token = val.get("token")?.as_str()?.to_string();
-    if is_pad_bridge_healthy(http, &endpoint, &token).await {
-        Some(PadTransport::Bridge {
+    let st = read_pad_bridge_state_at(&path)?;
+    if st.endpoint.is_empty() || st.token.is_empty() {
+        return None;
+    }
+    if is_local_loopback_bridge_endpoint(&st.endpoint)
+        && is_pad_bridge_healthy(http, &st.endpoint, &st.token).await
+    {
+        return Some(PadTransport::Bridge {
             session_name: session_name.to_string(),
             http: http.clone(),
-            endpoint,
-            token,
-        })
-    } else {
-        let _ = fs::remove_file(&path);
-        None
+            endpoint: st.endpoint,
+            token: st.token,
+        });
     }
+    clear_local_pad_bridge_tunnel_endpoint_at(&path, session_name);
+    None
 }
 
-pub async fn probe_bridge_descriptor(http: &Client, session_name: &str) -> Value {
+pub async fn probe_bridge_descriptor_with_runtime(
+    http: &Client,
+    session_name: &str,
+    runtime_creds: Option<(&str, &str)>,
+) -> Value {
     let Some(path) = bridge_state_file_path(session_name) else {
         return json!({ "present": false, "healthy": false });
     };
-    let Ok(raw) = fs::read_to_string(&path) else {
+    let Some(st) = read_pad_bridge_state_at(&path) else {
         return json!({ "present": false, "healthy": false, "path": path.to_string_lossy() });
     };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return json!({ "present": true, "healthy": false, "path": path.to_string_lossy() });
+    let url_matches = match (runtime_creds, st.runtime_url.as_deref()) {
+        (Some((seed_url, seed_tok)), Some(saved_url)) => {
+            let (live_url, _) = resolve_live_creds_for_session(session_name, seed_url, seed_tok);
+            live_url.trim_end_matches('/') == saved_url
+        }
+        _ => true,
     };
-    let endpoint = val.get("endpoint").and_then(Value::as_str).unwrap_or("");
-    let token = val.get("token").and_then(Value::as_str).unwrap_or("");
-    let healthy = !endpoint.is_empty() && is_pad_bridge_healthy(http, endpoint, token).await;
+    let pad_kid = if url_matches {
+        st.pad_kernel_id.clone()
+    } else {
+        None
+    };
+    let ctl_rev = if url_matches {
+        st.ctl_rev.clone()
+    } else {
+        None
+    };
+
+    if !st.token.is_empty() && !st.endpoint.is_empty() {
+        if is_local_loopback_bridge_endpoint(&st.endpoint)
+            && is_pad_bridge_healthy(http, &st.endpoint, &st.token).await
+        {
+            return json!({
+                "present": true,
+                "healthy": true,
+                "mode": "local-tunnel",
+                "endpoint": st.endpoint,
+                "pad_kernel_id": pad_kid,
+                "ctl_rev": ctl_rev,
+                "path": path.to_string_lossy(),
+            });
+        }
+        clear_local_pad_bridge_tunnel_endpoint_at(&path, session_name);
+    }
+
     json!({
-        "present": true,
-        "healthy": healthy,
-        "endpoint": endpoint,
+        "present": !st.endpoint.is_empty(),
+        "healthy": false,
+        "endpoint": "",
+        "pad_kernel_id": pad_kid,
+        "ctl_rev": ctl_rev,
         "path": path.to_string_lossy(),
     })
 }
 
+pub async fn probe_bridge_descriptor(http: &Client, session_name: &str) -> Value {
+    probe_bridge_descriptor_with_runtime(http, session_name, None).await
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PadTransportPreference {
+    Auto,
+    Bridge,
+    Ssh,
+    Kernel,
+}
+
+impl PadTransportPreference {
+    pub fn parse_value(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("bridge" | "mux" | "mux-bridge" | "direct") => Self::Bridge,
+            Some("ssh") => Self::Ssh,
+            Some("kernel") => Self::Kernel,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        let val = std::env::var("COLAB_PAD_TRANSPORT").ok();
+        Self::parse_value(val.as_deref())
+    }
+}
+
 #[derive(Debug, Clone)]
-pub struct KernelFallbackParams {
+pub struct PadKernelParams {
     pub http: Client,
     pub url: String,
     pub token: String,
     pub kernel_id: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     pub session_id: Option<String>,
+    pub persist_session_name: Option<String>,
+    pub state_path_override: Option<PathBuf>,
+    pub kernel_ctl_seeded: std::sync::Arc<AtomicBool>,
+}
+
+impl PadKernelParams {
+    pub fn for_scratchpad(http: Client, session_name: &str, url: &str, token: &str) -> Self {
+        let state_path = bridge_state_file_path(session_name);
+        Self::build_for_scratchpad(http, session_name, url, token, state_path, false)
+    }
+
+    pub fn for_scratchpad_at_path(
+        http: Client,
+        session_name: &str,
+        url: &str,
+        token: &str,
+        state_path: PathBuf,
+    ) -> Self {
+        Self::build_for_scratchpad(http, session_name, url, token, Some(state_path), true)
+    }
+
+    fn build_for_scratchpad(
+        http: Client,
+        session_name: &str,
+        url: &str,
+        token: &str,
+        state_path: Option<PathBuf>,
+        is_override: bool,
+    ) -> Self {
+        let prepared = match state_path.as_deref() {
+            Some(p) => load_or_prepare_pad_bridge_state_at(p, session_name, url),
+            None => PadBridgeLocalState::default(),
+        };
+        let ctl_seeded = prepared.pad_kernel_id.is_some()
+            && prepared.ctl_rev.as_deref() == Some(CURRENT_PAD_CTL_REV);
+        let pad_sid = prepared
+            .pad_session_id
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+        Self {
+            http,
+            url: url.to_string(),
+            token: token.to_string(),
+            kernel_id: std::sync::Arc::new(std::sync::Mutex::new(prepared.pad_kernel_id)),
+            session_id: Some(pad_sid),
+            persist_session_name: Some(session_name.to_string()),
+            state_path_override: if is_override { state_path } else { None },
+            kernel_ctl_seeded: std::sync::Arc::new(AtomicBool::new(ctl_seeded)),
+        }
+    }
+
+    pub fn resolved_state_path(&self) -> Option<PathBuf> {
+        if let Some(ref p) = self.state_path_override {
+            return Some(p.clone());
+        }
+        self.persist_session_name
+            .as_deref()
+            .and_then(bridge_state_file_path)
+    }
+
+    pub fn persist_kernel_state(
+        &self,
+        runtime_url: &str,
+        kernel_id: Option<&str>,
+        session_id: Option<&str>,
+        ctl_rev: Option<&str>,
+    ) {
+        let Some(ref sname) = self.persist_session_name else {
+            return;
+        };
+        let Some(path) = self.resolved_state_path() else {
+            return;
+        };
+        persist_pad_kernel_state_at(&path, sname, runtime_url, kernel_id, session_id, ctl_rev);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -894,11 +1439,10 @@ pub enum PadTransport {
         session_name: String,
         proxy_cmd: String,
         identity: Option<String>,
-        kernel_fallback: Option<KernelFallbackParams>,
     },
     Kernel {
         session_name: String,
-        params: KernelFallbackParams,
+        params: PadKernelParams,
     },
 }
 
@@ -919,49 +1463,178 @@ pub struct ExecOutput {
     pub stderr: String,
 }
 
+fn cached_kernel_ctl_seed_prelude() -> &'static str {
+    static PRELUDE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PRELUDE.get_or_init(|| {
+        let ctl_b64 = B64_STD.encode(generate_remote_pad_ctl_script().as_bytes());
+        format!(
+            r#"import base64 as _b64, os as _os
+_COLAB_PAD_CTL_BYTES = _b64.b64decode('{ctl_b64}')
+_ctl_dst = '{REMOTE_PAD_SCRIPT}'
+_need_ctl_write = not _os.path.isfile(_ctl_dst)
+if not _need_ctl_write:
+    try:
+        with open(_ctl_dst, 'rb') as _cf:
+            _need_ctl_write = (_cf.read() != _COLAB_PAD_CTL_BYTES)
+    except OSError:
+        _need_ctl_write = True
+if _need_ctl_write:
+    _os.makedirs('{REMOTE_PAD_TC}', exist_ok=True)
+    _os.makedirs('{REMOTE_PAD_WORK}', exist_ok=True)
+    _ctl_tmp = f'{{_ctl_dst}}.tmp.{{_os.getpid()}}'
+    with open(_ctl_tmp, 'wb') as _tf:
+        _tf.write(_COLAB_PAD_CTL_BYTES)
+    _os.chmod(_ctl_tmp, 0o700)
+    _os.replace(_ctl_tmp, _ctl_dst)"#
+        )
+    })
+}
+
+fn build_kernel_exec_python_code(
+    bash_cmd: &str,
+    stdin_bytes: Option<&[u8]>,
+    timeout_secs: u64,
+) -> String {
+    let cmd_b64 = B64_STD.encode(bash_cmd.as_bytes());
+    let in_b64 = B64_STD.encode(stdin_bytes.unwrap_or(&[]));
+    format!(
+        r#"import base64, json, os, signal, subprocess
+_ctl_dst = '{REMOTE_PAD_SCRIPT}'
+if '_COLAB_PAD_CTL_BYTES' in globals() and not os.path.isfile(_ctl_dst):
+    os.makedirs('{REMOTE_PAD_TC}', exist_ok=True)
+    os.makedirs('{REMOTE_PAD_WORK}', exist_ok=True)
+    _ctl_tmp = f'{{_ctl_dst}}.tmp.{{os.getpid()}}'
+    with open(_ctl_tmp, 'wb') as _tf:
+        _tf.write(_COLAB_PAD_CTL_BYTES)
+    os.chmod(_ctl_tmp, 0o700)
+    os.replace(_ctl_tmp, _ctl_dst)
+_cmd = base64.b64decode('{cmd_b64}').decode('utf-8')
+_inp = base64.b64decode('{in_b64}') if '{in_b64}' else None
+_p = subprocess.Popen(
+    ['/bin/bash', '-c', _cmd],
+    stdin=subprocess.PIPE if _inp is not None else subprocess.DEVNULL,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    start_new_session=True,
+)
+try:
+    _out_b, _err_b = _p.communicate(input=_inp, timeout={timeout_secs})
+    _code = _p.returncode
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(_p.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    _out_b, _err_b = _p.communicate()
+    _code = 124
+    _out_b = _out_b or b''
+    _err_b = (_err_b or b'') + b'\nCommand timed out after {timeout_secs}s'
+except BaseException:
+    try:
+        os.killpg(_p.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        _p.wait(timeout=1.0)
+    except Exception:
+        pass
+    raise
+_res = json.dumps({{'code': _code, 'stdout': _out_b.decode('utf-8', 'replace'), 'stderr': _err_b.decode('utf-8', 'replace')}})
+print('__COLAB_PAD_B64__:' + base64.b64encode(_res.encode('utf-8')).decode('ascii') + ':__END_PAD_B64__')
+"#
+    )
+}
+
 async fn exec_via_kernel_params(
-    params: &KernelFallbackParams,
+    params: &PadKernelParams,
     bash_cmd: &str,
     stdin_bytes: Option<&[u8]>,
     timeout_secs: u64,
 ) -> Result<ExecOutput> {
-    let cmd_b64 = B64_STD.encode(bash_cmd.as_bytes());
-    let in_b64 = B64_STD.encode(stdin_bytes.unwrap_or(&[]));
-    let py = format!(
-        "import base64, json, subprocess\n\
-         _cmd = base64.b64decode('{cmd_b64}').decode('utf-8')\n\
-         _inp = base64.b64decode('{in_b64}') if '{in_b64}' else None\n\
-         try:\n\
-             _p = subprocess.run(['/bin/bash', '-c', _cmd], input=_inp, capture_output=True, timeout={timeout_secs})\n\
-             _code, _out_b, _err_b = _p.returncode, _p.stdout, _p.stderr\n\
-         except subprocess.TimeoutExpired as _e:\n\
-             _code = 124\n\
-             _out_b = _e.stdout if isinstance(_e.stdout, bytes) else b''\n\
-             _err_b = (_e.stderr if isinstance(_e.stderr, bytes) else b'') + b'\\nCommand timed out after {timeout_secs}s'\n\
-         _res = json.dumps({{'code': _code, 'stdout': _out_b.decode('utf-8', 'replace'), 'stderr': _err_b.decode('utf-8', 'replace')}})\n\
-         print('__COLAB_PAD_B64__:' + base64.b64encode(_res.encode('utf-8')).decode('ascii') + ':__END_PAD_B64__')\n"
-    );
+    let py = build_kernel_exec_python_code(bash_cmd, stdin_bytes, timeout_secs);
     let http_cl = params.http.clone();
     let (url_cl, tok_cl) = resolve_live_creds_for_url(&params.url, &params.token);
-    let kid_cl = params.kernel_id.lock().ok().and_then(|g| g.clone());
+    let prev_kid = params.kernel_id.lock().ok().and_then(|g| g.clone());
     let sid_cl = params.session_id.clone();
     let t_budget = timeout_secs as f64 + 15.0;
-    let mut rt = ColabRuntime::new(http_cl, &url_cl, &tok_cl, kid_cl, sid_cl);
-    let used_kid = rt.ensure_kernel().await?;
-    let msgs = rt
-        .execute_code(&py, false, Some(t_budget), None, None)
-        .await?;
+    let mut rt = ColabRuntime::new(http_cl, &url_cl, &tok_cl, prev_kid.clone(), sid_cl);
+
+    let already_seeded = prev_kid.is_some() && params.kernel_ctl_seeded.load(Ordering::Relaxed);
+    let seed_prelude = cached_kernel_ctl_seed_prelude();
+    let (cold_pre, effective_py): (Option<&str>, std::borrow::Cow<'_, str>) = if already_seeded {
+        (Some(seed_prelude), std::borrow::Cow::Borrowed(&py))
+    } else {
+        (
+            None,
+            std::borrow::Cow::Owned(format!("{seed_prelude}\n{py}")),
+        )
+    };
+
+    let msgs = match rt
+        .execute_code_with_cold_prelude(cold_pre, &effective_py, false, Some(t_budget), None, None)
+        .await
+    {
+        Ok(m) => m,
+        Err(e) => {
+            if rt.kernel_id != prev_kid {
+                params.kernel_ctl_seeded.store(false, Ordering::Relaxed);
+                if let Ok(mut guard) = params.kernel_id.lock() {
+                    *guard = rt.kernel_id.clone();
+                }
+                params.persist_kernel_state(
+                    &url_cl,
+                    rt.kernel_id.as_deref(),
+                    Some(&rt.session_id),
+                    None,
+                );
+            }
+            return Err(e);
+        }
+    };
+    let active_kid = rt.kernel_id.clone();
+    let active_sid = rt.session_id.clone();
+    let now_seeded = active_kid.is_some();
+    params
+        .kernel_ctl_seeded
+        .store(now_seeded, Ordering::Relaxed);
     if let Ok(mut guard) = params.kernel_id.lock() {
-        *guard = Some(used_kid);
+        *guard = active_kid.clone();
+    }
+    if !already_seeded || prev_kid != active_kid {
+        params.persist_kernel_state(
+            &url_cl,
+            active_kid.as_deref(),
+            Some(&active_sid),
+            now_seeded.then_some(CURRENT_PAD_CTL_REV),
+        );
     }
 
-    let blob = serde_json::to_string(&msgs)?;
+    let mut stdout_stream = String::new();
+    let mut kernel_err = None;
+    for m in &msgs {
+        match m.get("output_type").and_then(Value::as_str) {
+            Some("stream") => {
+                if let Some(t) = m.get("text").and_then(Value::as_str) {
+                    stdout_stream.push_str(t);
+                }
+            }
+            Some("error") => {
+                let ename = m.get("ename").and_then(Value::as_str).unwrap_or("Error");
+                let evalue = m.get("evalue").and_then(Value::as_str).unwrap_or("");
+                kernel_err = Some(format!("{ename}: {evalue}"));
+            }
+            _ => {}
+        }
+    }
     let marker_start = "__COLAB_PAD_B64__:";
     let marker_end = ":__END_PAD_B64__";
-    let Some(s_idx) = blob.find(marker_start) else {
+    let Some(s_idx) = stdout_stream.find(marker_start) else {
+        if let Some(err) = kernel_err {
+            bail!("Scratchpad kernel execution failed ({err})");
+        }
         bail!("Scratchpad kernel execution did not return completion status.");
     };
-    let after = &blob[s_idx + marker_start.len()..];
+    let after = &stdout_stream[s_idx + marker_start.len()..];
     let Some(e_idx) = after.find(marker_end) else {
         bail!("Scratchpad kernel output marker was truncated.");
     };
@@ -982,11 +1655,139 @@ async fn exec_via_kernel_params(
     })
 }
 
-fn is_ssh_slot_conflict(code: i32, stderr: &str) -> bool {
-    code == 255
-        && (stderr.contains("HTTP 429")
-            || stderr.contains("Already-active SSH")
-            || stderr.contains("another `colab ssh`"))
+pub const SSH_PGID_SUPERVISOR_PY: &str = r#"import base64, os, select, signal, subprocess, sys, time
+
+cmd = base64.b64decode(sys.argv[2]).decode("utf-8")
+timeout = float(sys.argv[3])
+signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+
+p = subprocess.Popen(
+    ["/bin/bash", "-c", cmd],
+    stdin=None,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    start_new_session=True,
+)
+
+def kill_pg():
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+def on_sig(signum, _frame):
+    kill_pg()
+    sys.exit(128 + signum)
+
+for _sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+    signal.signal(_sig, on_sig)
+
+out_fd = p.stdout.fileno()
+err_fd = p.stderr.fileno()
+os.set_blocking(out_fd, False)
+os.set_blocking(err_fd, False)
+
+poller = select.poll()
+poller.register(out_fd, select.POLLIN | select.POLLHUP)
+poller.register(err_fd, select.POLLIN | select.POLLHUP)
+poller.register(1, 0)
+poller.register(2, 0)
+open_pipes = 2
+deadline = time.monotonic() + timeout
+timed_out = False
+
+def write_all(fd, data):
+    mv = memoryview(data)
+    off = 0
+    while off < len(mv):
+        try:
+            n = os.write(fd, mv[off:])
+            if n <= 0:
+                return False
+            off += n
+        except BlockingIOError:
+            time.sleep(0.005)
+        except OSError:
+            return False
+    return True
+
+def drain_nonblocking(src_fd, dst_fd):
+    while True:
+        try:
+            chunk = os.read(src_fd, 32768)
+        except BlockingIOError:
+            return True, False
+        except OSError:
+            return True, True
+        if not chunk:
+            return True, True
+        if not write_all(dst_fd, chunk):
+            return False, False
+
+while open_pipes > 0:
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        timed_out = True
+        kill_pg()
+        break
+    try:
+        events = poller.poll(max(1, int(rem * 1000)))
+    except InterruptedError:
+        continue
+    if not events:
+        continue
+    client_gone = False
+    for fd, ev in events:
+        if fd in (1, 2):
+            if ev & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+                client_gone = True
+                break
+            continue
+        target = 1 if fd == out_fd else 2
+        if ev & select.POLLIN:
+            ok, eof = drain_nonblocking(fd, target)
+            if not ok:
+                client_gone = True
+                break
+            if eof:
+                poller.unregister(fd)
+                open_pipes -= 1
+        elif ev & (select.POLLHUP | select.POLLERR | select.POLLNVAL):
+            ok, _ = drain_nonblocking(fd, target)
+            if not ok:
+                client_gone = True
+                break
+            poller.unregister(fd)
+            open_pipes -= 1
+    if client_gone:
+        kill_pg()
+        try:
+            p.wait(timeout=1.0)
+        except Exception:
+            pass
+        sys.exit(141)
+
+if timed_out:
+    try:
+        p.wait(timeout=2.0)
+    except Exception:
+        pass
+    drain_nonblocking(out_fd, 1)
+    drain_nonblocking(err_fd, 2)
+    t_disp = int(timeout) if timeout.is_integer() else timeout
+    write_all(2, f"\nCommand timed out after {t_disp}s\n".encode("utf-8"))
+    sys.exit(124)
+
+rc = p.wait()
+sys.exit(rc if rc >= 0 else 128 - rc)
+"#;
+
+pub fn build_supervised_ssh_remote_cmd(bash_cmd: &str, timeout_secs: u64) -> String {
+    let sup_b64 = B64_STD.encode(SSH_PGID_SUPERVISOR_PY.as_bytes());
+    let cmd_b64 = B64_STD.encode(bash_cmd.as_bytes());
+    format!(
+        "exec python3 -u -c 'import base64,sys;exec(base64.b64decode(sys.argv[1]))' {sup_b64} {cmd_b64} {timeout_secs}"
+    )
 }
 
 impl PadTransport {
@@ -1011,6 +1812,9 @@ impl PadTransport {
                 token,
                 ..
             } => {
+                if !is_local_loopback_bridge_endpoint(endpoint) {
+                    bail!("Refusing non-loopback scratchpad bridge endpoint");
+                }
                 let url = format!("{}/exec", endpoint.trim_end_matches('/'));
                 let payload = json!({
                     "cmd": bash_cmd,
@@ -1050,11 +1854,14 @@ impl PadTransport {
             Self::Ssh {
                 proxy_cmd,
                 identity,
-                kernel_fallback,
                 ..
             } => {
-                let mut cmd =
-                    crate::ssh::make_ssh_tokio_command(proxy_cmd, identity.as_deref(), bash_cmd);
+                let supervised_cmd = build_supervised_ssh_remote_cmd(bash_cmd, timeout_secs);
+                let mut cmd = crate::ssh::make_ssh_tokio_command(
+                    proxy_cmd,
+                    identity.as_deref(),
+                    &supervised_cmd,
+                );
                 if stdin_bytes.is_some() {
                     cmd.stdin(Stdio::piped());
                 } else {
@@ -1065,6 +1872,10 @@ impl PadTransport {
                 let mut child = cmd
                     .spawn()
                     .context("Failed launching OpenSSH client for scratchpad")?;
+                let mut tree_guard = ChildTreeKillGuard {
+                    pid: child.id(),
+                    disarmed: false,
+                };
                 let stdin_task = if let Some(input) = stdin_bytes {
                     child.stdin.take().map(|mut sin| {
                         let owned = input.to_vec();
@@ -1076,8 +1887,9 @@ impl PadTransport {
                 } else {
                     None
                 };
+                let outer_timeout = timeout_secs.saturating_add(12);
                 let wait_res = tokio::time::timeout(
-                    Duration::from_secs(timeout_secs),
+                    Duration::from_secs(outer_timeout),
                     child.wait_with_output(),
                 )
                 .await;
@@ -1091,6 +1903,7 @@ impl PadTransport {
                         anyhow!("Remote scratchpad command timed out after {timeout_secs}s")
                     })?
                     .context("SSH scratchpad execution failed")?;
+                tree_guard.disarmed = true;
                 if let Some(t) = stdin_task {
                     let _ = t.await;
                 }
@@ -1098,13 +1911,6 @@ impl PadTransport {
                 let code = out.status.code().unwrap_or(1);
                 let stdout = String::from_utf8_lossy(&out.stdout).to_string();
                 let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-
-                if is_ssh_slot_conflict(code, &stderr) {
-                    if let Some(ref kp) = kernel_fallback {
-                        return exec_via_kernel_params(kp, bash_cmd, stdin_bytes, timeout_secs)
-                            .await;
-                    }
-                }
                 Ok(ExecOutput {
                     code,
                     stdout,
@@ -1122,17 +1928,24 @@ impl PadTransport {
             Self::Ssh {
                 proxy_cmd,
                 identity,
-                kernel_fallback,
                 ..
             } => {
-                let mut cmd =
-                    crate::ssh::make_ssh_tokio_command(proxy_cmd, identity.as_deref(), bash_cmd);
+                let supervised_cmd = build_supervised_ssh_remote_cmd(bash_cmd, timeout_secs);
+                let mut cmd = crate::ssh::make_ssh_tokio_command(
+                    proxy_cmd,
+                    identity.as_deref(),
+                    &supervised_cmd,
+                );
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
                 let mut child = cmd
                     .spawn()
                     .context("Failed launching OpenSSH client for scratchpad")?;
+                let mut tree_guard = ChildTreeKillGuard {
+                    pid: child.id(),
+                    disarmed: false,
+                };
 
                 let stdout_task = child.stdout.take().map(|out| {
                     tokio::spawn(async move {
@@ -1153,12 +1966,19 @@ impl PadTransport {
                     })
                 });
 
+                let outer_timeout = timeout_secs.saturating_add(12);
                 let status =
-                    match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait())
+                    match tokio::time::timeout(Duration::from_secs(outer_timeout), child.wait())
                         .await
                     {
-                        Ok(res) => res?,
+                        Ok(res) => {
+                            let st = res?;
+                            tree_guard.disarmed = true;
+                            st
+                        }
                         Err(_) => {
+                            kill_windows_process_tree_by_pid(tree_guard.pid);
+                            tree_guard.disarmed = true;
                             let _ = child.kill().await;
                             let _ = child.wait().await;
                             if let Some(t) = stdout_task {
@@ -1179,25 +1999,6 @@ impl PadTransport {
                     None => String::new(),
                 };
                 let code = status.code().unwrap_or(1);
-
-                if is_ssh_slot_conflict(code, &err_blob) {
-                    if let Some(ref kp) = kernel_fallback {
-                        let res = exec_via_kernel_params(kp, bash_cmd, None, timeout_secs).await?;
-                        if !res.stdout.is_empty() {
-                            print!("{}", res.stdout);
-                            if !res.stdout.ends_with('\n') {
-                                println!();
-                            }
-                        }
-                        if !res.stderr.is_empty() {
-                            eprint!("{}", res.stderr);
-                            if !res.stderr.ends_with('\n') {
-                                eprintln!();
-                            }
-                        }
-                        return Ok(res.code);
-                    }
-                }
                 if !err_blob.is_empty() {
                     eprintln!("{err_blob}");
                 }
@@ -1739,7 +2540,7 @@ pub fn generate_remote_pad_ctl_script() -> String {
     let uv_install = concat!("https", "://", "astral", ".", "sh", "/uv/install.sh");
 
     let tpl = r#"#!/usr/bin/env bash
-# pad-ctl-v8
+# pad-ctl-v8 (rev 10)
 set -euo pipefail
 
 PAD_ROOT="/content/scratch"
@@ -2161,6 +2962,10 @@ WORK_DIR = "/content/scratch/work"
 PID_FILE = TC_DIR + "/.bridge.pid"
 os.makedirs(TC_DIR, exist_ok=True)
 os.makedirs(WORK_DIR, exist_ok=True)
+try:
+    os.setsid()
+except OSError:
+    pass
 
 if os.path.exists(PID_FILE):
     try:
@@ -2182,6 +2987,9 @@ class ReusableTCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 60
+
     def log_message(self, fmt, *args):
         pass
 
@@ -2190,7 +2998,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Connection", "close")
+        if status >= 400:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(raw)
 
@@ -2225,25 +3034,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
         timeout = float(body.get("timeout", 180))
         inp = base64.b64decode(in_b64) if in_b64 else None
         try:
-            kw = {"capture_output": True, "timeout": timeout}
-            if inp is not None:
-                kw["input"] = inp
-            else:
-                kw["stdin"] = subprocess.DEVNULL
-            p = subprocess.run(["/bin/bash", "-c", cmd], **kw)
-            self._send_json(200, {
-                "code": p.returncode,
-                "stdout_b64": base64.b64encode(p.stdout).decode("ascii"),
-                "stderr_b64": base64.b64encode(p.stderr).decode("ascii"),
-            })
-        except subprocess.TimeoutExpired as e:
-            out_b = e.stdout if isinstance(e.stdout, bytes) else b""
-            err_b = (e.stderr if isinstance(e.stderr, bytes) else b"") + f"\nCommand timed out after {timeout}s".encode("utf-8")
-            self._send_json(200, {
-                "code": 124,
-                "stdout_b64": base64.b64encode(out_b).decode("ascii"),
-                "stderr_b64": base64.b64encode(err_b).decode("ascii"),
-            })
+            p = subprocess.Popen(
+                ["/bin/bash", "-c", cmd],
+                stdin=subprocess.PIPE if inp is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            try:
+                out_b, err_b = p.communicate(input=inp, timeout=timeout)
+                self._send_json(200, {
+                    "code": p.returncode,
+                    "stdout_b64": base64.b64encode(out_b).decode("ascii"),
+                    "stderr_b64": base64.b64encode(err_b).decode("ascii"),
+                })
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                out_b, err_b = p.communicate()
+                err_b = (err_b or b"") + f"\nCommand timed out after {timeout}s".encode("utf-8")
+                self._send_json(200, {
+                    "code": 124,
+                    "stdout_b64": base64.b64encode(out_b or b"").decode("ascii"),
+                    "stderr_b64": base64.b64encode(err_b).decode("ascii"),
+                })
         except Exception as e:
             self._send_json(500, {"error": str(e)})
 
@@ -2254,7 +3070,7 @@ PYBRIDGE
     return 0
   fi
   fuser -k "${bport}/tcp" >/dev/null 2>&1 || true
-  nohup python3 -u "$PAD_TC/pad-bridge.py" "$bport" "$btok" </dev/null >"$PAD_TC/bridge.log" 2>&1 &
+  setsid nohup python3 -u "$PAD_TC/pad-bridge.py" "$bport" "$btok" </dev/null >"$PAD_TC/bridge.log" 2>&1 &
 }
 
 cmd="${1:-warm}"
@@ -2320,7 +3136,7 @@ esac
 
 pub fn build_autowarm_shell_cmd() -> String {
     format!(
-        "mkdir -p {tc} {work} && if [ ! -f {ready} ]; then nohup flock -n {lock} nice -n 15 /bin/bash {script} warm </dev/null >{log} 2>&1 & fi",
+        "mkdir -p {tc} {work} && if [ ! -f {ready} ]; then setsid nohup flock -n {lock} nice -n 15 /bin/bash {script} warm </dev/null >{log} 2>&1 & fi",
         tc = REMOTE_PAD_TC,
         work = REMOTE_PAD_WORK,
         ready = REMOTE_PAD_READY,
@@ -2330,10 +3146,63 @@ pub fn build_autowarm_shell_cmd() -> String {
     )
 }
 
+const CTL_SCRIPT_VERIFY_TTL: Duration = Duration::from_secs(300);
+
+fn ctl_script_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn ctl_script_cache_key(transport: &PadTransport) -> String {
+    match transport {
+        PadTransport::Bridge {
+            session_name,
+            endpoint,
+            token,
+            ..
+        } => format!("bridge:{session_name}:{endpoint}:{token}"),
+        PadTransport::Ssh {
+            session_name,
+            proxy_cmd,
+            ..
+        } => format!("ssh:{session_name}:{proxy_cmd}"),
+        PadTransport::Kernel {
+            session_name,
+            params,
+        } => {
+            let (live_url, _) = resolve_live_creds_for_url(&params.url, &params.token);
+            format!("kernel:{session_name}:{live_url}")
+        }
+    }
+}
+
+pub fn invalidate_ctl_script_cache(session_name: &str) {
+    if let Ok(mut map) = ctl_script_cache().lock() {
+        let needle = format!(":{session_name}:");
+        map.retain(|k, _| !k.contains(&needle));
+    }
+}
+
 pub async fn ensure_ctl_script(transport: &PadTransport) -> Result<()> {
+    // Kernel transport enforces and materializes pad-ctl.sh inside the persistent Python kernel RAM/VFS invariant.
+    if matches!(transport, PadTransport::Kernel { .. }) {
+        return Ok(());
+    }
+    let key = ctl_script_cache_key(transport);
+    if let Ok(map) = ctl_script_cache().lock() {
+        if let Some(verified_at) = map.get(&key) {
+            if verified_at.elapsed() < CTL_SCRIPT_VERIFY_TTL {
+                return Ok(());
+            }
+        }
+    }
     let check = format!(
-        "if grep -q '# pad-ctl-v8' {REMOTE_PAD_SCRIPT} 2>/dev/null; then exit 0; fi; \
-         mkdir -p {REMOTE_PAD_TC} {REMOTE_PAD_WORK} && cat > {REMOTE_PAD_SCRIPT} && chmod +x {REMOTE_PAD_SCRIPT}"
+        "if grep -q '# {CURRENT_PAD_CTL_REV}' {REMOTE_PAD_SCRIPT} 2>/dev/null; then exit 0; fi; \
+         mkdir -p {REMOTE_PAD_TC} {REMOTE_PAD_WORK} && \
+         _tmp=\"{REMOTE_PAD_SCRIPT}.tmp.$$\" && cat > \"$_tmp\" && chmod 700 \"$_tmp\" && mv -f \"$_tmp\" {REMOTE_PAD_SCRIPT}"
     );
     let script = generate_remote_pad_ctl_script();
     let res = transport
@@ -2342,12 +3211,15 @@ pub async fn ensure_ctl_script(transport: &PadTransport) -> Result<()> {
     if res.code != 0 {
         bail!("Failed staging remote pad-ctl.sh: {}", res.stderr.trim());
     }
+    if let Ok(mut map) = ctl_script_cache().lock() {
+        map.insert(key, std::time::Instant::now());
+    }
     Ok(())
 }
 
 pub async fn bootstrap_remote_bridge_via_kernel(
     session_name: &str,
-    params: &KernelFallbackParams,
+    params: &PadKernelParams,
     autowarm: bool,
 ) -> Result<String> {
     let ktx = PadTransport::Kernel {
@@ -2472,7 +3344,7 @@ pub fn build_pad_run_shell_cmd_for_arch(
 
     Ok(format!(
         "mkdir -p {q_dir} && \
-         if [ ! -f {ready} ] && [ -f {script} ]; then \
+         if [ ! -f {ready} ] && [ -f {script} ] && ! flock -n -s {lock} true 2>/dev/null; then \
            echo '[pad] Waiting briefly for background toolchain unpack...' >&2; \
            flock -s {lock} true; \
          fi && \
@@ -3530,6 +4402,9 @@ pub fn inspect_local_pad_sandbox(
                 let Ok(ft) = entry.file_type() else {
                     continue;
                 };
+                if ft.is_symlink() {
+                    continue;
+                }
                 let p = entry.path();
                 if ft.is_dir() {
                     stack.push(p);
@@ -3558,43 +4433,8 @@ pub fn format_local_win_status(
     win_auto_enabled: bool,
     timeout_secs: u64,
 ) -> String {
-    let base = workspace_root.join(LOCAL_PAD_DEFAULT_DIR);
-    let mut total_files = 0usize;
-    let mut total_bytes = 0u64;
-    let mut binaries = Vec::new();
-
-    if base.exists() {
-        let mut stack = vec![base.clone()];
-        while let Some(dir) = stack.pop() {
-            let Ok(rd) = fs::read_dir(&dir) else {
-                continue;
-            };
-            let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
-            entries.sort_by_key(|e| e.file_name());
-            for entry in entries {
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                let p = entry.path();
-                if ft.is_dir() {
-                    stack.push(p);
-                } else if ft.is_file() {
-                    total_files += 1;
-                    let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    total_bytes += sz;
-                    let rel = p
-                        .strip_prefix(&base)
-                        .unwrap_or(&p)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    let low = rel.to_ascii_lowercase();
-                    if (low.ends_with(".exe") || low.ends_with(".dll")) && binaries.len() < 16 {
-                        binaries.push(format!("{rel} ({sz} B)"));
-                    }
-                }
-            }
-        }
-    }
+    let (base, exists, total_files, total_bytes, binaries) =
+        inspect_local_pad_sandbox(workspace_root);
 
     let bin_summary = if binaries.is_empty() {
         "none".to_string()
@@ -3606,7 +4446,7 @@ pub fn format_local_win_status(
          \x20 auto tool: {} | default timeout: {}s | files: {} ({} bytes)\n\
          \x20 Windows binaries (.exe/.dll): {}",
         base.display(),
-        if base.exists() { "yes" } else { "no" },
+        if exists { "yes" } else { "no" },
         if win_auto_enabled { "on" } else { "off" },
         timeout_secs,
         total_files,
@@ -3915,6 +4755,31 @@ pub async fn execute_win_tool_with_options(
     (rep, sum)
 }
 
+const WIN_EXEC_PIPE_CAPTURE_CAP_BYTES: usize = 256 * 1024;
+
+async fn read_pipe_capped<R>(pipe: Option<R>, cap_bytes: usize) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let Some(mut reader) = pipe else {
+        return Vec::new();
+    };
+    let mut kept = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match tokio::io::AsyncReadExt::read(&mut reader, &mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let rem = cap_bytes.saturating_sub(kept.len());
+                if rem > 0 {
+                    kept.extend_from_slice(&chunk[..rem.min(n)]);
+                }
+            }
+        }
+    }
+    kept
+}
+
 pub async fn execute_win_tool_detailed(
     pad_transport: Option<&PadTransport>,
     workspace_root: &Path,
@@ -4041,22 +4906,10 @@ pub async fn execute_win_tool_detailed(
         pid: child.id(),
         disarmed: false,
     };
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let read_out = async {
-        let mut buf = Vec::new();
-        if let Some(ref mut s) = stdout_pipe {
-            let _ = tokio::io::AsyncReadExt::read_to_end(s, &mut buf).await;
-        }
-        buf
-    };
-    let read_err = async {
-        let mut buf = Vec::new();
-        if let Some(ref mut s) = stderr_pipe {
-            let _ = tokio::io::AsyncReadExt::read_to_end(s, &mut buf).await;
-        }
-        buf
-    };
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let read_out = read_pipe_capped(stdout_pipe, WIN_EXEC_PIPE_CAPTURE_CAP_BYTES);
+    let read_err = read_pipe_capped(stderr_pipe, WIN_EXEC_PIPE_CAPTURE_CAP_BYTES);
 
     let timed_res = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
         tokio::join!(child.wait(), read_out, read_err)
@@ -4588,6 +5441,442 @@ mod tests {
             .await;
             assert!(ok_sum.contains("exit 0"), "unexpected summary: {ok_sum}");
             assert!(ok_rep.contains("ROOT_MARKER_FOUND"), "unexpected report: {ok_rep}");
+
+            let flood = vec![b'x'; 64 * 1024];
+            let cursor = std::io::Cursor::new(flood);
+            let capped = read_pipe_capped(Some(cursor), 4096).await;
+            assert_eq!(capped.len(), 4096);
         });
+    }
+
+    #[test]
+    fn loopback_only_bridge_enforces_authority_and_ssh_pgid_supervisor_works_offline() {
+        assert!(is_local_loopback_bridge_endpoint("http://127.0.0.1:51234"));
+        assert!(is_local_loopback_bridge_endpoint("http://[::1]:51234"));
+        assert!(!is_local_loopback_bridge_endpoint(
+            "https://127.0.0.1:51234"
+        ));
+        assert!(!is_local_loopback_bridge_endpoint(
+            "https://8080-m-s-demo.prod.r.colab.dev/_proxy/9932"
+        ));
+        assert!(!is_local_loopback_bridge_endpoint(
+            "http://127.0.0.1:9932@evil.example/exec"
+        ));
+        assert!(!is_local_loopback_bridge_endpoint("http://127.0.0.1"));
+
+        assert_eq!(
+            PadTransportPreference::parse_value(None),
+            PadTransportPreference::Auto
+        );
+        assert_eq!(
+            PadTransportPreference::parse_value(Some("ssh")),
+            PadTransportPreference::Ssh
+        );
+        assert_eq!(
+            PadTransportPreference::parse_value(Some("mux-bridge")),
+            PadTransportPreference::Bridge
+        );
+        assert_eq!(
+            PadTransportPreference::parse_value(Some("KERNEL")),
+            PadTransportPreference::Kernel
+        );
+
+        let sup_cmd = build_supervised_ssh_remote_cmd("(sleep 300 & wait)", 10);
+        assert!(sup_cmd.starts_with("exec python3 -u -c 'import base64,sys;"));
+        assert!(sup_cmd.ends_with(" 10"));
+        let (_, tail) = sup_cmd
+            .split_once("exec(base64.b64decode(sys.argv[1]))' ")
+            .unwrap();
+        let argv_tail: Vec<&str> = tail.split(' ').collect();
+        assert_eq!(argv_tail.len(), 3);
+        assert_eq!(
+            B64_STD.decode(argv_tail[0]).unwrap(),
+            SSH_PGID_SUPERVISOR_PY.as_bytes()
+        );
+        assert_eq!(B64_STD.decode(argv_tail[1]).unwrap(), b"(sleep 300 & wait)");
+        assert_eq!(argv_tail[2], "10");
+        assert!(!SSH_PGID_SUPERVISOR_PY.contains("sys.argv[1]"));
+        assert!(SSH_PGID_SUPERVISOR_PY.contains("base64.b64decode(sys.argv[2])"));
+        assert!(SSH_PGID_SUPERVISOR_PY.contains("float(sys.argv[3])"));
+        assert!(SSH_PGID_SUPERVISOR_PY.contains("start_new_session=True"));
+        assert!(SSH_PGID_SUPERVISOR_PY.contains("os.killpg(p.pid, signal.SIGKILL)"));
+        assert!(SSH_PGID_SUPERVISOR_PY.contains("poller.register(1, 0)"));
+        assert!(SSH_PGID_SUPERVISOR_PY.contains("sys.exit(124)"));
+
+        let kpy = build_kernel_exec_python_code("echo kernel_ok", None, 12);
+        assert!(kpy
+            .contains("if '_COLAB_PAD_CTL_BYTES' in globals() and not os.path.isfile(_ctl_dst):"));
+        assert!(kpy.contains("os.replace(_ctl_tmp, _ctl_dst)"));
+        assert!(kpy.contains("\ntry:\n    _out_b, _err_b = _p.communicate("));
+        assert!(kpy.contains("\nexcept subprocess.TimeoutExpired:\n    try:\n        os.killpg("));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let http = Client::builder().no_proxy().build().unwrap();
+            assert!(
+                !is_pad_bridge_healthy(&http, "https://evil.example/_proxy/9932", "pad_tok_xyz")
+                    .await
+            );
+            let bad_tx = PadTransport::Bridge {
+                session_name: "tampered".into(),
+                http,
+                endpoint: "https://evil.example/_proxy/9932".into(),
+                token: "pad_tok_xyz".into(),
+            };
+            let err = bad_tx
+                .exec_bash_captured("id", None, 5)
+                .await
+                .expect_err("non-loopback bridge must fail closed without network request");
+            assert!(err.to_string().contains("non-loopback"));
+        });
+    }
+
+    #[test]
+    fn persisted_pad_state_warm_kernel_and_pgid_cleanup_work_offline() {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message;
+
+        // 1. PGID BaseException cleanup + quiet non-blocking flock check
+        let kpy = build_kernel_exec_python_code("sleep 10", None, 5);
+        assert!(kpy.contains(
+            "\nexcept BaseException:\n    try:\n        os.killpg(_p.pid, signal.SIGKILL)"
+        ));
+        let run_sh = build_pad_run_shell_cmd_for_arch("uname -a", None, false, "x86_64").unwrap();
+        assert!(run_sh.contains("! flock -n -s /content/scratch/.toolchains/.lock true"));
+
+        // 2. BOM-safe locked PadBridgeLocalState persistence, poisoned endpoint rejection, & URL-change invalidation
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = bridge_state_file_path_in(tmp.path(), "bench-vm");
+        let bom_seed = "\u{feff}{\"session\":\"bench-vm\",\"endpoint\":\"http://127.0.0.1:51234\",\"token\":\"0123456789abcdef0123456789abcdef\",\"runtime_url\":\"https://8080-old.colab.dev\",\"pad_kernel_id\":\"kid-old\",\"pad_session_id\":\"sid-old\",\"ctl_rev\":\"pad-ctl-v8 (rev 10)\"}";
+        fs::write(&state_path, bom_seed.as_bytes()).unwrap();
+
+        save_local_pad_bridge_info_at(
+            &state_path,
+            "bench-vm",
+            "https://attacker.example/_proxy/9932",
+            "0123456789abcdef0123456789abcdef",
+        );
+        let parsed_bom = read_pad_bridge_state_at(&state_path).expect("BOM pad state must parse");
+        assert_eq!(
+            parsed_bom.endpoint, "http://127.0.0.1:51234",
+            "non-loopback endpoint write must be rejected"
+        );
+        assert_eq!(parsed_bom.pad_kernel_id.as_deref(), Some("kid-old"));
+
+        // Clearing tunnel endpoint preserves pad_kernel_id & ctl_rev
+        clear_local_pad_bridge_tunnel_endpoint_at(&state_path, "bench-vm");
+        let after_clear = read_pad_bridge_state_at(&state_path).unwrap();
+        assert!(after_clear.endpoint.is_empty());
+        assert_eq!(after_clear.pad_kernel_id.as_deref(), Some("kid-old"));
+        assert_eq!(after_clear.ctl_rev.as_deref(), Some(CURRENT_PAD_CTL_REV));
+
+        // Switching runtime_url invalidates stale kernel_id & ctl_rev automatically
+        let reset_st = load_or_prepare_pad_bridge_state_at(
+            &state_path,
+            "bench-vm",
+            "https://8080-new.colab.dev/",
+        );
+        assert!(reset_st.pad_kernel_id.is_none());
+        assert!(reset_st.ctl_rev.is_none());
+        assert_eq!(
+            reset_st.runtime_url.as_deref(),
+            Some("https://8080-new.colab.dev")
+        );
+
+        // 3. Deterministic mock Jupyter server:
+        //    - Cold creation: 1 POST /api/kernels + 1 WS exec (seed prelude embedded!)
+        //    - Warm CLI invocation: 0 GET, 0 POST, 1 compact WS exec (no seed prelude!)
+        //    - HTTP 404 reaped kernel: 1 POST /api/kernels + 1 WS exec (seed prelude auto-embedded!)
+        //    - HTTP 502 proxy error: fails closed immediately (0 POST /api/kernels!)
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let post_kernels = Arc::new(AtomicUsize::new(0));
+            let get_kernels = Arc::new(AtomicUsize::new(0));
+            let ws_execs = Arc::new(AtomicUsize::new(0));
+            let seeded_execs = Arc::new(AtomicUsize::new(0));
+            let ws_fail_status = Arc::new(AtomicUsize::new(0));
+
+            let post_cl = post_kernels.clone();
+            let get_cl = get_kernels.clone();
+            let ws_cl = ws_execs.clone();
+            let seed_cl = seeded_execs.clone();
+            let fail_cl = ws_fail_status.clone();
+
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let post_c = post_cl.clone();
+                    let get_c = get_cl.clone();
+                    let ws_c = ws_cl.clone();
+                    let seed_c = seed_cl.clone();
+                    let fail_c = fail_cl.clone();
+                    tokio::spawn(async move {
+                        let mut peek_buf = [0u8; 2048];
+                        let Ok(n) = sock.peek(&mut peek_buf).await else {
+                            return;
+                        };
+                        let head = String::from_utf8_lossy(&peek_buf[..n]);
+                        let first_line = head.lines().next().unwrap_or("");
+                        let is_ws = head.to_ascii_lowercase().contains("upgrade: websocket");
+
+                        if is_ws {
+                            let forced_code = fail_c.load(Ordering::SeqCst);
+                            let fail_kid1 = first_line.contains("/api/kernels/kid-1/channels")
+                                && forced_code != 0;
+                            let fail_kid2 = first_line.contains("/api/kernels/kid-2/channels")
+                                && forced_code == 502;
+                            if fail_kid1 || fail_kid2 {
+                                let mut drain = vec![0u8; 4096];
+                                let _ = sock.read(&mut drain).await;
+                                let status_line = if forced_code == 404 {
+                                    "404 Not Found"
+                                } else {
+                                    "502 Bad Gateway"
+                                };
+                                let body = r#"{"message":"ws error"}"#;
+                                let resp = format!(
+                                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                                return;
+                            }
+                            let Ok(mut ws) = accept_async(sock).await else {
+                                return;
+                            };
+                            while let Some(Ok(msg)) = ws.next().await {
+                                let Message::Text(txt) = msg else {
+                                    continue;
+                                };
+                                let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+                                    continue;
+                                };
+                                if val["header"]["msg_type"].as_str() == Some("execute_request") {
+                                    let code_sent = val["content"]["code"].as_str().unwrap_or("");
+                                    if code_sent.contains("_COLAB_PAD_CTL_BYTES = _b64.b64decode(")
+                                    {
+                                        seed_c.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    let seq = ws_c.fetch_add(1, Ordering::SeqCst) + 1;
+                                    let parent = val["header"].clone();
+                                    let payload = json!({
+                                        "code": 0,
+                                        "stdout": format!("exec_{seq}\n"),
+                                        "stderr": ""
+                                    })
+                                    .to_string();
+                                    let marker = format!(
+                                        "__COLAB_PAD_B64__:{}:__END_PAD_B64__\n",
+                                        B64_STD.encode(payload.as_bytes())
+                                    );
+                                    let stream_msg = json!({
+                                        "channel": "iopub",
+                                        "header": { "msg_id": "m1", "msg_type": "stream" },
+                                        "parent_header": parent,
+                                        "metadata": {},
+                                        "content": { "name": "stdout", "text": marker }
+                                    });
+                                    let reply_msg = json!({
+                                        "channel": "shell",
+                                        "header": { "msg_id": "m2", "msg_type": "execute_reply" },
+                                        "parent_header": parent,
+                                        "metadata": {},
+                                        "content": { "status": "ok" }
+                                    });
+                                    let idle_msg = json!({
+                                        "channel": "iopub",
+                                        "header": { "msg_id": "m3", "msg_type": "status" },
+                                        "parent_header": parent,
+                                        "metadata": {},
+                                        "content": { "execution_state": "idle" }
+                                    });
+                                    let _ = ws.send(Message::Text(stream_msg.to_string())).await;
+                                    let _ = ws.send(Message::Text(reply_msg.to_string())).await;
+                                    let _ = ws.send(Message::Text(idle_msg.to_string())).await;
+                                    break;
+                                }
+                            }
+                            return;
+                        }
+
+                        let mut req_buf = vec![0u8; 8192];
+                        let Ok(rn) = sock.read(&mut req_buf).await else {
+                            return;
+                        };
+                        let req_str = String::from_utf8_lossy(&req_buf[..rn]);
+                        let req_line = req_str.lines().next().unwrap_or("");
+                        let (status, body) = if req_line.starts_with("POST /api/kernels?") {
+                            let idx = post_c.fetch_add(1, Ordering::SeqCst) + 1;
+                            ("200 OK", json!({ "id": format!("kid-{idx}") }).to_string())
+                        } else if req_line
+                            .starts_with("GET /api/sessions?authuser=0&colab-runtime-proxy-token=rtok_1")
+                        {
+                            ("200 OK", "[]".to_string())
+                        } else if req_line
+                            .starts_with("GET /api/kernels?authuser=0&colab-runtime-proxy-token=rtok_1")
+                        {
+                            (
+                                "200 OK",
+                                json!([{ "id": "kid-1", "execution_state": "idle" }]).to_string(),
+                            )
+                        } else if req_line.starts_with("GET /api/kernels/") {
+                            get_c.fetch_add(1, Ordering::SeqCst);
+                            ("200 OK", json!({ "id": "kid-1" }).to_string())
+                        } else {
+                            ("404 Not Found", r#"{"message":"not found"}"#.to_string())
+                        };
+                        let pkt = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(pkt.as_bytes()).await;
+                    });
+                }
+            });
+
+            let http = Client::builder().no_proxy().build().unwrap();
+            let base_url = format!("http://127.0.0.1:{port}");
+            let mock_state_file = bridge_state_file_path_in(tmp.path(), "warm-lab");
+
+            // Process #1 (cold): 1 POST /api/kernels + 1 WS frame (seed embedded; ensure_ctl_script is 0 hops!)
+            let kp1 = PadKernelParams::for_scratchpad_at_path(
+                http.clone(),
+                "warm-lab",
+                &base_url,
+                "rtok_1",
+                mock_state_file.clone(),
+            );
+            let tx1 = PadTransport::Kernel {
+                session_name: "warm-lab".into(),
+                params: kp1,
+            };
+            ensure_ctl_script(&tx1).await.unwrap();
+            assert_eq!(ws_execs.load(Ordering::SeqCst), 0);
+            let out1 = tx1.exec_bash_captured("echo one", None, 10).await.unwrap();
+            assert_eq!(out1.stdout.trim(), "exec_1");
+            assert_eq!(post_kernels.load(Ordering::SeqCst), 1);
+            assert_eq!(get_kernels.load(Ordering::SeqCst), 0);
+            assert_eq!(seeded_execs.load(Ordering::SeqCst), 1);
+
+            // Process #2 (fresh CLI invocation): 1 compact WS hop (0 GET, 0 POST, 0 redundant seed bytes!)
+            let kp2 = PadKernelParams::for_scratchpad_at_path(
+                http.clone(),
+                "warm-lab",
+                &base_url,
+                "rtok_1",
+                mock_state_file.clone(),
+            );
+            let tx2 = PadTransport::Kernel {
+                session_name: "warm-lab".into(),
+                params: kp2,
+            };
+            ensure_ctl_script(&tx2).await.unwrap();
+            let out2 = tx2.exec_bash_captured("echo two", None, 10).await.unwrap();
+            assert_eq!(out2.stdout.trim(), "exec_2");
+            assert_eq!(post_kernels.load(Ordering::SeqCst), 1);
+            assert_eq!(get_kernels.load(Ordering::SeqCst), 0);
+            assert_eq!(seeded_execs.load(Ordering::SeqCst), 1);
+
+            // Process #3 (kid-1 reaped -> HTTP 404 on WS upgrade -> transitions directly to kid-2 + embeds seed!)
+            ws_fail_status.store(404, Ordering::SeqCst);
+            let kp3 = PadKernelParams::for_scratchpad_at_path(
+                http.clone(),
+                "warm-lab",
+                &base_url,
+                "rtok_1",
+                mock_state_file.clone(),
+            );
+            let tx3 = PadTransport::Kernel {
+                session_name: "warm-lab".into(),
+                params: kp3,
+            };
+            let out3 = tx3.exec_bash_captured("echo three", None, 10).await.unwrap();
+            assert_eq!(out3.stdout.trim(), "exec_3");
+            assert_eq!(post_kernels.load(Ordering::SeqCst), 2);
+            assert_eq!(get_kernels.load(Ordering::SeqCst), 0, "404 transition must skip GET /api/kernels");
+            assert_eq!(seeded_execs.load(Ordering::SeqCst), 2, "freshly allocated kid-2 must receive cold prelude");
+            let saved_after_reap = read_pad_bridge_state_at(&mock_state_file).unwrap();
+            assert_eq!(saved_after_reap.pad_kernel_id.as_deref(), Some("kid-2"));
+
+            // Process #4 (HTTP 502 on WS upgrade -> fails closed immediately without spawning kid-3!)
+            ws_fail_status.store(502, Ordering::SeqCst);
+            let kp4 = PadKernelParams::for_scratchpad_at_path(
+                http.clone(),
+                "warm-lab",
+                &base_url,
+                "rtok_1",
+                mock_state_file.clone(),
+            );
+            let tx4 = PadTransport::Kernel {
+                session_name: "warm-lab".into(),
+                params: kp4,
+            };
+            assert!(tx4.exec_bash_captured("echo four", None, 10).await.is_err());
+            assert_eq!(
+                post_kernels.load(Ordering::SeqCst),
+                2,
+                "non-404 WS error must fail closed without allocating duplicate kernels"
+            );
+
+            // Process #5 (keepalive mid-tick 404 race: GET /api/kernels lists kid-1, WS upgrade on kid-1 returns 404 -> transitions to kid-3, seeds pad-ctl.sh, and persists kid-3!)
+            ws_fail_status.store(404, Ordering::SeqCst);
+            let kp5 = PadKernelParams::for_scratchpad_at_path(
+                http.clone(),
+                "warm-lab",
+                &base_url,
+                "rtok_1",
+                mock_state_file.clone(),
+            );
+            if let Ok(mut g) = kp5.kernel_id.lock() {
+                *g = Some("kid-1".to_string());
+            }
+            assert!(touch_runtime_keepalive("warm-lab", &kp5).await);
+            assert_eq!(post_kernels.load(Ordering::SeqCst), 3);
+            assert_eq!(
+                seeded_execs.load(Ordering::SeqCst),
+                3,
+                "mid-tick 404 keepalive recovery must seed pad-ctl.sh so replacement kernel is not orphaned"
+            );
+            assert_eq!(
+                kp5.kernel_id.lock().unwrap().as_deref(),
+                Some("kid-3")
+            );
+            let saved_after_ka = read_pad_bridge_state_at(&mock_state_file).unwrap();
+            assert_eq!(saved_after_ka.pad_kernel_id.as_deref(), Some("kid-3"));
+            assert_eq!(saved_after_ka.ctl_rev.as_deref(), Some(CURRENT_PAD_CTL_REV));
+
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn build_keepalive_api_url_preserves_prefix_and_encodes_proxy_token() {
+        let built = build_keepalive_api_url(
+            "https://m-s-unit.googleusercontent.com/tun/p/",
+            "/api/kernels",
+            "tok+1/2=3",
+        );
+        let u = url::Url::parse(&built).unwrap();
+        assert_eq!(u.path(), "/tun/p/api/kernels");
+        let qp: std::collections::HashMap<_, _> = u.query_pairs().into_owned().collect();
+        assert_eq!(qp.get("authuser").map(String::as_str), Some("0"));
+        assert_eq!(
+            qp.get("colab-runtime-proxy-token").map(String::as_str),
+            Some("tok+1/2=3")
+        );
     }
 }
