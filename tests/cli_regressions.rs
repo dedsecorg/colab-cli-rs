@@ -154,6 +154,40 @@ fn version_subcommand_and_flag_match_package_version() {
 }
 
 #[test]
+fn bare_invocation_prints_help_to_stdout_and_exits_zero_while_invalid_args_exit_two() {
+    let home = tempfile::tempdir().unwrap();
+    let bare_out = colab(home.path()).output().unwrap();
+    assert_eq!(
+        bare_out.status.code(),
+        Some(0),
+        "bare colab invocation must exit 0 for WinGet validation; stderr: {}",
+        String::from_utf8_lossy(&bare_out.stderr)
+    );
+    assert!(
+        bare_out.stderr.is_empty(),
+        "bare colab invocation should write help to stdout, not stderr: {}",
+        String::from_utf8_lossy(&bare_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&bare_out.stdout);
+    assert!(
+        stdout.contains("Usage: colab")
+            && stdout.contains("Commands:")
+            && stdout.contains("Options:"),
+        "unexpected bare stdout: {stdout}"
+    );
+
+    for bad_args in [&["--unknown-flag-xyz"][..], &["unknown-subcommand-xyz"][..]] {
+        let bad_out = colab(home.path()).args(bad_args).output().unwrap();
+        assert_eq!(
+            bad_out.status.code(),
+            Some(2),
+            "invalid args {bad_args:?} should still exit 2"
+        );
+        assert!(!bad_out.stderr.is_empty());
+    }
+}
+
+#[test]
 fn chat_one_shot_streams_sse_expands_at_file_and_keeps_win_exec_off_by_default() {
     use std::io::{Read, Write};
     use std::net::TcpListener;

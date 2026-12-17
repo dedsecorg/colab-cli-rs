@@ -39,8 +39,7 @@ const BUNDLED_SKILL: &str = include_str!("../SKILL.md");
 #[command(
     name = "colab",
     version,
-    about = "Colab CLI (Native Windows Rust Edition)",
-    arg_required_else_help = true
+    about = "Colab CLI (Native Windows Rust Edition)"
 )]
 struct Cli {
     /// Path to client OAuth config JSON file
@@ -68,7 +67,7 @@ struct Cli {
     no_public_api: bool,
 
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Clone)]
@@ -1376,16 +1375,24 @@ fn main() -> Result<()> {
 }
 
 fn real_main() -> Result<()> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
     if cli.public_api && cli.no_public_api {
         eprintln!("error: --public-api cannot be used with --no-public-api");
         std::process::exit(2);
     }
+    let Some(command) = cli.command.take() else {
+        let help = Cli::command().render_help().to_string();
+        print!("{help}");
+        if !help.ends_with('\n') {
+            println!();
+        }
+        return Ok(());
+    };
     let use_public_api = (cli.public_api || cli.no_public_api).then_some(cli.public_api);
     let use_public_api =
         resolve_use_public_api(use_public_api, || std::env::var("COLAB_CLI_PUBLIC_API"))?;
 
-    match &cli.command {
+    match &command {
         Commands::Version => {
             println!("Version: {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
@@ -1422,7 +1429,7 @@ fn real_main() -> Result<()> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(Box::pin(run_async(cli, use_public_api)))
+        .block_on(Box::pin(run_async(cli, command, use_public_api)))
 }
 
 fn should_run_background_update_hook(cmd: &Commands) -> bool {
@@ -1453,14 +1460,14 @@ fn should_run_background_update_hook(cmd: &Commands) -> bool {
     }
 }
 
-async fn run_async(cli: Cli, use_public_api: Option<bool>) -> Result<()> {
+async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) -> Result<()> {
     let ctx = AppContext::new(&cli, use_public_api)?;
 
-    if should_run_background_update_hook(&cli.command) {
+    if should_run_background_update_hook(&command) {
         update::maybe_run_background_update(&ctx.settings_store).await;
     }
 
-    match cli.command {
+    match command {
         Commands::Version
         | Commands::Pay
         | Commands::Readme
@@ -3636,13 +3643,13 @@ mod flag_tests {
             Cli::try_parse_from(["colab", "exec", "--timeout=0"])
                 .unwrap()
                 .command,
-            Commands::Exec { timeout: 0.0, .. }
+            Some(Commands::Exec { timeout: 0.0, .. })
         ));
         assert!(matches!(
             Cli::try_parse_from(["colab", "run", "script.py"])
                 .unwrap()
                 .command,
-            Commands::Run { timeout: 30.0, .. }
+            Some(Commands::Run { timeout: 30.0, .. })
         ));
     }
 
@@ -3729,7 +3736,7 @@ mod flag_tests {
         ])
         .expect("colab chat flags should parse");
 
-        match parsed.command {
+        match parsed.command.expect("expected chat subcommand") {
             Commands::Chat {
                 session,
                 port,
@@ -3780,7 +3787,7 @@ mod flag_tests {
         ])
         .expect("colab pad run flags should parse");
 
-        match parsed.command {
+        match parsed.command.expect("expected pad subcommand") {
             Commands::Pad {
                 session,
                 action:
@@ -3846,12 +3853,34 @@ mod flag_tests {
     }
 
     #[test]
+    fn bare_invocation_parses_to_none_while_invalid_args_error() {
+        let bare = Cli::try_parse_from(["colab"]).expect("bare colab should parse cleanly");
+        assert!(bare.command.is_none());
+
+        assert_eq!(
+            Cli::try_parse_from(["colab", "--definitely-invalid-flag"])
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::UnknownArgument
+        );
+        assert_eq!(
+            Cli::try_parse_from(["colab", "definitely-invalid-subcommand"])
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::InvalidSubcommand
+        );
+    }
+
+    #[test]
     fn update_cli_subcommands_and_background_hook_rules_work() {
         let parsed =
             Cli::try_parse_from(["colab", "update", "--force", "--target", "v0.5.3", "--json"])
                 .expect("colab update flags should parse");
-        assert!(!should_run_background_update_hook(&parsed.command));
-        match parsed.command {
+        let parsed_cmd = parsed.command.expect("expected update subcommand");
+        assert!(!should_run_background_update_hook(&parsed_cmd));
+        match parsed_cmd {
             Commands::Update {
                 check,
                 force,
@@ -3871,7 +3900,7 @@ mod flag_tests {
         }
 
         let auto_on = Cli::try_parse_from(["colab", "update", "auto", "on"]).unwrap();
-        match auto_on.command {
+        match auto_on.command.expect("expected update subcommand") {
             Commands::Update {
                 action:
                     Some(UpdateAction::Auto {
@@ -3891,19 +3920,36 @@ mod flag_tests {
         assert!(Cli::try_parse_from(["colab", "update", "check"]).is_ok());
 
         // Background hook must skip protocol / JSON / update commands and allow interactive commands
-        let ssh_proxy = Cli::try_parse_from(["colab", "ssh", "--proxy-mode", "-s", "vm"]).unwrap();
-        assert!(!should_run_background_update_hook(&ssh_proxy.command));
-        let ssh_cmd =
-            Cli::try_parse_from(["colab", "ssh", "-s", "vm", "--", "uname", "-a"]).unwrap();
-        assert!(!should_run_background_update_hook(&ssh_cmd.command));
-        let ssh_repl = Cli::try_parse_from(["colab", "ssh", "-s", "vm"]).unwrap();
-        assert!(should_run_background_update_hook(&ssh_repl.command));
-        let dev_json = Cli::try_parse_from(["colab", "dev", "status", "--json"]).unwrap();
-        assert!(!should_run_background_update_hook(&dev_json.command));
-        let sessions = Cli::try_parse_from(["colab", "sessions"]).unwrap();
-        assert!(should_run_background_update_hook(&sessions.command));
-        let comp = Cli::try_parse_from(["colab", "completions", "powershell"]).unwrap();
-        assert!(!should_run_background_update_hook(&comp.command));
+        let ssh_proxy = Cli::try_parse_from(["colab", "ssh", "--proxy-mode", "-s", "vm"])
+            .unwrap()
+            .command
+            .unwrap();
+        assert!(!should_run_background_update_hook(&ssh_proxy));
+        let ssh_cmd = Cli::try_parse_from(["colab", "ssh", "-s", "vm", "--", "uname", "-a"])
+            .unwrap()
+            .command
+            .unwrap();
+        assert!(!should_run_background_update_hook(&ssh_cmd));
+        let ssh_repl = Cli::try_parse_from(["colab", "ssh", "-s", "vm"])
+            .unwrap()
+            .command
+            .unwrap();
+        assert!(should_run_background_update_hook(&ssh_repl));
+        let dev_json = Cli::try_parse_from(["colab", "dev", "status", "--json"])
+            .unwrap()
+            .command
+            .unwrap();
+        assert!(!should_run_background_update_hook(&dev_json));
+        let sessions = Cli::try_parse_from(["colab", "sessions"])
+            .unwrap()
+            .command
+            .unwrap();
+        assert!(should_run_background_update_hook(&sessions));
+        let comp = Cli::try_parse_from(["colab", "completions", "powershell"])
+            .unwrap()
+            .command
+            .unwrap();
+        assert!(!should_run_background_update_hook(&comp));
 
         assert_eq!(
             join_remote_shell_argv(&["python3".into(), "-c".into(), "print('hello world')".into()]),
