@@ -166,7 +166,7 @@ Inside `colab chat`, use `/dev [status|on|off]` (`--save` or `$env:COLAB_DEV='1'
 # Check or install the latest verified GitHub Release in place
 colab update --check
 colab update
-colab update --target v0.6.0 --force
+colab update --target v0.6.1 --force
 
 # Inspect status or enable persistent background auto-updates (~/.config/colab-cli/settings.json)
 colab update status --json

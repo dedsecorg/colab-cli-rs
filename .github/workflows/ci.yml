@@ -46,6 +46,8 @@ jobs:
         run: cargo clippy --all-targets --target ${{ matrix.target }} --locked -- -D warnings
 
       - name: Run unit and CLI regression tests (${{ matrix.target }})
+        env:
+          COLAB_REQUIRE_PYTHON_AST_TEST: ${{ matrix.arch == 'x86_64' && '1' || '' }}
         run: cargo test --target ${{ matrix.target }} --locked
 
       - name: Lint and test colab-coder-lab crates (${{ matrix.target }})

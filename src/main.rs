@@ -1589,7 +1589,7 @@ impl AppContext {
     async fn run_vm_auth(&self, session: Option<&str>) -> Result<()> {
         let name = self.resolve_session_name(session).await?;
         let s = self.require_fresh_session(&name).await?;
-        let code = "import os\nos.environ['USE_AUTH_EPHEM'] = '0'\nfrom google.colab import auth\nauth.authenticate_user()";
+        let code = VM_AUTH_PY;
         println!("[colab] Starting Google Auth flow on {name}...");
         let mut rt = ColabRuntime::new(
             self.http.clone(),
@@ -1839,6 +1839,19 @@ fn strips_only_leading_bom_markers() {
     assert_eq!(strip_bom(""), "");
 }
 
+const EXEC_PREFLIGHT_PY: &str = "import os, warnings; warnings.filterwarnings('ignore', message='To exit: use'); os.makedirs('/content', exist_ok=True); os.chdir('/content')";
+const REPL_PREFLIGHT_PY: &str =
+    "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')";
+const VM_AUTH_PY: &str =
+    "import os\nos.environ['USE_AUTH_EPHEM'] = '0'\nfrom google.colab import auth\nauth.authenticate_user()";
+
+fn escape_py_json_string_literal(raw_json: &str) -> String {
+    serde_json::to_string(raw_json)
+        .expect("JSON string literal serializes")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
 fn build_silent_runtime_setup_py(
     base_setup: &str,
     stored_secrets: &BTreeMap<String, String>,
@@ -1852,45 +1865,80 @@ fn build_silent_runtime_setup_py(
         return base_setup.to_string();
     }
     let secrets_json = serde_json::to_string(&merged).expect("BTreeMap<String,String> serializes");
+    let py_json = escape_py_json_string_literal(&secrets_json);
     format!(
-        "{base_setup}\n\
-def _colab_cli_apply_secrets():\n\
-    import json, os, sys, types\n\
-    _vault = json.loads({py_json})\n\
-    for _k, _v in _vault.items():\n\
-        os.environ[_k] = _v\n\
-    try:\n\
-        from google.colab import userdata as _ud\n\
-    except Exception:\n\
-        _gc = sys.modules.get('google.colab')\n\
-        if _gc is None:\n\
-            _g = sys.modules.setdefault('google', types.ModuleType('google'))\n\
-            _gc = types.ModuleType('google.colab')\n\
-            setattr(_g, 'colab', _gc)\n\
-            sys.modules['google.colab'] = _gc\n\
-        _ud = types.ModuleType('google.colab.userdata')\n\
-        class SecretNotFoundError(Exception):\n\
-            pass\n\
-        class NotebookAccessError(Exception):\n\
-            pass\n\
-        _ud.SecretNotFoundError = SecretNotFoundError\n\
-        _ud.NotebookAccessError = NotebookAccessError\n\
-        setattr(_gc, 'userdata', _ud)\n\
-        sys.modules['google.colab.userdata'] = _ud\n\
-    _prev_get = getattr(_ud, '_colab_cli_orig_get', getattr(_ud, 'get', None))\n\
-    if not hasattr(_ud, '_colab_cli_orig_get') and _prev_get is not None:\n\
-        _ud._colab_cli_orig_get = _prev_get\n\
-    def _cli_userdata_get(key):\n\
-        if key in _vault:\n\
-            return _vault[key]\n\
-        if _prev_get is not None:\n\
-            return _prev_get(key)\n\
-        _err_cls = getattr(_ud, 'SecretNotFoundError', KeyError)\n\
-        raise _err_cls(f'Secret {{key!r}} does not exist.')\n\
-    _ud.get = _cli_userdata_get\n\
-_colab_cli_apply_secrets()\n\
-del _colab_cli_apply_secrets",
-        py_json = serde_json::to_string(&secrets_json).unwrap()
+        r#"{base_setup}
+def _colab_cli_apply_secrets():
+    import json, os, sys, types
+    _vault = json.loads({py_json})
+    for _k, _v in _vault.items():
+        os.environ[_k] = _v
+    try:
+        from google.colab import userdata as _ud
+    except Exception:
+        _gc = sys.modules.get('google.colab')
+        if _gc is None:
+            _g = sys.modules.setdefault('google', types.ModuleType('google'))
+            _gc = types.ModuleType('google.colab')
+            setattr(_g, 'colab', _gc)
+            sys.modules['google.colab'] = _gc
+        _ud = types.ModuleType('google.colab.userdata')
+        class SecretNotFoundError(Exception):
+            pass
+        class NotebookAccessError(Exception):
+            pass
+        _ud.SecretNotFoundError = SecretNotFoundError
+        _ud.NotebookAccessError = NotebookAccessError
+        setattr(_gc, 'userdata', _ud)
+        sys.modules['google.colab.userdata'] = _ud
+    if not hasattr(_ud, '_colab_cli_orig_get'):
+        _ud._colab_cli_orig_get = getattr(_ud, 'get', None)
+    _prev_get = _ud._colab_cli_orig_get
+    def _cli_userdata_get(key):
+        if key in _vault:
+            return _vault[key]
+        if _prev_get is not None:
+            return _prev_get(key)
+        _err_cls = getattr(_ud, 'SecretNotFoundError', KeyError)
+        raise _err_cls(f'Secret {{key!r}} does not exist.')
+    _ud.get = _cli_userdata_get
+_colab_cli_apply_secrets()
+del _colab_cli_apply_secrets"#
+    )
+}
+
+fn build_run_base_setup_py(argv: &[String]) -> String {
+    let argv_json = serde_json::to_string(argv).expect("Vec<String> serializes");
+    let py_argv_json = escape_py_json_string_literal(&argv_json);
+    format!(
+        r#"def _colab_cli_init_run():
+    import json, os, sys, warnings
+    os.makedirs('/content', exist_ok=True)
+    os.chdir('/content')
+    sys.argv = json.loads({py_argv_json})
+    warnings.filterwarnings('ignore', message='To exit: use')
+_colab_cli_init_run()
+del _colab_cli_init_run
+__name__ = '__main__'"#
+    )
+}
+
+fn build_install_packages_py(cmd_items: &[String]) -> String {
+    let items_json = serde_json::to_string(cmd_items).expect("Vec<String> serializes");
+    let py_items_json = escape_py_json_string_literal(&items_json);
+    format!(
+        r#"def _colab_cli_install_packages():
+    import json, subprocess, sys
+    packages = json.loads({py_items_json})
+    try:
+        subprocess.check_call(['uv', 'pip', 'install', '--system'] + packages)
+        print('Installation Complete (via uv)!')
+    except Exception:
+        subprocess.check_call([sys.executable, '-m', 'pip', 'install'] + packages)
+        print('Installation Complete (via pip)!')
+_colab_cli_install_packages()
+del _colab_cli_install_packages
+"#
     )
 }
 
@@ -3607,9 +3655,6 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
                 s.session_id.clone(),
             );
 
-            const EXEC_PREFLIGHT_PY: &str =
-                "import os, warnings; warnings.filterwarnings('ignore', message='To exit: use'); \
-                os.makedirs('/content', exist_ok=True); os.chdir('/content')";
             let exec_setup_py =
                 build_silent_runtime_setup_py(EXEC_PREFLIGHT_PY, &stored_secrets, &envs);
 
@@ -3769,8 +3814,6 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
                 s.session_id.clone(),
             );
 
-            const REPL_PREFLIGHT_PY: &str =
-                "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')";
             let stored_secrets = load_effective_secrets_for_account(
                 &ctx.settings_store.load(),
                 s.effective_account(),
@@ -4042,17 +4085,14 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
                 .to_string();
             let mut argv_vec = vec![basename.clone()];
             argv_vec.extend(forwarded);
-            let argv_json = serde_json::to_string(&argv_vec)?;
+            let run_base_setup = build_run_base_setup_py(&argv_vec);
 
             let stored_secrets = load_effective_secrets_for_account(
                 &ctx.settings_store.load(),
                 s.effective_account(),
             );
-            let run_setup_py = build_silent_runtime_setup_py(
-                "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')",
-                &stored_secrets,
-                &envs,
-            );
+            let run_setup_py =
+                build_silent_runtime_setup_py(&run_base_setup, &stored_secrets, &envs);
             let injected_keys: Vec<String> = {
                 let mut set: BTreeSet<String> = stored_secrets.keys().cloned().collect();
                 for (k, _) in &envs {
@@ -4061,13 +4101,7 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
                 set.into_iter().collect()
             };
 
-            let payload = format!(
-                "import sys, warnings\n\
-               sys.argv = {argv_json}\n\
-               __name__ = '__main__'\n\
-               warnings.filterwarnings('ignore', message=\"To exit: use\")\n\
-               {stripped_body}"
-            );
+            let payload = stripped_body.to_string();
 
             let mut rt = ColabRuntime::new(ctx.http.clone(), &s.url, &s.token, None, None);
             let mut exit_code = 0;
@@ -4179,17 +4213,7 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
             }
             cmd_items.extend(packages);
 
-            let py_list = serde_json::to_string(&cmd_items)?;
-            let code = format!(
-                "import subprocess, sys\n\
-               packages = {py_list}\n\
-               try:\n\
-               \x20   subprocess.check_call(['uv', 'pip', 'install', '--system'] + packages)\n\
-               \x20   print('Installation Complete (via uv)!')\n\
-               except Exception:\n\
-               \x20   subprocess.check_call([sys.executable, '-m', 'pip', 'install'] + packages)\n\
-               \x20   print('Installation Complete (via pip)!')\n"
-            );
+            let code = build_install_packages_py(&cmd_items);
 
             println!("[colab] Installing packages on {name} (preferring uv)...");
             ctx.store.update_session(&name, |entry| {
@@ -5401,5 +5425,186 @@ mod flag_tests {
         let (code_zero, ws_zero) = build_drivemount_plan("/content/drive", false, 0.0);
         assert!(code_zero.contains("timeout_ms=3600000"));
         assert_eq!(ws_zero, 0.0);
+    }
+
+    fn assert_python_block_indentation(label: &str, code: &str) {
+        let non_empty: Vec<(usize, &str, usize)> = code
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| !l.trim().is_empty())
+            .map(|(i, l)| (i + 1, l, l.len() - l.trim_start_matches(' ').len()))
+            .collect();
+        assert!(
+            !non_empty.is_empty(),
+            "{label} produced empty Python snippet"
+        );
+        for &(line_no, line, indent) in &non_empty {
+            assert!(
+                !line.starts_with('\t'),
+                "{label} line {line_no} uses tab indentation: {line:?}"
+            );
+            assert_eq!(
+                indent % 4,
+                0,
+                "{label} line {line_no} has non-4-space indent ({indent}): {line:?}"
+            );
+        }
+        for pair in non_empty.windows(2) {
+            let (prev_no, prev_line, prev_indent) = pair[0];
+            let (next_no, next_line, next_indent) = pair[1];
+            if prev_line.trim_end().ends_with(':') {
+                assert_eq!(
+                    next_indent,
+                    prev_indent + 4,
+                    "{label} line {next_no} expected indent {} after ':' on line {prev_no}, got {next_indent}: {next_line:?}",
+                    prev_indent + 4
+                );
+            }
+        }
+    }
+
+    fn find_working_python3() -> Option<(String, Vec<&'static str>)> {
+        let candidates: &[(&str, &[&str])] = &[("python", &[]), ("python3", &[]), ("py", &["-3"])];
+        for &(bin, prefix_args) in candidates {
+            let mut cmd = std::process::Command::new(bin);
+            cmd.args(prefix_args)
+                .args(["-c", "import ast, sys; assert sys.version_info >= (3, 8)"]);
+            if let Ok(out) = cmd.output() {
+                if out.status.success() {
+                    return Some((bin.to_string(), prefix_args.to_vec()));
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn v061_all_embedded_python_snippets_parse_ast_and_execute_secret_injection() {
+        let mut stored = BTreeMap::new();
+        stored.insert(
+            "HF_TOKEN".to_string(),
+            "hf_tricky'\"\\slash\nline\u{2028}sep\u{2029}para".to_string(),
+        );
+        stored.insert("SHARED_KEY".to_string(), "from_keyring".to_string());
+        let cli_envs = vec![
+            ("SHARED_KEY".to_string(), "from_cli_override".to_string()),
+            ("ONE_OFF_ENV".to_string(), "ephemeral_1".to_string()),
+        ];
+
+        let exec_setup = build_silent_runtime_setup_py(EXEC_PREFLIGHT_PY, &stored, &cli_envs);
+        let repl_setup = build_silent_runtime_setup_py(REPL_PREFLIGHT_PY, &stored, &[]);
+        let run_base = build_run_base_setup_py(&[
+            "train.py".to_string(),
+            "--prompt=hello\u{2028}world".to_string(),
+        ]);
+        let run_setup = build_silent_runtime_setup_py(&run_base, &stored, &cli_envs);
+        let install_py = build_install_packages_py(&[
+            "-r".to_string(),
+            "/content/requirements.txt".to_string(),
+            "torch==2.5.1".to_string(),
+        ]);
+        let (drivemount_py, _) = build_drivemount_plan("/content/drive", true, 120.0);
+        let env_prelude = build_env_prelude(&cli_envs);
+
+        let snippets: &[(&str, &str)] = &[
+            ("EXEC_PREFLIGHT_PY", EXEC_PREFLIGHT_PY),
+            ("REPL_PREFLIGHT_PY", REPL_PREFLIGHT_PY),
+            ("VM_AUTH_PY", VM_AUTH_PY),
+            ("KILL_STALE_SSHD_PY", ssh::KILL_STALE_SSHD_PY),
+            ("exec_setup", &exec_setup),
+            ("repl_setup", &repl_setup),
+            ("run_base", &run_base),
+            ("run_setup", &run_setup),
+            ("install_py", &install_py),
+            ("drivemount_py", &drivemount_py),
+            ("env_prelude", &env_prelude),
+        ];
+
+        for &(label, code) in snippets {
+            assert_python_block_indentation(label, code);
+        }
+
+        // Verify no raw U+2028/U+2029 line terminators leak unescaped into generated Python literals.
+        assert!(!exec_setup.contains('\u{2028}'));
+        assert!(!exec_setup.contains('\u{2029}'));
+        assert!(!run_setup.contains('\u{2028}'));
+
+        let Some((py_bin, py_prefix)) = find_working_python3() else {
+            assert!(
+                std::env::var_os("COLAB_REQUIRE_PYTHON_AST_TEST").is_none(),
+                "COLAB_REQUIRE_PYTHON_AST_TEST=1 set, but no working Python 3.8+ interpreter was found"
+            );
+            return;
+        };
+
+        let setup_pass1 = build_silent_runtime_setup_py("pass", &stored, &cli_envs);
+        let mut stored_pass2 = BTreeMap::new();
+        stored_pass2.insert("SECOND_PASS_ONLY".to_string(), "fresh_val".to_string());
+        let setup_pass2 = build_silent_runtime_setup_py("pass", &stored_pass2, &[]);
+
+        let payload_json = serde_json::json!({
+            "snippets": snippets.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
+            "setup_pass1": setup_pass1,
+            "setup_pass2": setup_pass2,
+            "expected_hf": "hf_tricky'\"\\slash\nline\u{2028}sep\u{2029}para",
+        });
+
+        let harness = r#"import ast, json, os, sys
+payload = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+for label, src in payload["snippets"]:
+    ast.parse(src, filename=label)
+
+ns = {}
+exec(compile(payload["setup_pass1"], "<setup_pass1>", "exec"), ns, ns)
+assert "_colab_cli_apply_secrets" not in ns
+assert os.environ["HF_TOKEN"] == payload["expected_hf"]
+assert os.environ["SHARED_KEY"] == "from_cli_override"
+assert os.environ["ONE_OFF_ENV"] == "ephemeral_1"
+
+from google.colab import userdata
+assert userdata.get("HF_TOKEN") == payload["expected_hf"]
+assert userdata.get("SHARED_KEY") == "from_cli_override"
+assert userdata.get("ONE_OFF_ENV") == "ephemeral_1"
+assert userdata._colab_cli_orig_get is None
+
+try:
+    userdata.get("MISSING_SECRET")
+    raise AssertionError("expected SecretNotFoundError")
+except userdata.SecretNotFoundError:
+    pass
+
+# Second warm-kernel pass must swap _vault cleanly without chaining _cli_userdata_get closures.
+exec(compile(payload["setup_pass2"], "<setup_pass2>", "exec"), ns, ns)
+assert userdata._colab_cli_orig_get is None
+assert userdata.get("SECOND_PASS_ONLY") == "fresh_val"
+try:
+    userdata.get("ONE_OFF_ENV")
+    raise AssertionError("stale ONE_OFF_ENV should not remain in userdata._vault on pass 2")
+except userdata.SecretNotFoundError:
+    pass
+"#;
+
+        let mut child = std::process::Command::new(&py_bin)
+            .args(&py_prefix)
+            .args(["-c", harness])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("failed to spawn python3 AST harness");
+        {
+            use std::io::Write;
+            let stdin = child.stdin.as_mut().expect("piped stdin");
+            stdin
+                .write_all(payload_json.to_string().as_bytes())
+                .expect("write payload_json");
+        }
+        let out = child.wait_with_output().expect("wait python3 AST harness");
+        assert!(
+            out.status.success(),
+            "Python AST/runtime validation failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

@@ -59,6 +59,8 @@ jobs:
         run: cargo clippy --all-targets --target ${{ matrix.target }} --locked -- -D warnings
 
       - name: Run test suite (${{ matrix.target }})
+        env:
+          COLAB_REQUIRE_PYTHON_AST_TEST: ${{ matrix.arch == 'x86_64' && '1' || '' }}
         run: cargo test --target ${{ matrix.target }} --locked
 
       - name: Build optimized release binary (${{ matrix.target }})

@@ -228,6 +228,14 @@ fn explain_handshake_failure(status: Option<u16>, body: &[u8]) -> String {
    }
 }
 
+pub(crate) const KILL_STALE_SSHD_PY: &str = r#"def _colab_cli_kill_stale_sshd():
+    import subprocess
+    _p = subprocess.run(['pgrep', '-o', '-x', 'sshd'], capture_output=True, text=True).stdout.strip()
+    if _p:
+        subprocess.run(['pkill', '-P', _p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+_colab_cli_kill_stale_sshd()
+del _colab_cli_kill_stale_sshd"#;
+
 pub async fn kill_stale_sshd(http: Client, session: &SessionState) {
     eprintln!("[colab] --force: killing stale SSH sessions...");
     let mut rt = ColabRuntime::new(
@@ -239,16 +247,7 @@ pub async fn kill_stale_sshd(http: Client, session: &SessionState) {
     );
     let had_kernel = session.kernel_id.is_some();
     let res = rt
-        .execute_code(
-            "import subprocess\n\
-             _p = subprocess.run(['pgrep', '-o', '-x', 'sshd'], capture_output=True, text=True).stdout.strip()\n\
-             if _p:\n\
-                 subprocess.run(['pkill', '-P', _p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)",
-            false,
-            Some(10.0),
-            None,
-            None,
-        )
+        .execute_code(KILL_STALE_SSHD_PY, false, Some(10.0), None, None)
         .await;
     if let Err(e) = res {
         eprintln!("[colab] --force: failed to kill sshd: {e}");
@@ -1142,5 +1141,35 @@ mod tests {
             "retry after stalled SSH WS upgrade should succeed"
         );
         let _ = srv.await;
+    }
+
+    #[test]
+    fn kill_stale_sshd_snippet_preserves_python_block_indentation() {
+        let non_empty: Vec<(usize, &str, usize)> = KILL_STALE_SSHD_PY
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| !l.trim().is_empty())
+            .map(|(i, l)| (i + 1, l, l.len() - l.trim_start_matches(' ').len()))
+            .collect();
+        assert!(!non_empty.is_empty());
+        for &(line_no, line, indent) in &non_empty {
+            assert!(!line.starts_with('\t'), "tab indent on line {line_no}");
+            assert_eq!(
+                indent % 4,
+                0,
+                "non-4-space indent on line {line_no}: {line:?}"
+            );
+        }
+        for pair in non_empty.windows(2) {
+            let (prev_no, prev_line, prev_indent) = pair[0];
+            let (next_no, next_line, next_indent) = pair[1];
+            if prev_line.trim_end().ends_with(':') {
+                assert_eq!(
+                    next_indent,
+                    prev_indent + 4,
+                    "expected +4 indent on line {next_no} after ':' on line {prev_no}: {next_line:?}"
+                );
+            }
+        }
     }
 }
