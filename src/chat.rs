@@ -211,10 +211,10 @@ fn collect_sorted_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// Resolves an optional local bootstrap script via `COLAB_SETUP_SCRIPT` or `<workspace_root>/.colab/setup.ps1`.
-fn find_optional_setup_script(workspace_root: &Path) -> Option<PathBuf> {
-    if let Ok(env_script) = std::env::var("COLAB_SETUP_SCRIPT") {
-        let trimmed = env_script.trim();
+/// Resolves an optional native bootstrap executable via `COLAB_SETUP_BIN` or `<workspace_root>/.colab/setup[.exe]`.
+fn find_optional_bootstrap_bin(workspace_root: &Path) -> Option<PathBuf> {
+    if let Ok(env_bin) = std::env::var("COLAB_SETUP_BIN") {
+        let trimmed = env_bin.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
             if p.is_file() {
@@ -222,9 +222,10 @@ fn find_optional_setup_script(workspace_root: &Path) -> Option<PathBuf> {
             }
         }
     }
-    let p = workspace_root.join(".colab").join("setup.ps1");
-    if p.is_file() {
-        Some(p)
+    let local_bin_name = if cfg!(windows) { "setup.exe" } else { "setup" };
+    let local_bin = workspace_root.join(".colab").join(local_bin_name);
+    if local_bin.is_file() {
+        Some(local_bin)
     } else {
         None
     }
@@ -2473,14 +2474,14 @@ pub fn pick_or_bootstrap_session(
     }
 
     if sessions.is_empty() {
-        // Only offer to run a local bootstrap script if one actually exists on disk;
-        // otherwise skip quietly so public clones without private lab scripts stay completely clean.
+        // Only offer to run a local native bootstrapper if one actually exists on disk;
+        // otherwise skip quietly so public clones without local `.colab` setup stay completely clean.
         if io::stdin().is_terminal() {
-            if let Some(setup_script) = find_optional_setup_script(workspace_root) {
+            if let Some(setup_bin) = find_optional_bootstrap_bin(workspace_root) {
                 eprintln!("[colab] No active Colab sessions found.");
                 eprint!(
                     "[colab] Found '{}'. Run it now to provision a GPU LLM session? [y/N]: ",
-                    setup_script.display()
+                    setup_bin.display()
                 );
                 io::stderr().flush()?;
                 let mut ans = String::new();
@@ -2497,29 +2498,29 @@ pub fn pick_or_bootstrap_session(
                         sname.trim().to_string()
                     };
 
-                    let exe_dir = std::env::current_exe()?
+                    let cur_exe = std::env::current_exe()?;
+                    let exe_dir = cur_exe
                         .parent()
                         .map(|p| p.to_path_buf())
                         .unwrap_or_else(|| workspace_root.to_path_buf());
                     let cur_path = std::env::var("PATH").unwrap_or_default();
-                    let merged_path = format!("{};{}", exe_dir.display(), cur_path);
+                    let path_sep = if cfg!(windows) { ";" } else { ":" };
+                    let merged_path = format!("{}{path_sep}{cur_path}", exe_dir.display());
 
-                    let status = Command::new("powershell.exe")
-                        .args([
-                            "-NoProfile",
-                            "-ExecutionPolicy",
-                            "Bypass",
-                            "-File",
-                            &setup_script.to_string_lossy(),
-                            "-Session",
-                            &chosen,
-                        ])
+                    let status = Command::new(&setup_bin)
+                        .args(["--session", &chosen])
+                        .env("COLAB_EXE", &cur_exe)
                         .env("PATH", merged_path)
                         .status()
-                        .context("Failed to launch powershell.exe for bootstrap script")?;
+                        .with_context(|| {
+                            format!(
+                                "Failed to launch bootstrap binary '{}'",
+                                setup_bin.display()
+                            )
+                        })?;
 
                     if !status.success() {
-                        bail!("Bootstrap script exited with status {}", status);
+                        bail!("Bootstrap binary exited with status {}", status);
                     }
                     return Ok(Some(chosen));
                 }

@@ -24,7 +24,7 @@ pub const REMOTE_PAD_READY: &str = "/content/scratch/.toolchains/.ready";
 pub const REMOTE_PAD_SCRIPT: &str = "/content/scratch/.toolchains/pad-ctl.sh";
 pub const REMOTE_PAD_LOG: &str = "/content/scratch/.toolchains/bootstrap.log";
 pub const REMOTE_PAD_BRIDGE_PORT: u16 = 9932;
-pub const CURRENT_PAD_CTL_REV: &str = "pad-ctl-v8 (rev 10)";
+pub const CURRENT_PAD_CTL_REV: &str = "pad-ctl-v8 (rev 11)";
 
 pub fn generate_pad_bridge_token() -> String {
     format!(
@@ -2540,7 +2540,7 @@ pub fn generate_remote_pad_ctl_script() -> String {
     let uv_install = concat!("https", "://", "astral", ".", "sh", "/uv/install.sh");
 
     let tpl = r#"#!/usr/bin/env bash
-# pad-ctl-v8 (rev 10)
+# pad-ctl-v8 (rev 11)
 set -euo pipefail
 
 PAD_ROOT="/content/scratch"
@@ -2944,7 +2944,7 @@ start_bridge() {
     if [ -s "$PAD_TC/.bridge.token" ]; then
       btok="$(cat "$PAD_TC/.bridge.token")"
     else
-      btok="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+      btok="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
     fi
   fi
   umask 077
@@ -3498,33 +3498,390 @@ pub async fn push_files_to_pad(
     };
 
     let mut total_bytes = 0u64;
-    let mut items = Vec::with_capacity(files.len());
+    let mut raw_files: Vec<(String, Vec<u8>, bool)> = Vec::with_capacity(files.len());
     for (rel, full, len) in &files {
         let raw = fs::read(full)?;
         total_bytes += *len;
         let is_exe = rel.ends_with(".sh");
-        items.push(json!({
-            "path": rel,
-            "b64": B64_STD.encode(&raw),
-            "exe": is_exe,
-        }));
+        raw_files.push((rel.clone(), raw, is_exe));
     }
-    let payload = serde_json::to_vec(&items)?;
+    let tar_refs: Vec<(&str, &[u8], bool)> = raw_files
+        .iter()
+        .map(|(rel, bytes, is_exe)| (rel.as_str(), bytes.as_slice(), *is_exe))
+        .collect();
+    let tar_payload = build_ustar_tar_in_ram(&tar_refs)?;
     let q_dest = shell_single_quote(&remote_dest);
-    let unpack_cmd = format!(
-        "python3 -c 'import base64, json, os, sys; \
-         root = os.path.realpath(sys.argv[1]); os.makedirs(root, exist_ok=True); \
-         items = json.loads(sys.stdin.buffer.read().decode(\"utf-8\")); \
-         [(_ for _ in ()).throw(ValueError(it[\"path\"])) if not os.path.realpath(os.path.join(root, it[\"path\"])).startswith(root + os.sep) else (os.makedirs(os.path.dirname(os.path.join(root, it[\"path\"])), exist_ok=True), open(os.path.join(root, it[\"path\"]), \"wb\").write(base64.b64decode(it[\"b64\"])), os.chmod(os.path.join(root, it[\"path\"]), 0o755) if it.get(\"exe\") else None) for it in items]' {q_dest}"
-    );
+    let unpack_cmd =
+        format!("mkdir -p {q_dest} && tar --no-same-owner --no-same-permissions -xf - -C {q_dest}");
 
     let out = transport
-        .exec_bash_captured(&unpack_cmd, Some(&payload), 120)
+        .exec_bash_captured(&unpack_cmd, Some(&tar_payload), 120)
         .await?;
     if out.code != 0 {
         bail!("Push to remote scratchpad failed: {}", out.stderr.trim());
     }
     Ok((files.len(), total_bytes, remote_dest))
+}
+
+const PAD_PULL_BUDGET_BYTES: usize = 48 * 1024 * 1024;
+const PAD_PULL_MAX_BIN_BYTES: usize = 24 * 1024 * 1024;
+const PAD_PULL_MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+const PAD_PULL_SKIP_EXTS: &[&str] = &[
+    ".pdb", ".ilk", ".obj", ".o", ".rlib", ".rmeta", ".d", ".pyc", ".a.tmp",
+];
+
+const PAD_TARGET_ARTIFACT_SUBDIRS: &[&str] = &[
+    "release",
+    "debug",
+    "x86_64-pc-windows-gnu/release",
+    "x86_64-pc-windows-gnu/debug",
+    "aarch64-pc-windows-gnullvm/release",
+    "aarch64-pc-windows-gnullvm/debug",
+];
+
+fn write_ustar_octal(dst: &mut [u8], val: u64, digits: usize) {
+    let formatted = format!("{val:0digits$o}\0");
+    let bytes = formatted.as_bytes();
+    let copy_len = bytes.len().min(dst.len());
+    dst[..copy_len].copy_from_slice(&bytes[..copy_len]);
+}
+
+fn write_ustar_header_block(
+    out: &mut Vec<u8>,
+    name_bytes: &[u8],
+    mode: u32,
+    size: u64,
+    mtime: u64,
+    typeflag: u8,
+) {
+    let mut hdr = [0u8; 512];
+    let nlen = name_bytes.len().min(100);
+    hdr[..nlen].copy_from_slice(&name_bytes[..nlen]);
+    write_ustar_octal(&mut hdr[100..108], u64::from(mode & 0o7777), 7);
+    write_ustar_octal(&mut hdr[108..116], 0, 7);
+    write_ustar_octal(&mut hdr[116..124], 0, 7);
+    write_ustar_octal(&mut hdr[124..136], size, 11);
+    write_ustar_octal(&mut hdr[136..148], mtime, 11);
+    hdr[148..156].fill(b' ');
+    hdr[156] = typeflag;
+    hdr[257..263].copy_from_slice(b"ustar\0");
+    hdr[263..265].copy_from_slice(b"00");
+
+    let sum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+    let chk = format!("{sum:06o}\0 ");
+    hdr[148..156].copy_from_slice(chk.as_bytes());
+    out.extend_from_slice(&hdr);
+}
+
+fn pad_tar_512(out: &mut Vec<u8>, data_len: usize) {
+    let rem = data_len % 512;
+    if rem != 0 {
+        out.resize(out.len() + (512 - rem), 0);
+    }
+}
+
+pub fn build_ustar_tar_in_ram(entries: &[(&str, &[u8], bool)]) -> Result<Vec<u8>> {
+    let mtime = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1_700_000_000);
+    let approx_cap = entries
+        .iter()
+        .map(|(_, b, _)| 1024 + b.len())
+        .sum::<usize>()
+        + 1024;
+    let mut out = Vec::with_capacity(approx_cap);
+
+    for &(rel_raw, data, is_exe) in entries {
+        let clean_rel = validate_safe_rel_path(rel_raw)?;
+        if clean_rel.is_empty() {
+            bail!("Refusing empty relative path in tar builder");
+        }
+        let path_bytes = clean_rel.as_bytes();
+        if path_bytes.len() > 99 {
+            let mut long_payload = Vec::with_capacity(path_bytes.len() + 1);
+            long_payload.extend_from_slice(path_bytes);
+            long_payload.push(0);
+            write_ustar_header_block(
+                &mut out,
+                b"././@LongLink",
+                0o644,
+                long_payload.len() as u64,
+                mtime,
+                b'L',
+            );
+            out.extend_from_slice(&long_payload);
+            pad_tar_512(&mut out, long_payload.len());
+        }
+        let short_len = path_bytes.len().min(99);
+        let mode = if is_exe { 0o755 } else { 0o644 };
+        write_ustar_header_block(
+            &mut out,
+            &path_bytes[..short_len],
+            mode,
+            data.len() as u64,
+            mtime,
+            b'0',
+        );
+        out.extend_from_slice(data);
+        pad_tar_512(&mut out, data.len());
+    }
+
+    out.resize(out.len() + 1024, 0);
+    Ok(out)
+}
+
+fn parse_tar_numeric(field: &[u8]) -> Result<u64> {
+    if let Some(&first) = field.first() {
+        if (first & 0x80) != 0 {
+            let mut acc: u64 = u64::from(first & 0x7f);
+            for &b in &field[1..] {
+                acc = acc
+                    .checked_shl(8)
+                    .and_then(|v| v.checked_add(u64::from(b)))
+                    .ok_or_else(|| anyhow!("TAR base-256 numeric field overflow"))?;
+            }
+            return Ok(acc);
+        }
+    }
+    let trimmed_bytes = field
+        .iter()
+        .copied()
+        .skip_while(|&b| b == b' ' || b == 0)
+        .take_while(|&b| b != 0 && b != b' ')
+        .collect::<Vec<u8>>();
+    if trimmed_bytes.is_empty() {
+        return Ok(0);
+    }
+    let s = std::str::from_utf8(&trimmed_bytes).context("Invalid ASCII in TAR octal field")?;
+    u64::from_str_radix(s, 8).with_context(|| format!("Invalid TAR octal number '{s}'"))
+}
+
+fn parse_pax_path_override(pax_data: &[u8]) -> Option<String> {
+    let mut rest = pax_data;
+    while !rest.is_empty() {
+        let sp_idx = rest.iter().position(|&b| b == b' ')?;
+        let len_str = std::str::from_utf8(&rest[..sp_idx]).ok()?;
+        let rec_len: usize = len_str.parse().ok()?;
+        if rec_len == 0 || rec_len > rest.len() || rec_len <= sp_idx + 1 {
+            break;
+        }
+        let record = &rest[sp_idx + 1..rec_len];
+        let record = record.strip_suffix(b"\n").unwrap_or(record);
+        if let Some(val) = record.strip_prefix(b"path=") {
+            return Some(String::from_utf8_lossy(val).to_string());
+        }
+        rest = &rest[rec_len..];
+    }
+    None
+}
+
+pub fn parse_ustar_tar_in_ram(tar_bytes: &[u8]) -> Result<Vec<(String, Vec<u8>, u32)>> {
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    let mut pending_long_name: Option<String> = None;
+    let mut pending_pax_path: Option<String> = None;
+
+    while offset + 512 <= tar_bytes.len() {
+        let hdr = &tar_bytes[offset..offset + 512];
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+
+        let expected_chk = parse_tar_numeric(&hdr[148..156])?;
+        let mut unsigned_sum: u64 = 0;
+        let mut signed_sum: i64 = 0;
+        for (idx, &b) in hdr.iter().enumerate() {
+            let eff = if (148..156).contains(&idx) { b' ' } else { b };
+            unsigned_sum += u64::from(eff);
+            signed_sum += i64::from(eff as i8);
+        }
+        if expected_chk != unsigned_sum && u64::try_from(signed_sum).ok() != Some(expected_chk) {
+            bail!("Invalid TAR header checksum at byte offset {offset}");
+        }
+
+        let size = usize::try_from(parse_tar_numeric(&hdr[124..136])?)
+            .context("TAR entry size exceeds host usize")?;
+        let data_start = offset + 512;
+        let data_end = data_start
+            .checked_add(size)
+            .ok_or_else(|| anyhow!("TAR entry data bounds overflow"))?;
+        if data_end > tar_bytes.len() {
+            bail!("Truncated TAR archive entry at offset {offset} (need {size} bytes)");
+        }
+        let padded_size = size
+            .checked_add(511)
+            .map(|n| n & !511)
+            .ok_or_else(|| anyhow!("TAR padded block size overflow"))?;
+        offset = data_start
+            .checked_add(padded_size)
+            .ok_or_else(|| anyhow!("TAR stream offset overflow"))?;
+
+        let typeflag = hdr[156];
+        match typeflag {
+            b'L' => {
+                let mut raw = &tar_bytes[data_start..data_end];
+                while let Some((&0, head)) = raw.split_last() {
+                    raw = head;
+                }
+                pending_long_name = Some(String::from_utf8_lossy(raw).to_string());
+            }
+            b'x' => {
+                if let Some(p) = parse_pax_path_override(&tar_bytes[data_start..data_end]) {
+                    pending_pax_path = Some(p);
+                }
+            }
+            b'0' | 0 => {
+                let raw_path = if let Some(pax) = pending_pax_path.take() {
+                    pending_long_name = None;
+                    pax
+                } else if let Some(long_n) = pending_long_name.take() {
+                    long_n
+                } else {
+                    let name_end = hdr[..100].iter().position(|&b| b == 0).unwrap_or(100);
+                    let name = String::from_utf8_lossy(&hdr[..name_end]);
+                    let is_ustar = &hdr[257..262] == b"ustar";
+                    if is_ustar {
+                        let pref_end = hdr[345..500].iter().position(|&b| b == 0).unwrap_or(155);
+                        let pref = String::from_utf8_lossy(&hdr[345..345 + pref_end]);
+                        if pref.is_empty() {
+                            name.into_owned()
+                        } else {
+                            format!("{pref}/{name}")
+                        }
+                    } else {
+                        name.into_owned()
+                    }
+                };
+
+                let mode = parse_tar_numeric(&hdr[100..108]).unwrap_or(0o644) as u32;
+                let normalized = raw_path.replace('\\', "/");
+                let mut stripped = normalized.as_str();
+                while let Some(s) = stripped.strip_prefix("./") {
+                    stripped = s;
+                }
+                stripped = stripped.trim_start_matches('/');
+                if stripped.is_empty() || stripped.ends_with('/') {
+                    continue;
+                }
+                let safe_rel = validate_safe_rel_path(stripped)?;
+                if safe_rel.is_empty() {
+                    continue;
+                }
+                out.push((safe_rel, tar_bytes[data_start..data_end].to_vec(), mode));
+            }
+            _ => {
+                pending_long_name = None;
+                pending_pax_path = None;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn classify_target_artifact_rel(rel: &str, mode: u32, skip_elf: bool) -> Option<bool> {
+    let segs: Vec<&str> = rel.split('/').collect();
+    if segs.len() < 2 {
+        return None;
+    }
+    let dir_segs = &segs[..segs.len() - 1];
+    let target_pos = dir_segs.iter().position(|&s| s == "target")?;
+    let sub_dir = dir_segs[target_pos + 1..].join("/");
+    if !PAD_TARGET_ARTIFACT_SUBDIRS.contains(&sub_dir.as_str()) {
+        return Some(false);
+    }
+    let file_name = segs[segs.len() - 1];
+    let low_fn = file_name.to_ascii_lowercase();
+    let is_win_bin = low_fn.ends_with(".exe")
+        || low_fn.ends_with(".dll")
+        || low_fn.ends_with(".dll.a")
+        || low_fn.ends_with(".lib");
+    let is_unix_exec = !skip_elf && !file_name.contains('.') && (mode & 0o111) != 0;
+    Some(is_win_bin || is_unix_exec)
+}
+
+fn filter_pulled_pad_tar_entries(
+    entries: Vec<(String, Vec<u8>, u32)>,
+    is_single_file: bool,
+    skip_elf: bool,
+) -> Vec<(String, Vec<u8>, u32)> {
+    let mut used = 0usize;
+    let mut kept = Vec::with_capacity(entries.len());
+
+    for (rel, data, mode) in entries {
+        let low = rel.to_ascii_lowercase();
+        if PAD_PULL_SKIP_EXTS.iter().any(|ext| low.ends_with(ext)) {
+            continue;
+        }
+        let max_single = match classify_target_artifact_rel(&rel, mode, skip_elf) {
+            Some(true) => PAD_PULL_MAX_BIN_BYTES,
+            Some(false) => continue,
+            None => {
+                if is_single_file {
+                    PAD_PULL_MAX_BIN_BYTES
+                } else {
+                    PAD_PULL_MAX_FILE_BYTES
+                }
+            }
+        };
+        if data.len() > max_single || used.saturating_add(data.len()) > PAD_PULL_BUDGET_BYTES {
+            continue;
+        }
+        if skip_elf && data.starts_with(b"\x7fELF") {
+            continue;
+        }
+        used += data.len();
+        kept.push((rel, data, mode));
+    }
+    kept
+}
+
+fn build_remote_pad_pull_tar_b64_cmd(remote_src: &str) -> String {
+    let q_src = shell_single_quote(remote_src);
+    format!(
+        r#"src={q_src}
+if [ ! -e "$src" ]; then exit 0; fi
+if [ -f "$src" ]; then
+  sz=$(stat -c '%s' "$src" 2>/dev/null || echo 999999999)
+  if [ "$sz" -le 25165824 ]; then
+    printf 'F:'
+    tar --format=gnu -cf - -C "$(dirname -- "$src")" -- "$(basename -- "$src")" | base64 | tr -d '\r\n'
+  fi
+  exit 0
+fi
+if [ ! -d "$src" ]; then exit 0; fi
+cd "$src"
+lst=$(mktemp /dev/shm/pad-pull.XXXXXX 2>/dev/null || mktemp)
+trap 'rm -f "$lst"' EXIT
+{{
+  find . \( \
+    -name .git -o -name .hg -o -name .svn -o -name .colab -o -name node_modules \
+    -o -name .venv -o -name venv -o -name __pycache__ -o -name .pytest_cache \
+    -o -name .mypy_cache -o -name .ruff_cache -o -name .zig-cache -o -name zig-cache \
+    -o -name .next -o -name .nuxt -o -name .turbo -o -name CMakeFiles -o -name target \
+  \) -prune -o -type f -size -16777217c \
+    ! -iname '*.pdb' ! -iname '*.ilk' ! -iname '*.obj' ! -iname '*.o' \
+    ! -iname '*.rlib' ! -iname '*.rmeta' ! -iname '*.d' ! -iname '*.pyc' ! -iname '*.a.tmp' \
+    -print0
+  find . \( \
+    -name .git -o -name .hg -o -name .svn -o -name .colab -o -name node_modules \
+    -o -name .venv -o -name venv -o -name __pycache__ \
+  \) -prune -o -type d -name target -print0 | while IFS= read -r -d '' tdir; do
+    for sub in release debug x86_64-pc-windows-gnu/release x86_64-pc-windows-gnu/debug aarch64-pc-windows-gnullvm/release aarch64-pc-windows-gnullvm/debug; do
+      if [ -d "$tdir/$sub" ]; then
+        find "$tdir/$sub" -maxdepth 1 -type f -size -25165825c \
+          \( -iname '*.exe' -o -iname '*.dll' -o -iname '*.dll.a' -o -iname '*.lib' -o \( -executable ! -name '*.*' \) \) \
+          -print0
+      fi
+    done
+  done
+}} | sort -zu > "$lst"
+if [ -s "$lst" ]; then
+  printf 'D:'
+  tar --format=gnu --null -T "$lst" --no-recursion -cf - | base64 | tr -d '\r\n'
+fi"#
+    )
 }
 
 pub async fn pull_files_from_pad(
@@ -3562,117 +3919,41 @@ pub async fn pull_files_from_pad(
         }
     };
 
-    let pack_py = r#"import base64, json, os, stat, sys
-
-src = sys.argv[1]
-skip_elf = len(sys.argv) > 2 and sys.argv[2] == "1"
-if not os.path.exists(src):
-    print("[]")
-    sys.exit(0)
-
-ignored = {".git", ".hg", ".svn", ".colab", "node_modules", ".venv", "venv", "__pycache__",
-           ".pytest_cache", ".mypy_cache", ".ruff_cache", ".zig-cache", "zig-cache",
-           ".next", ".nuxt", ".turbo", "CMakeFiles"}
-skip_exts = (".pdb", ".ilk", ".obj", ".o", ".rlib", ".rmeta", ".d", ".pyc", ".a.tmp")
-budget = 48 * 1024 * 1024
-used = 0
-out = []
-
-def emit_file(rel_path, full_path, max_single):
-    global used
-    low = full_path.lower()
-    if low.endswith(skip_exts):
-        return
-    try:
-        st = os.stat(full_path)
-    except OSError:
-        return
-    if not stat.S_ISREG(st.st_mode) or st.st_size > max_single or used + st.st_size > budget:
-        return
-    with open(full_path, "rb") as f:
-        data = f.read()
-    if skip_elf and len(data) >= 4 and data[:4] == b"\x7fELF":
-        return
-    used += len(data)
-    out.append({"path": rel_path.replace("\\", "/"), "b64": base64.b64encode(data).decode("ascii")})
-
-if os.path.isfile(src):
-    emit_file(os.path.basename(src), src, 24 * 1024 * 1024)
-else:
-    for cur, dirs, files in os.walk(src):
-        rel_dir = os.path.relpath(cur, src).replace("\\", "/")
-        if rel_dir == ".":
-            rel_dir = ""
-        kept = []
-        for d in sorted(dirs):
-            if d in ignored:
-                continue
-            if d == "target":
-                troot = os.path.join(cur, d)
-                for rdir_rel in (
-                    "release",
-                    "debug",
-                    "x86_64-pc-windows-gnu/release",
-                    "x86_64-pc-windows-gnu/debug",
-                    "aarch64-pc-windows-gnullvm/release",
-                    "aarch64-pc-windows-gnullvm/debug",
-                ):
-                    rdir = os.path.join(troot, rdir_rel)
-                    if not os.path.isdir(rdir):
-                        continue
-                    for fn in sorted(os.listdir(rdir)):
-                        fp = os.path.join(rdir, fn)
-                        if not os.path.isfile(fp):
-                            continue
-                        low_fn = fn.lower()
-                        if low_fn.endswith(skip_exts):
-                            continue
-                        is_win_bin = low_fn.endswith((".exe", ".dll", ".dll.a", ".lib"))
-                        is_unix_exec = (not skip_elf) and ("." not in fn) and os.access(fp, os.X_OK)
-                        if is_win_bin or is_unix_exec:
-                            rp = f"{rel_dir}/target/{rdir_rel}/{fn}".lstrip("/")
-                            emit_file(rp, fp, 24 * 1024 * 1024)
-                continue
-            kept.append(d)
-        dirs[:] = kept
-        for fn in sorted(files):
-            fp = os.path.join(cur, fn)
-            rp = f"{rel_dir}/{fn}".lstrip("/") if rel_dir else fn
-            emit_file(rp, fp, 16 * 1024 * 1024)
-
-print(json.dumps(out))
-"#;
-    let q_src = shell_single_quote(&remote_src);
-    let skip_elf_flag = if cfg!(windows) { "1" } else { "0" };
-    let cmd = format!("python3 - {q_src} {skip_elf_flag}");
-    let res = transport
-        .exec_bash_captured(&cmd, Some(pack_py.as_bytes()), 120)
-        .await?;
+    let cmd = build_remote_pad_pull_tar_b64_cmd(&remote_src);
+    let res = transport.exec_bash_captured(&cmd, None, 120).await?;
     if res.code != 0 {
         bail!("Pull from remote scratchpad failed: {}", res.stderr.trim());
     }
 
-    let items: Vec<Value> = serde_json::from_str(res.stdout.trim())
-        .context("Failed decoding pulled scratchpad manifest")?;
-    if items.is_empty() {
+    let trimmed = res.stdout.trim();
+    if trimmed.is_empty() {
+        return Ok((0, 0, dst_root));
+    }
+    let (is_single_file, b64_payload) = if let Some(rest) = trimmed.strip_prefix("F:") {
+        (true, rest.trim())
+    } else if let Some(rest) = trimmed.strip_prefix("D:") {
+        (false, rest.trim())
+    } else {
+        bail!("Unexpected scratchpad pull stream header");
+    };
+    if b64_payload.is_empty() {
+        return Ok((0, 0, dst_root));
+    }
+
+    let tar_bytes = B64_STD
+        .decode(b64_payload)
+        .context("Failed decoding base64 TAR stream from remote scratchpad")?;
+    let parsed = parse_ustar_tar_in_ram(&tar_bytes)?;
+    let skip_elf = cfg!(windows);
+    let filtered = filter_pulled_pad_tar_entries(parsed, is_single_file, skip_elf);
+    if filtered.is_empty() {
         return Ok((0, 0, dst_root));
     }
 
     fs::create_dir_all(&dst_root)?;
     let mut count = 0usize;
     let mut total_bytes = 0u64;
-    for item in items {
-        let Some(rel_raw) = item.get("path").and_then(Value::as_str) else {
-            continue;
-        };
-        let safe_rel = validate_safe_rel_path(rel_raw)?;
-        if safe_rel.is_empty() {
-            continue;
-        }
-        let Some(b64_str) = item.get("b64").and_then(Value::as_str) else {
-            continue;
-        };
-        let bytes = B64_STD.decode(b64_str)?;
+    for (safe_rel, bytes, _mode) in filtered {
         let out_path = dst_root.join(safe_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)?;
@@ -4644,32 +4925,15 @@ pub async fn push_local_pad_dir_to_remote(
     if entries.is_empty() {
         return Ok((0, 0));
     }
-    let items: Vec<Value> = entries
+    let tar_refs: Vec<(&str, &[u8], bool)> = entries
         .iter()
-        .map(|(rel, bytes)| {
-            json!({
-                "p": rel,
-                "b": B64_STD.encode(bytes),
-            })
-        })
+        .map(|(rel, bytes)| (rel.as_str(), bytes.as_slice(), rel.ends_with(".sh")))
         .collect();
-    let payload = serde_json::to_vec(&items)?;
-    let unpack_cmd = r#"python3 -c '
-import base64, json, os, sys
-root = "/content/scratch/work"
-os.makedirs(root, exist_ok=True)
-items = json.loads(sys.stdin.buffer.read().decode("utf-8"))
-for it in items:
-    rel = os.path.normpath(it["p"]).lstrip("/")
-    if rel.startswith("..") or "/../" in f"/{rel}/":
-        raise RuntimeError(f"unsafe path: {rel}")
-    dst = os.path.join(root, rel)
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
-    with open(dst, "wb") as f:
-        f.write(base64.b64decode(it["b"]))
-'"#;
+    let tar_payload = build_ustar_tar_in_ram(&tar_refs)?;
+    let unpack_cmd =
+        "mkdir -p /content/scratch/work && tar --no-same-owner --no-same-permissions -xf - -C /content/scratch/work";
     let res = tx
-        .exec_bash_captured(unpack_cmd, Some(&payload), 60)
+        .exec_bash_captured(unpack_cmd, Some(&tar_payload), 60)
         .await?;
     if res.code != 0 {
         bail!("Remote unpack exited {}: {}", res.code, res.stderr.trim());
@@ -5554,7 +5818,7 @@ mod tests {
         // 2. BOM-safe locked PadBridgeLocalState persistence, poisoned endpoint rejection, & URL-change invalidation
         let tmp = tempfile::tempdir().unwrap();
         let state_path = bridge_state_file_path_in(tmp.path(), "bench-vm");
-        let bom_seed = "\u{feff}{\"session\":\"bench-vm\",\"endpoint\":\"http://127.0.0.1:51234\",\"token\":\"0123456789abcdef0123456789abcdef\",\"runtime_url\":\"https://8080-old.colab.dev\",\"pad_kernel_id\":\"kid-old\",\"pad_session_id\":\"sid-old\",\"ctl_rev\":\"pad-ctl-v8 (rev 10)\"}";
+        let bom_seed = "\u{feff}{\"session\":\"bench-vm\",\"endpoint\":\"http://127.0.0.1:51234\",\"token\":\"0123456789abcdef0123456789abcdef\",\"runtime_url\":\"https://8080-old.colab.dev\",\"pad_kernel_id\":\"kid-old\",\"pad_session_id\":\"sid-old\",\"ctl_rev\":\"pad-ctl-v8 (rev 11)\"}";
         fs::write(&state_path, bom_seed.as_bytes()).unwrap();
 
         save_local_pad_bridge_info_at(
@@ -5879,5 +6143,56 @@ mod tests {
             qp.get("colab-runtime-proxy-token").map(String::as_str),
             Some("tok+1/2=3")
         );
+    }
+
+    #[test]
+    fn in_ram_ustar_tar_roundtrip_longlink_and_pull_filter_work_offline() {
+        let long_rel = format!(
+            "crates/deep_nested_module/{}/src/lib.rs",
+            "segment_alpha_".repeat(8)
+        );
+        assert!(long_rel.len() > 110);
+        let tar = build_ustar_tar_in_ram(&[
+            ("build.sh", b"#!/bin/sh\necho ok\n", true),
+            (&long_rel, b"pub fn answer() -> u32 { 42 }\n", false),
+            (
+                "demo/target/x86_64-pc-windows-gnu/release/app.exe",
+                b"MZ\x90\x00PE",
+                true,
+            ),
+            (
+                "demo/target/release/linux_bin",
+                b"\x7fELF\x02\x01\x01\x00",
+                true,
+            ),
+            ("demo/target/release/deps/libfoo.rlib", b"skip-rlib", false),
+        ])
+        .unwrap();
+
+        let parsed = parse_ustar_tar_in_ram(&tar).unwrap();
+        assert_eq!(parsed.len(), 5);
+        assert_eq!(parsed[0].0, "build.sh");
+        assert_eq!(parsed[0].2 & 0o777, 0o755);
+        assert_eq!(parsed[1].0, long_rel);
+        assert_eq!(parsed[1].1, b"pub fn answer() -> u32 { 42 }\n");
+
+        // Windows-style pull filter: keeps .exe in target/.../release, drops .rlib, deps/, and ELF binaries
+        let win_kept = filter_pulled_pad_tar_entries(parsed.clone(), false, true);
+        let win_paths: Vec<&str> = win_kept.iter().map(|(p, _, _)| p.as_str()).collect();
+        assert_eq!(
+            win_paths,
+            vec![
+                "build.sh",
+                long_rel.as_str(),
+                "demo/target/x86_64-pc-windows-gnu/release/app.exe"
+            ]
+        );
+
+        // Unix-style pull filter: also keeps extensionless executable in target/release
+        let unix_kept = filter_pulled_pad_tar_entries(parsed, false, false);
+        assert_eq!(unix_kept.len(), 4);
+
+        // Traversal paths are rejected by builder
+        assert!(build_ustar_tar_in_ram(&[("../escape.txt", b"no", false)]).is_err());
     }
 }

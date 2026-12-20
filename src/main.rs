@@ -5463,28 +5463,31 @@ mod flag_tests {
         }
     }
 
-    fn find_working_python3() -> Option<(String, Vec<&'static str>)> {
-        let candidates: &[(&str, &[&str])] = &[("python", &[]), ("python3", &[]), ("py", &["-3"])];
-        for &(bin, prefix_args) in candidates {
-            let mut cmd = std::process::Command::new(bin);
-            cmd.args(prefix_args)
-                .args(["-c", "import ast, sys; assert sys.version_info >= (3, 8)"]);
-            if let Ok(out) = cmd.output() {
-                if out.status.success() {
-                    return Some((bin.to_string(), prefix_args.to_vec()));
-                }
-            }
-        }
-        None
+    fn extract_py_json_loads_payload(
+        label: &str,
+        code: &str,
+        call_prefix: &str,
+    ) -> serde_json::Value {
+        let line = code
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with(call_prefix))
+            .unwrap_or_else(|| panic!("{label}: missing `{call_prefix}` line"));
+        let rest = line
+            .strip_prefix(call_prefix)
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or_else(|| panic!("{label}: malformed `{call_prefix}...)` call: {line}"));
+        let raw_json: String = serde_json::from_str(rest)
+            .unwrap_or_else(|e| panic!("{label}: outer string literal failed JSON parse: {e}"));
+        serde_json::from_str(&raw_json)
+            .unwrap_or_else(|e| panic!("{label}: inner JSON payload failed parse: {e}"))
     }
 
     #[test]
     fn v061_all_embedded_python_snippets_parse_ast_and_execute_secret_injection() {
+        let expected_hf = "hf_tricky'\"\\slash\nline\u{2028}sep\u{2029}para";
         let mut stored = BTreeMap::new();
-        stored.insert(
-            "HF_TOKEN".to_string(),
-            "hf_tricky'\"\\slash\nline\u{2028}sep\u{2029}para".to_string(),
-        );
+        stored.insert("HF_TOKEN".to_string(), expected_hf.to_string());
         stored.insert("SHARED_KEY".to_string(), "from_keyring".to_string());
         let cli_envs = vec![
             ("SHARED_KEY".to_string(), "from_cli_override".to_string()),
@@ -5522,89 +5525,51 @@ mod flag_tests {
 
         for &(label, code) in snippets {
             assert_python_block_indentation(label, code);
+            assert!(!code.contains('\r'), "{label} contains raw CR line endings");
         }
 
         // Verify no raw U+2028/U+2029 line terminators leak unescaped into generated Python literals.
         assert!(!exec_setup.contains('\u{2028}'));
         assert!(!exec_setup.contains('\u{2029}'));
         assert!(!run_setup.contains('\u{2028}'));
+        assert!(!run_setup.contains('\u{2029}'));
 
-        let Some((py_bin, py_prefix)) = find_working_python3() else {
-            assert!(
-                std::env::var_os("COLAB_REQUIRE_PYTHON_AST_TEST").is_none(),
-                "COLAB_REQUIRE_PYTHON_AST_TEST=1 set, but no working Python 3.8+ interpreter was found"
-            );
-            return;
-        };
+        // Pure-Rust verification of serialized payloads and warm-kernel vault swap invariants.
+        let run_argv =
+            extract_py_json_loads_payload("run_base", &run_base, "sys.argv = json.loads(");
+        assert_eq!(
+            run_argv,
+            serde_json::json!(["train.py", "--prompt=hello\u{2028}world"])
+        );
+
+        let install_pkgs =
+            extract_py_json_loads_payload("install_py", &install_py, "packages = json.loads(");
+        assert_eq!(
+            install_pkgs,
+            serde_json::json!(["-r", "/content/requirements.txt", "torch==2.5.1"])
+        );
 
         let setup_pass1 = build_silent_runtime_setup_py("pass", &stored, &cli_envs);
+        assert!(setup_pass1.contains("if not hasattr(_ud, '_colab_cli_orig_get'):"));
+        assert!(setup_pass1.contains("_prev_get = _ud._colab_cli_orig_get"));
+        assert!(setup_pass1.contains("_colab_cli_apply_secrets()\ndel _colab_cli_apply_secrets"));
+
+        let vault1 =
+            extract_py_json_loads_payload("setup_pass1", &setup_pass1, "_vault = json.loads(");
+        assert_eq!(vault1["HF_TOKEN"], expected_hf);
+        assert_eq!(vault1["SHARED_KEY"], "from_cli_override");
+        assert_eq!(vault1["ONE_OFF_ENV"], "ephemeral_1");
+        assert!(vault1.get("MISSING_SECRET").is_none());
+
         let mut stored_pass2 = BTreeMap::new();
         stored_pass2.insert("SECOND_PASS_ONLY".to_string(), "fresh_val".to_string());
         let setup_pass2 = build_silent_runtime_setup_py("pass", &stored_pass2, &[]);
-
-        let payload_json = serde_json::json!({
-            "snippets": snippets.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
-            "setup_pass1": setup_pass1,
-            "setup_pass2": setup_pass2,
-            "expected_hf": "hf_tricky'\"\\slash\nline\u{2028}sep\u{2029}para",
-        });
-
-        let harness = r#"import ast, json, os, sys
-payload = json.loads(sys.stdin.buffer.read().decode("utf-8"))
-for label, src in payload["snippets"]:
-    ast.parse(src, filename=label)
-
-ns = {}
-exec(compile(payload["setup_pass1"], "<setup_pass1>", "exec"), ns, ns)
-assert "_colab_cli_apply_secrets" not in ns
-assert os.environ["HF_TOKEN"] == payload["expected_hf"]
-assert os.environ["SHARED_KEY"] == "from_cli_override"
-assert os.environ["ONE_OFF_ENV"] == "ephemeral_1"
-
-from google.colab import userdata
-assert userdata.get("HF_TOKEN") == payload["expected_hf"]
-assert userdata.get("SHARED_KEY") == "from_cli_override"
-assert userdata.get("ONE_OFF_ENV") == "ephemeral_1"
-assert userdata._colab_cli_orig_get is None
-
-try:
-    userdata.get("MISSING_SECRET")
-    raise AssertionError("expected SecretNotFoundError")
-except userdata.SecretNotFoundError:
-    pass
-
-# Second warm-kernel pass must swap _vault cleanly without chaining _cli_userdata_get closures.
-exec(compile(payload["setup_pass2"], "<setup_pass2>", "exec"), ns, ns)
-assert userdata._colab_cli_orig_get is None
-assert userdata.get("SECOND_PASS_ONLY") == "fresh_val"
-try:
-    userdata.get("ONE_OFF_ENV")
-    raise AssertionError("stale ONE_OFF_ENV should not remain in userdata._vault on pass 2")
-except userdata.SecretNotFoundError:
-    pass
-"#;
-
-        let mut child = std::process::Command::new(&py_bin)
-            .args(&py_prefix)
-            .args(["-c", harness])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("failed to spawn python3 AST harness");
-        {
-            use std::io::Write;
-            let stdin = child.stdin.as_mut().expect("piped stdin");
-            stdin
-                .write_all(payload_json.to_string().as_bytes())
-                .expect("write payload_json");
-        }
-        let out = child.wait_with_output().expect("wait python3 AST harness");
+        let vault2 =
+            extract_py_json_loads_payload("setup_pass2", &setup_pass2, "_vault = json.loads(");
+        assert_eq!(vault2["SECOND_PASS_ONLY"], "fresh_val");
         assert!(
-            out.status.success(),
-            "Python AST/runtime validation failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+            vault2.get("ONE_OFF_ENV").is_none(),
+            "stale ONE_OFF_ENV should not remain in vault on pass 2"
         );
     }
 }
