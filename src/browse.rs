@@ -727,7 +727,7 @@ pub fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> (String, bool) {
     )
 }
 
-fn is_blocked_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let oct = v4.octets();

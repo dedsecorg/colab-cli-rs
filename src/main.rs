@@ -9,25 +9,31 @@ mod state;
 mod update;
 
 use anyhow::{Context, Result};
-use auth::{clear_oauth_token, get_access_token, AuthProvider};
+use auth::{
+    clear_oauth_token_for_account, fetch_tokeninfo, get_access_token_for_account,
+    get_secret_from_keyring, has_keyring_token_for_account, list_global_secrets,
+    list_secrets_for_account, load_effective_secrets_for_account, login_oauth_account,
+    quota_project_for_account, remove_secret_value, resolve_account_identifier,
+    resolve_active_account, set_secret_value, AuthProvider, ResolvedAccount,
+};
 use chrono::{Duration, Local, Utc};
 use clap::{CommandFactory, Parser, Subcommand};
 use client::{
-    format_consumption_status, hardware_label, shape_display_label, Accelerator, AllocationTarget,
+    format_usage_report, hardware_label, shape_display_label, Accelerator, AllocationTarget,
     AssignPolicy, ColabClient, ContentsClient, HttpStatusError, Variant,
 };
 use regex::Regex;
 use reqwest::{Client, StatusCode};
 use runtime::{
     exit_code_from_outputs, is_terminal_error, is_unauthorized_error, render_output_item,
-    ColabRuntime,
+    select_attachable_kernel, ColabRuntime,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use state::{HistoryLogger, SessionState, SettingsStore, StateStore};
-use std::collections::HashMap;
+use state::{HistoryLogger, SessionState, SettingsStore, StateStore, DEFAULT_USER_ID};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use uuid::Uuid;
@@ -65,6 +71,14 @@ struct Cli {
     /// Force the legacy Colab Tunnel API (colab.research.google.com)
     #[arg(long, global = true)]
     no_public_api: bool,
+
+    /// Google account alias or email to operate as (overrides preferred_user / last_user)
+    #[arg(short = 'u', long = "user", env = "COLAB_USER", global = true)]
+    user: Option<String>,
+
+    /// Optional HTTP, HTTPS, SOCKS5, or SOCKS5h proxy URL
+    #[arg(long, env = "COLAB_PROXY", global = true)]
+    proxy: Option<String>,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -271,6 +285,108 @@ enum UpdateAction {
     },
 }
 
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+enum SecretAction {
+    /// Store an encrypted secret in the OS keyring for `os.environ` and `google.colab.userdata.get()`
+    Set {
+        key: String,
+        value: Option<String>,
+        /// Read the secret value from stdin (strips a single trailing CR/LF)
+        #[arg(long)]
+        stdin: bool,
+        /// Store in the global secret scope instead of the active account scope
+        #[arg(long)]
+        global: bool,
+    },
+    /// List configured secret keys and scopes (never prints secret values)
+    #[command(visible_alias = "ls")]
+    List {
+        /// List only global-scope secrets instead of merged effective secrets for the active account
+        #[arg(long)]
+        global: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect a secret's scope or print its raw value with --reveal
+    Get {
+        key: String,
+        /// Print the plaintext secret value to stdout
+        #[arg(long)]
+        reveal: bool,
+        /// Read strictly from the global secret scope (bypassing any per-account override)
+        #[arg(long)]
+        global: bool,
+    },
+    /// Remove a secret from the OS keyring and settings index
+    #[command(visible_aliases = ["delete", "unset"])]
+    Rm {
+        key: String,
+        /// Remove from the global secret scope instead of the active account scope
+        #[arg(long)]
+        global: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+enum AuthAction {
+    /// Show active account identity, resolution source, scopes, expiry, and quota project
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sign in with Google OAuth2 and save credentials to a profile slot in the OS keyring
+    Login {
+        /// Optional profile alias (e.g. 'work' or 'personal'); derived from email if omitted
+        #[arg(long)]
+        alias: Option<String>,
+        /// Pin this account as persistent `preferred_user` in settings.json
+        #[arg(long)]
+        prefer: bool,
+        /// Use copy-paste headless authorization instead of opening a local browser callback
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// List all configured Google accounts and active session counts
+    #[command(visible_alias = "ls")]
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Switch active `last_user` (or persistent `preferred_user` with --prefer) to an alias or email
+    Switch {
+        account: String,
+        /// Also pin as persistent `preferred_user`
+        #[arg(long)]
+        prefer: bool,
+    },
+    /// Set or clear persistent `preferred_user` in settings.json
+    Prefer {
+        account: Option<String>,
+        /// Clear `preferred_user` so resolution falls back to `last_user` / `default`
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Sign out an account (or --all accounts) from the OS keyring
+    Logout {
+        account: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Print a fresh OAuth2/ADC bearer access token to stdout
+    Token,
+    /// Run `google.colab.auth.authenticate_user()` inside a remote Colab VM
+    Vm {
+        #[arg(short = 's', long)]
+        session: Option<String>,
+    },
+    /// Manage OS-keyring secrets automatically injected into `os.environ` & `google.colab.userdata`
+    #[command(visible_aliases = ["secrets", "userdata", "env"])]
+    Secret {
+        #[command(subcommand)]
+        action: SecretAction,
+    },
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Create a new Colab session
@@ -281,12 +397,36 @@ enum Commands {
         #[command(flatten)]
         hardware: HardwareArgs,
     },
-    /// List all active sessions
-    Sessions,
+    /// Attach to an already-running remote Colab runtime (e.g. from browser) and bind its live kernel
+    Attach {
+        /// Remote runtime endpoint ID or unique prefix (auto-selects if exactly 1 untracked VM exists)
+        endpoint: Option<String>,
+        /// Local session alias to assign (auto-generated if omitted)
+        #[arg(short = 's', long)]
+        session: Option<String>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// List active sessions (reconciled against remote server for the active account)
+    Sessions {
+        /// Also display locally tracked sessions belonging to other configured accounts
+        #[arg(long)]
+        all_accounts: bool,
+    },
     /// Show session status
     Status {
         #[arg(short = 's', long)]
         session: Option<String>,
+        /// Display locally tracked sessions across all configured accounts
+        #[arg(long)]
+        all_accounts: bool,
+    },
+    /// List supported Colab accelerator variants and machine shapes (including G4 Blackwell)
+    Specs {
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
     },
     /// Remote Linux/CUDA coding scratchpad on Colab (/content/scratch/work <-> .colab/pad)
     Pad {
@@ -322,12 +462,15 @@ enum Commands {
         #[arg(short = 's', long)]
         session: Option<String>,
     },
-    /// Execute code or a notebook (.py / .ipynb / stdin) in a session
+    /// Execute code or a notebook (.py / .ipynb / -e / --code / stdin) in a session
     Exec {
         #[arg(short = 's', long)]
         session: Option<String>,
         #[arg(short = 'f', long)]
         file: Option<PathBuf>,
+        /// Inline Python snippet to execute directly in RAM without a file or stdin pipe
+        #[arg(short = 'e', long = "code", conflicts_with = "file")]
+        code: Option<String>,
         #[arg(long)]
         output_image: Option<PathBuf>,
         #[arg(long, default_value_t = 30.0, value_parser = parse_timeout_secs, allow_negative_numbers = true)]
@@ -487,15 +630,54 @@ enum Commands {
         session: Option<String>,
         #[arg(default_value = "/content/drive")]
         path: String,
+        /// Pass `force_remount=True` to `google.colab.drive.mount`
+        #[arg(long)]
+        force_remount: bool,
+        /// Per-step Drive mount timeout in seconds forwarded as `timeout_ms` (0 disables outer timeout and grants 1h in-kernel)
+        #[arg(long, default_value_t = 120.0, value_parser = parse_timeout_secs, allow_negative_numbers = true)]
+        timeout: f64,
     },
-    /// Authenticate with Google inside the remote VM
-    #[command(hide = true)]
+    /// Manage Google OAuth2 accounts, OS-keyring secrets (`userdata`), or authenticate inside a VM
     Auth {
         #[arg(short = 's', long)]
         session: Option<String>,
+        /// Emit machine-readable JSON output (for `status`)
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<AuthAction>,
+    },
+    /// Manage encrypted OS-keyring secrets (`google.colab.userdata` / `os.environ`)
+    #[command(visible_aliases = ["secrets", "userdata"])]
+    Secret {
+        /// Emit machine-readable JSON output (for `list`)
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        action: SecretAction,
+    },
+    /// Configure and verify a Google Cloud quota project for the Colab Public API
+    #[command(name = "init-gcp-project-for-public-api")]
+    InitGcpProjectForPublicApi {
+        /// Google Cloud project ID (falls back to COLAB_QUOTA_PROJECT or `gcloud config get-value project`)
+        #[arg(long)]
+        project: Option<String>,
+        /// Save project ID globally instead of scoping it to the active account
+        #[arg(long)]
+        global: bool,
+        /// Run `gcloud services enable colaboratory.googleapis.com --project <PROJECT>`
+        #[arg(long)]
+        enable_api: bool,
+        /// Print planned actions without writing settings or running gcloud
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Show account compute-unit usage rate and balance
-    Usage,
+    Usage {
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
     /// Print a browser URL that connects to an existing session
     Url {
         #[arg(short = 's', long)]
@@ -539,8 +721,14 @@ enum Commands {
         #[command(subcommand)]
         action: Option<UpdateAction>,
     },
-    /// Sign out by clearing local OAuth2 credentials
-    Logout,
+    /// Sign out by clearing local OAuth2 credentials for the active (or specified) account
+    Logout {
+        /// Optional account alias or email to sign out
+        account: Option<String>,
+        /// Sign out all configured accounts
+        #[arg(long)]
+        all: bool,
+    },
     /// Show the version of Colab CLI
     Version,
     /// Print the bundled README documentation
@@ -554,12 +742,19 @@ enum Commands {
         /// Target shell
         shell: clap_complete::Shell,
     },
-    /// [debug] Print active credentials' identity, scopes, and expiry
-    #[command(hide = true)]
-    Whoami,
-    /// [debug] Probe whether active credentials can access Public and Tunnel APIs
-    #[command(name = "test-public-api", hide = true)]
-    TestPublicApi,
+    /// Print active credentials' identity, resolution source, scopes, quota project, and expiry
+    Whoami {
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Probe whether active credentials can access Colab Public and Tunnel APIs
+    #[command(name = "test-public-api")]
+    TestPublicApi {
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -592,45 +787,76 @@ struct AppContext {
     config_override: Option<PathBuf>,
     auth_provider: AuthProvider,
     use_public_api_flag: Option<bool>,
+    active_account: ResolvedAccount,
 }
 
 impl AppContext {
     fn new(cli: &Cli, use_public_api_flag: Option<bool>) -> Result<Self> {
+        let mut http_builder = Client::builder().user_agent("colab-cli");
+        if let Some(raw_proxy) = cli
+            .proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            http_builder = http_builder.proxy(
+                reqwest::Proxy::all(raw_proxy)
+                    .with_context(|| format!("Invalid proxy URL '{raw_proxy}'"))?,
+            );
+        }
+        let settings_store = SettingsStore::new()?;
+        let active_account = resolve_active_account(&settings_store.load(), cli.user.as_deref())?;
         Ok(Self {
-            http: Client::builder().user_agent("colab-cli").build()?,
+            http: http_builder.build()?,
             store: StateStore::new(cli.config.as_deref())?,
-            settings_store: SettingsStore::new()?,
+            settings_store,
             history: HistoryLogger::new()?,
             oauth_cfg_path: cli.client_oauth_config.clone(),
             config_override: cli.config.clone(),
             auth_provider: cli.auth,
             use_public_api_flag,
+            active_account,
         })
     }
 
-    fn proxy_forward_flags(&self) -> ssh::ProxyForwardFlags {
+    fn proxy_forward_flags_for_session(&self, s: Option<&SessionState>) -> ssh::ProxyForwardFlags {
+        let multi_configured = self.settings_store.load().accounts.len() > 1;
+        let user = match s {
+            Some(st) => {
+                let owner = st.effective_account();
+                (multi_configured || owner != DEFAULT_USER_ID).then(|| owner.to_string())
+            }
+            None => (multi_configured || self.active_account.alias != DEFAULT_USER_ID)
+                .then(|| self.active_account.alias.clone()),
+        };
         ssh::ProxyForwardFlags {
             oauth_config_path: self.oauth_cfg_path.clone(),
             use_public_api: self.use_public_api_flag,
+            user,
         }
     }
 
     async fn client(&self) -> Result<ColabClient> {
-        let token = get_access_token(
+        self.client_for_account(&self.active_account.alias).await
+    }
+
+    async fn client_for_account(&self, account: &str) -> Result<ColabClient> {
+        let token = get_access_token_for_account(
             &self.http,
             self.oauth_cfg_path.as_deref(),
             self.auth_provider,
+            account,
             false,
+            Some(&self.settings_store),
         )
         .await?;
-        let use_pub = self
-            .use_public_api_flag
-            .unwrap_or_else(|| self.settings_store.load().use_public_api);
+        let settings = self.settings_store.load();
+        let use_pub = self.use_public_api_flag.unwrap_or(settings.use_public_api);
         Ok(ColabClient::new(
             self.http.clone(),
             token,
             use_pub,
-            auth::quota_project(self.auth_provider),
+            quota_project_for_account(self.auth_provider, Some(&settings), Some(account)),
         ))
     }
 
@@ -644,11 +870,16 @@ impl AppContext {
     async fn sync_sessions(
         &self,
     ) -> Result<(HashMap<String, SessionState>, Vec<client::ListedAssignment>)> {
+        let target_acc = self.active_account.alias.as_str();
         let initial_local = self.store.list();
         let client = self.client().await?;
         let assignments = client.list_assignments(Some(&self.settings_store)).await?;
 
-        if initial_local.is_empty() && self.store.list().is_empty() {
+        let has_any_for_account = |map: &HashMap<String, SessionState>| {
+            map.values()
+                .any(|s| s.effective_account().eq_ignore_ascii_case(target_acc))
+        };
+        if !has_any_for_account(&initial_local) && !has_any_for_account(&self.store.list()) {
             return Ok((HashMap::new(), assignments));
         }
 
@@ -666,7 +897,9 @@ impl AppContext {
             })
             .collect();
 
-        let (local, pruned_names) = self.store.reconcile_assignments(&remote_by_ep)?;
+        let (all_local, pruned_names) = self
+            .store
+            .reconcile_assignments_for_account(target_acc, &remote_by_ep)?;
         for name in &pruned_names {
             pad::clear_local_pad_bridge_info(name);
             self.history
@@ -679,7 +912,11 @@ impl AppContext {
                 pruned_names.len()
             );
         }
-        Ok((local, assignments))
+        let account_local = all_local
+            .into_iter()
+            .filter(|(_, s)| s.effective_account().eq_ignore_ascii_case(target_acc))
+            .collect();
+        Ok((account_local, assignments))
     }
 
     async fn resolve_session_name(&self, explicit: Option<&str>) -> Result<String> {
@@ -687,7 +924,13 @@ impl AppContext {
             state::validate_session_name(s)?;
             return Ok(s.to_string());
         }
-        let local = self.store.list();
+        let target_acc = self.active_account.alias.as_str();
+        let local: HashMap<String, SessionState> = self
+            .store
+            .list()
+            .into_iter()
+            .filter(|(_, st)| st.effective_account().eq_ignore_ascii_case(target_acc))
+            .collect();
         if local.is_empty() {
             eprintln!("[colab] Error: No active sessions found. Create one with 'colab new'.");
             std::process::exit(1);
@@ -719,7 +962,13 @@ impl AppContext {
             state::validate_session_name(s)?;
             return Ok(s.to_string());
         }
-        let local = self.store.list();
+        let target_acc = self.active_account.alias.as_str();
+        let local: HashMap<String, SessionState> = self
+            .store
+            .list()
+            .into_iter()
+            .filter(|(_, st)| st.effective_account().eq_ignore_ascii_case(target_acc))
+            .collect();
         if local.len() == 1 {
             if let Some((name, st)) = local.into_iter().next() {
                 let fresh = st
@@ -765,7 +1014,7 @@ impl AppContext {
                     "cmd",
                     self.auth_provider,
                     self.config_override.as_deref(),
-                    &self.proxy_forward_flags(),
+                    &self.proxy_forward_flags_for_session(Some(s)),
                 )?;
                 Ok(pad::PadTransport::Ssh {
                     session_name: s.name.clone(),
@@ -802,7 +1051,13 @@ impl AppContext {
     }
 
     async fn list_fresh_sessions(&self) -> Vec<SessionState> {
-        let local = self.store.list();
+        let target_acc = self.active_account.alias.as_str();
+        let local: HashMap<String, SessionState> = self
+            .store
+            .list()
+            .into_iter()
+            .filter(|(_, s)| s.effective_account().eq_ignore_ascii_case(target_acc))
+            .collect();
         if local.is_empty() {
             return Vec::new();
         }
@@ -837,7 +1092,7 @@ impl AppContext {
         let Some(prev) = self.store.get(name) else {
             return Ok(None);
         };
-        let client = self.client().await?;
+        let client = self.client_for_account(prev.effective_account()).await?;
         let assignments = client.list_assignments(Some(&self.settings_store)).await?;
         if let Some(found) = assignments.iter().find(|a| a.endpoint == prev.endpoint) {
             let refreshed = self.store.refresh_session_credentials(
@@ -952,6 +1207,8 @@ impl AppContext {
             },
         ) = client.assign(&targets, policy).await?;
 
+        let account_tag = (self.active_account.alias != DEFAULT_USER_ID)
+            .then(|| self.active_account.alias.clone());
         let s = SessionState {
             name: name.clone(),
             token: rpi.token.clone(),
@@ -965,6 +1222,7 @@ impl AppContext {
             session_id: None,
             last_execution: None,
             running: None,
+            account: account_tag,
         };
 
         self.store.add(&s)?;
@@ -974,6 +1232,7 @@ impl AppContext {
             "variant": s.variant,
             "accelerator": s.accelerator,
             "machine_shape": s.machine_shape,
+            "account": s.effective_account(),
         });
         if let Some(v) = via {
             ev["via"] = Value::String(v.to_string());
@@ -1001,12 +1260,356 @@ impl AppContext {
                 let _ = pad_rt.shutdown_kernel().await;
             }
         }
-        let client = self.client().await?;
+        let client = self.client_for_account(s.effective_account()).await?;
         client.unassign(&s.endpoint).await?;
         self.store.remove(name)?;
         pad::clear_local_pad_bridge_info(name);
         self.history
             .log_event(name, "session_terminated", json!({ "reason": reason }));
+        Ok(())
+    }
+
+    async fn execute_logout(&self, target_query: Option<&str>, all: bool) -> Result<()> {
+        if self.auth_provider == AuthProvider::Adc {
+            println!(
+                "[colab] Using --auth=adc. Run 'gcloud auth application-default revoke' to sign out."
+            );
+            return Ok(());
+        }
+        let settings = self.settings_store.load();
+        if all {
+            let mut targets: BTreeSet<String> = settings.accounts.keys().cloned().collect();
+            targets.insert(DEFAULT_USER_ID.to_string());
+            let mut removed_any = false;
+            for acc in &targets {
+                if clear_oauth_token_for_account(acc)? {
+                    removed_any = true;
+                }
+            }
+            let _ = self.settings_store.update(|st| {
+                st.public_api_supported = None;
+                st.tunnel_api_supported = None;
+                st.preferred_user = None;
+                st.last_user = None;
+                for meta in st.accounts.values_mut() {
+                    meta.public_api_supported = None;
+                    meta.tunnel_api_supported = None;
+                }
+                Ok(())
+            });
+            let active_count = self.store.clear_all_proxy_tokens().unwrap_or(0);
+            println!(
+                "{}",
+                if removed_any {
+                    "[colab] Logged out of all accounts."
+                } else {
+                    "[colab] Already logged out."
+                }
+            );
+            if active_count > 0 {
+                eprintln!(
+                    "[colab] Warning: {active_count} local session(s) may still be running remotely."
+                );
+            }
+            return Ok(());
+        }
+
+        let target_acc = match target_query {
+            Some(q) => resolve_account_identifier(&settings, q)?,
+            None => self.active_account.alias.clone(),
+        };
+        let removed = clear_oauth_token_for_account(&target_acc)?;
+        println!(
+            "{}",
+            if removed {
+                if target_acc == DEFAULT_USER_ID && settings.accounts.len() <= 1 {
+                    "[colab] Logged out.".to_string()
+                } else {
+                    format!("[colab] Logged out account '{target_acc}'.")
+                }
+            } else {
+                "[colab] Already logged out.".to_string()
+            }
+        );
+        let fallback_next = settings
+            .accounts
+            .keys()
+            .find(|k| *k != &target_acc && has_keyring_token_for_account(k))
+            .cloned()
+            .or_else(|| {
+                (target_acc != DEFAULT_USER_ID && has_keyring_token_for_account(DEFAULT_USER_ID))
+                    .then(|| DEFAULT_USER_ID.to_string())
+            });
+        let target_copy = target_acc.clone();
+        let _ = self.settings_store.update(|st| {
+            if target_copy == DEFAULT_USER_ID {
+                st.public_api_supported = None;
+                st.tunnel_api_supported = None;
+            }
+            if let Some(meta) = st.accounts.get_mut(&target_copy) {
+                meta.public_api_supported = None;
+                meta.tunnel_api_supported = None;
+            }
+            if st.preferred_user.as_deref() == Some(target_copy.as_str()) {
+                st.preferred_user = None;
+            }
+            if st.last_user.as_deref() == Some(target_copy.as_str()) {
+                st.last_user = fallback_next;
+            }
+            Ok(())
+        });
+
+        let active_count = self
+            .store
+            .clear_proxy_tokens_for_account(&target_acc)
+            .unwrap_or(0);
+        if active_count > 0 {
+            eprintln!(
+                "[colab] Warning: {active_count} local session(s) may still be running on account '{target_acc}'."
+            );
+        }
+        Ok(())
+    }
+
+    fn execute_secret_action(&self, action: SecretAction, top_json: bool) -> Result<()> {
+        match action {
+            SecretAction::Set {
+                key,
+                value,
+                stdin,
+                global,
+            } => {
+                state::validate_secret_key(&key)?;
+                let secret_val = match value {
+                    Some(v) => {
+                        anyhow::ensure!(!stdin, "Pass either `<VALUE>` or `--stdin`, not both.");
+                        v
+                    }
+                    None if stdin || !io::stdin().is_terminal() => {
+                        let mut buf = String::new();
+                        io::stdin().read_to_string(&mut buf)?;
+                        buf.trim_end_matches(['\r', '\n']).to_string()
+                    }
+                    None => {
+                        eprint!("Enter secret value for {key}: ");
+                        io::stderr().flush()?;
+                        let mut line = String::new();
+                        io::stdin().read_line(&mut line)?;
+                        line.trim_end_matches(['\r', '\n']).to_string()
+                    }
+                };
+                let scope = (!global).then_some(self.active_account.alias.as_str());
+                set_secret_value(&self.settings_store, scope, &key, &secret_val)?;
+                println!(
+                    "[colab] Stored secret '{key}' in OS keyring (scope: {}). Available via `os.environ[{key:?}]` and `google.colab.userdata.get({key:?})`.",
+                    match scope {
+                        Some(acc) => format!("user:{acc}"),
+                        None => "global".to_string(),
+                    }
+                );
+            }
+            SecretAction::List {
+                global,
+                json: sub_json,
+            } => {
+                let settings = self.settings_store.load();
+                let entries = if global {
+                    list_global_secrets(&settings)
+                } else {
+                    list_secrets_for_account(&settings, &self.active_account.alias)
+                };
+                if top_json || sub_json {
+                    println!("{}", serde_json::to_string_pretty(&entries)?);
+                } else if entries.is_empty() {
+                    if global {
+                        println!(
+                            "[colab] No global secrets configured. Add one with `colab secret set <KEY> --global`."
+                        );
+                    } else {
+                        println!(
+                            "[colab] No secrets configured for account '{}'. Add one with `colab secret set <KEY>`.",
+                            self.active_account.alias
+                        );
+                    }
+                } else {
+                    if global {
+                        println!("[colab] Global Secrets (shared fallback across all accounts):");
+                    } else {
+                        println!(
+                            "[colab] Effective Secrets for '{}' (auto-injected into exec/run/repl):",
+                            self.active_account.alias
+                        );
+                    }
+                    for e in &entries {
+                        let note = if e.overrides_global {
+                            " (overrides global)"
+                        } else {
+                            ""
+                        };
+                        let kr = if e.stored_in_keyring {
+                            "keyring:ok"
+                        } else {
+                            "keyring:missing"
+                        };
+                        println!("  {:24} | {:14} | {kr}{note}", e.key, e.scope);
+                    }
+                }
+            }
+            SecretAction::Get {
+                key,
+                reveal,
+                global,
+            } => {
+                state::validate_secret_key(&key)?;
+                let acc = self.active_account.alias.as_str();
+                let (scope, val_opt) = if global {
+                    ("global".to_string(), get_secret_from_keyring(None, &key))
+                } else if let Some(v) = get_secret_from_keyring(Some(acc), &key) {
+                    (format!("user:{acc}"), Some(v))
+                } else if let Some(v) = get_secret_from_keyring(None, &key) {
+                    ("global".to_string(), Some(v))
+                } else {
+                    ("none".to_string(), None)
+                };
+                let Some(val) = val_opt else {
+                    if global {
+                        anyhow::bail!("Secret '{key}' not found in global scope.");
+                    } else {
+                        anyhow::bail!(
+                            "Secret '{key}' not found in account '{acc}' or global scope."
+                        );
+                    }
+                };
+                if reveal {
+                    println!("{val}");
+                } else {
+                    println!(
+                        "{key}: <hidden, {} bytes, scope={scope}> (pass --reveal to print value)",
+                        val.len()
+                    );
+                }
+            }
+            SecretAction::Rm { key, global } => {
+                let scope = (!global).then_some(self.active_account.alias.as_str());
+                let removed = remove_secret_value(&self.settings_store, scope, &key)?;
+                if removed {
+                    println!(
+                        "[colab] Removed secret '{key}' from {} scope.",
+                        match scope {
+                            Some(acc) => format!("user:{acc}"),
+                            None => "global".to_string(),
+                        }
+                    );
+                } else {
+                    println!("[colab] Secret '{key}' was not present.");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn print_whoami_or_status(&self, want_json: bool) -> Result<()> {
+        let account = self.active_account.alias.as_str();
+        let token = get_access_token_for_account(
+            &self.http,
+            self.oauth_cfg_path.as_deref(),
+            self.auth_provider,
+            account,
+            true,
+            Some(&self.settings_store),
+        )
+        .await?;
+        let info = fetch_tokeninfo(&self.http, &token).await?;
+        let settings = self.settings_store.load();
+        let qp = quota_project_for_account(self.auth_provider, Some(&settings), Some(account));
+
+        if let Some(ref em) = info.email {
+            if self.auth_provider == AuthProvider::Oauth2 {
+                let em_copy = em.clone();
+                let acc_copy = account.to_string();
+                let _ = self.settings_store.update(|st| {
+                    if st.accounts.contains_key(&acc_copy) || acc_copy != DEFAULT_USER_ID {
+                        st.accounts.entry(acc_copy).or_default().email = Some(em_copy);
+                    }
+                    Ok(())
+                });
+            }
+        }
+
+        if want_json {
+            let doc = json!({
+                "account": account,
+                "resolution_source": self.active_account.source.as_str(),
+                "auth_provider": self.auth_provider.as_str(),
+                "email": info.email,
+                "audience": info.audience,
+                "expires_in_secs": info.expires_in_secs,
+                "quota_project": qp,
+                "preferred_user": settings.preferred_user,
+                "last_user": settings.last_user,
+                "scopes": info.scopes,
+            });
+            println!("{}", serde_json::to_string_pretty(&doc)?);
+            return Ok(());
+        }
+
+        let email = info
+            .email
+            .as_deref()
+            .unwrap_or("<unavailable: token has no userinfo.email scope>");
+        let aud = info.audience.as_deref().unwrap_or("<none>");
+        let exp_str = info
+            .expires_in_secs
+            .map(|secs| format!("{}m", secs / 60))
+            .unwrap_or_else(|| "<unknown>".to_string());
+
+        println!(
+            "Account:       {} (via {})",
+            account,
+            self.active_account.source.as_str()
+        );
+        println!("Auth provider: {}", self.auth_provider.as_str());
+        println!("Email:         {email}");
+        if let Some(proj) = qp {
+            println!("Quota project: {proj}");
+        }
+        println!("Audience:      {aud}");
+        println!("Expires in:    {exp_str}");
+        if info.scopes.is_empty() {
+            println!("Scopes:        <none>");
+        } else {
+            println!("Scopes:");
+            for sc in &info.scopes {
+                println!("  - {sc}");
+            }
+        }
+        Ok(())
+    }
+
+    async fn run_vm_auth(&self, session: Option<&str>) -> Result<()> {
+        let name = self.resolve_session_name(session).await?;
+        let s = self.require_fresh_session(&name).await?;
+        let code = "import os\nos.environ['USE_AUTH_EPHEM'] = '0'\nfrom google.colab import auth\nauth.authenticate_user()";
+        println!("[colab] Starting Google Auth flow on {name}...");
+        let mut rt = ColabRuntime::new(
+            self.http.clone(),
+            &s.url,
+            &s.token,
+            s.kernel_id.clone(),
+            s.session_id.clone(),
+        );
+        let mut hook = |out: &Value| render_output_item(out, None, false);
+        let auth_res = rt
+            .execute_code(code, true, Some(600.0), Some(&mut hook), None)
+            .await;
+        self.sync_runtime_kernel_state(&name, &rt)?;
+        let outputs = auth_res?;
+        self.history.log_event(
+            &name,
+            "automation_result",
+            json!({ "op": "auth", "outputs": outputs }),
+        );
+        exit_on_kernel_error(&outputs);
         Ok(())
     }
 }
@@ -1041,6 +1644,35 @@ fn parse_timeout_secs(raw: &str) -> std::result::Result<f64, String> {
         return Err("timeout is too large".into());
     }
     Ok(secs)
+}
+
+fn build_drivemount_plan(path: &str, force_remount: bool, timeout_secs: f64) -> (String, f64) {
+    let (timeout_ms, outer_ws_timeout_secs) = if timeout_secs <= 0.0 {
+        (3_600_000_u64, 0.0)
+    } else {
+        let ms = (timeout_secs * 1000.0)
+            .round()
+            .clamp(1.0, (u64::MAX / 2) as f64) as u64;
+        let scaled = (2.0 * timeout_secs + 60.0).max(600.0);
+        let ws = if std::time::Duration::try_from_secs_f64(scaled)
+            .ok()
+            .and_then(|d| std::time::Instant::now().checked_add(d))
+            .is_some()
+        {
+            scaled
+        } else {
+            timeout_secs
+        };
+        (ms, ws)
+    };
+    let code = if force_remount {
+        format!(
+            "from google.colab import drive\ndrive.mount({path:?}, force_remount=True, timeout_ms={timeout_ms})"
+        )
+    } else {
+        format!("from google.colab import drive\ndrive.mount({path:?}, timeout_ms={timeout_ms})")
+    };
+    (code, outer_ws_timeout_secs)
 }
 
 fn normalize_colab_host(raw: &str) -> std::result::Result<String, String> {
@@ -1207,6 +1839,62 @@ fn strips_only_leading_bom_markers() {
     assert_eq!(strip_bom(""), "");
 }
 
+fn build_silent_runtime_setup_py(
+    base_setup: &str,
+    stored_secrets: &BTreeMap<String, String>,
+    cli_envs: &[(String, String)],
+) -> String {
+    let mut merged = stored_secrets.clone();
+    for (k, v) in cli_envs {
+        merged.insert(k.clone(), v.clone());
+    }
+    if merged.is_empty() {
+        return base_setup.to_string();
+    }
+    let secrets_json = serde_json::to_string(&merged).expect("BTreeMap<String,String> serializes");
+    format!(
+        "{base_setup}\n\
+def _colab_cli_apply_secrets():\n\
+    import json, os, sys, types\n\
+    _vault = json.loads({py_json})\n\
+    for _k, _v in _vault.items():\n\
+        os.environ[_k] = _v\n\
+    try:\n\
+        from google.colab import userdata as _ud\n\
+    except Exception:\n\
+        _gc = sys.modules.get('google.colab')\n\
+        if _gc is None:\n\
+            _g = sys.modules.setdefault('google', types.ModuleType('google'))\n\
+            _gc = types.ModuleType('google.colab')\n\
+            setattr(_g, 'colab', _gc)\n\
+            sys.modules['google.colab'] = _gc\n\
+        _ud = types.ModuleType('google.colab.userdata')\n\
+        class SecretNotFoundError(Exception):\n\
+            pass\n\
+        class NotebookAccessError(Exception):\n\
+            pass\n\
+        _ud.SecretNotFoundError = SecretNotFoundError\n\
+        _ud.NotebookAccessError = NotebookAccessError\n\
+        setattr(_gc, 'userdata', _ud)\n\
+        sys.modules['google.colab.userdata'] = _ud\n\
+    _prev_get = getattr(_ud, '_colab_cli_orig_get', getattr(_ud, 'get', None))\n\
+    if not hasattr(_ud, '_colab_cli_orig_get') and _prev_get is not None:\n\
+        _ud._colab_cli_orig_get = _prev_get\n\
+    def _cli_userdata_get(key):\n\
+        if key in _vault:\n\
+            return _vault[key]\n\
+        if _prev_get is not None:\n\
+            return _prev_get(key)\n\
+        _err_cls = getattr(_ud, 'SecretNotFoundError', KeyError)\n\
+        raise _err_cls(f'Secret {{key!r}} does not exist.')\n\
+    _ud.get = _cli_userdata_get\n\
+_colab_cli_apply_secrets()\n\
+del _colab_cli_apply_secrets",
+        py_json = serde_json::to_string(&secrets_json).unwrap()
+    )
+}
+
+#[allow(dead_code)]
 fn build_env_prelude(envs: &[(String, String)]) -> String {
     if envs.is_empty() {
         return String::new();
@@ -1440,6 +2128,37 @@ fn should_run_background_update_hook(cmd: &Commands) -> bool {
         | Commands::Skill
         | Commands::Completions { .. }
         | Commands::Update { .. } => false,
+        Commands::Specs { json: true }
+        | Commands::Usage { json: true }
+        | Commands::Attach { json: true, .. }
+        | Commands::Whoami { json: true }
+        | Commands::TestPublicApi { json: true } => false,
+        Commands::Secret { json, action } => {
+            if *json {
+                return false;
+            }
+            !matches!(
+                action,
+                SecretAction::List { json: true, .. } | SecretAction::Get { .. }
+            )
+        }
+        Commands::Auth { json, action, .. } => {
+            if *json {
+                return false;
+            }
+            !matches!(
+                action,
+                Some(
+                    AuthAction::Status { json: true }
+                        | AuthAction::List { json: true }
+                        | AuthAction::Token
+                        | AuthAction::Secret {
+                            action: SecretAction::List { json: true, .. }
+                                | SecretAction::Get { .. }
+                        }
+                )
+            )
+        }
         Commands::Ssh {
             proxy_mode, cmd, ..
         } => !*proxy_mode && cmd.is_empty(),
@@ -1641,109 +2360,198 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
             }
         }
 
-        Commands::Logout => {
-            if ctx.auth_provider == AuthProvider::Adc {
-                println!(
-                   "[colab] Using --auth=adc. Run 'gcloud auth application-default revoke' to sign out."
-               );
-                return Ok(());
-            }
-            let removed = clear_oauth_token()?;
-            println!(
-                "{}",
-                if removed {
-                    "[colab] Logged out."
-                } else {
-                    "[colab] Already logged out."
-                }
-            );
-            let _ = ctx.settings_store.update(|settings| {
-                settings.public_api_supported = None;
-                settings.tunnel_api_supported = None;
-                Ok(())
-            });
+        Commands::Logout { account, all } => {
+            ctx.execute_logout(account.as_deref(), all).await?;
+        }
 
-            let active_count = ctx.store.clear_all_proxy_tokens().unwrap_or(0);
-            if active_count > 0 {
-                eprintln!(
-                    "[colab] Warning: {active_count} local session(s) may still be running on the previous account."
+        Commands::Whoami { json } => {
+            ctx.print_whoami_or_status(json).await?;
+        }
+
+        Commands::Secret { json, action } => {
+            ctx.execute_secret_action(action, json)?;
+        }
+
+        Commands::TestPublicApi { json } => {
+            let client = ctx.client().await?;
+            let (pub_ok, tun_ok) = client
+                .check_api_access_for_account(&ctx.settings_store, Some(&ctx.active_account.alias))
+                .await;
+            if json {
+                let doc = json!({
+                    "account": ctx.active_account.alias,
+                    "auth_provider": ctx.auth_provider.as_str(),
+                    "public_api": {
+                        "host": "colaboratory.googleapis.com",
+                        "ok": pub_ok,
+                    },
+                    "tunnel_api": {
+                        "host": "colab.research.google.com",
+                        "ok": tun_ok,
+                    },
+                });
+                println!("{}", serde_json::to_string_pretty(&doc)?);
+            } else {
+                println!(
+                    "Public API (colaboratory.googleapis.com): {}",
+                    if pub_ok { "OK" } else { "FAILED" }
+                );
+                println!(
+                    "Tunnel API (colab.research.google.com):   {}",
+                    if tun_ok { "OK" } else { "FAILED" }
                 );
             }
         }
 
-        Commands::Whoami => {
-            let token = get_access_token(
-                &ctx.http,
-                ctx.oauth_cfg_path.as_deref(),
-                ctx.auth_provider,
-                true,
-            )
-            .await?;
-            let info: Value = ctx
-                .http
-                .post("https://oauth2.googleapis.com/tokeninfo")
-                .form(&[("access_token", token.as_str())])
-                .send()
-                .await
-                .map_err(|e| e.without_url())?
-                .error_for_status()
-                .map_err(|e| e.without_url())
-                .context("tokeninfo lookup failed")?
-                .json()
-                .await
-                .map_err(|e| e.without_url())?;
+        Commands::InitGcpProjectForPublicApi {
+            project,
+            global,
+            enable_api,
+            dry_run,
+        } => {
+            let resolved_proj = match project
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .or_else(|| {
+                    std::env::var("COLAB_QUOTA_PROJECT")
+                        .ok()
+                        .or_else(|| std::env::var("GOOGLE_CLOUD_QUOTA_PROJECT").ok())
+                        .map(|p| p.trim().to_string())
+                        .filter(|p| !p.is_empty())
+                }) {
+                Some(p) => p,
+                None => {
+                    let out = Command::new("gcloud")
+                        .args(["config", "get-value", "project", "--quiet"])
+                        .output()
+                        .context(
+                            "Pass `--project <GCP_PROJECT_ID>` (or install `gcloud` with an active default project)",
+                        )?;
+                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    anyhow::ensure!(
+                        out.status.success() && !stdout.is_empty() && stdout != "(unset)",
+                        "No active GCP project found in gcloud config; pass `--project <GCP_PROJECT_ID>` explicitly."
+                    );
+                    stdout
+                }
+            };
+            anyhow::ensure!(
+                resolved_proj.len() <= 64
+                    && resolved_proj
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | ':' | '.')),
+                "Invalid GCP project ID '{resolved_proj}'"
+            );
 
-            let email = info["email"]
-                .as_str()
-                .unwrap_or("<unavailable: token has no userinfo.email scope>");
-            let aud = info["audience"]
-                .as_str()
-                .or_else(|| info["aud"].as_str())
-                .unwrap_or("<none>");
-            let exp_str = info["expires_in"]
-                .as_str()
-                .and_then(|s| s.parse::<i64>().ok())
-                .or_else(|| info["expires_in"].as_i64())
-                .map(|secs| format!("{}m", secs / 60))
-                .unwrap_or_else(|| "<unknown>".to_string());
+            let acc = ctx.active_account.alias.clone();
+            if dry_run {
+                println!(
+                    "[colab] Dry run: would configure quota_project='{resolved_proj}' ({}) and enable use_public_api.",
+                    if global {
+                        "global".to_string()
+                    } else {
+                        format!("account '{acc}'")
+                    }
+                );
+                println!(
+                    "[colab] GCP API enablement command: gcloud services enable colaboratory.googleapis.com --project {resolved_proj}"
+                );
+                return Ok(());
+            }
 
-            println!("Auth provider: {}", ctx.auth_provider.as_str());
-            println!("Email:         {email}");
-            println!("Audience:      {aud}");
-            println!("Expires in:    {exp_str}");
-            let mut scopes: Vec<&str> = info["scope"]
-                .as_str()
-                .unwrap_or("")
-                .split_whitespace()
-                .collect();
-            if scopes.is_empty() {
-                println!("Scopes:        <none>");
+            if enable_api {
+                println!(
+                    "[colab] Enabling colaboratory.googleapis.com on project '{resolved_proj}' via gcloud..."
+                );
+                let status = Command::new("gcloud")
+                    .args([
+                        "services",
+                        "enable",
+                        "colaboratory.googleapis.com",
+                        "--project",
+                        &resolved_proj,
+                    ])
+                    .status()
+                    .context("Failed executing `gcloud services enable`")?;
+                anyhow::ensure!(
+                    status.success(),
+                    "`gcloud services enable colaboratory.googleapis.com` exited with {status}"
+                );
+            }
+
+            ctx.settings_store.update(|st| {
+                st.use_public_api = true;
+                if global {
+                    st.quota_project = Some(resolved_proj.clone());
+                } else {
+                    st.accounts.entry(acc.clone()).or_default().quota_project =
+                        Some(resolved_proj.clone());
+                }
+                Ok(())
+            })?;
+
+            println!(
+                "[colab] Saved quota project '{resolved_proj}' ({}) and enabled Public API mode.",
+                if global {
+                    "global".to_string()
+                } else {
+                    format!("account '{acc}'")
+                }
+            );
+            if !enable_api {
+                println!(
+                    "  Tip: ensure the API is enabled with: gcloud services enable colaboratory.googleapis.com --project {resolved_proj}"
+                );
+            }
+            if let Ok(client) = ctx.client().await {
+                let (pub_ok, _) = client
+                    .check_api_access_for_account(&ctx.settings_store, Some(&acc))
+                    .await;
+                println!(
+                    "  Public API probe (colaboratory.googleapis.com): {}",
+                    if pub_ok {
+                        "OK"
+                    } else {
+                        "FAILED (verify `colaboratory.googleapis.com` is enabled and IAM role `serviceusage.services.use` is granted)"
+                    }
+                );
+            }
+        }
+
+        Commands::Specs { json: want_json } => {
+            let report = match ctx.client().await {
+                Ok(client) => client.get_runtime_specs(Some(&ctx.settings_store)).await,
+                Err(_) => client::RuntimeSpecsReport {
+                    source: "builtin_catalog".to_string(),
+                    specs: client::builtin_runtime_specs(),
+                },
+            };
+            if want_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                scopes.sort_unstable();
-                println!("Scopes:");
-                for sc in scopes {
-                    println!("  - {sc}");
+                println!(
+                    "[colab] Available Runtime Specifications (source: {}):",
+                    report.source
+                );
+                for sp in &report.specs {
+                    println!(
+                        "  {:7} | {:16} | Shapes: {}",
+                        sp.variant,
+                        hardware_label(&sp.accelerator),
+                        sp.shapes.join(", ")
+                    );
                 }
             }
         }
 
-        Commands::TestPublicApi => {
+        Commands::Usage { json: want_json } => {
             let client = ctx.client().await?;
-            let (pub_ok, tun_ok) = client.check_api_access(&ctx.settings_store).await;
-            println!(
-                "Public API (colaboratory.googleapis.com): {}",
-                if pub_ok { "OK" } else { "FAILED" }
-            );
-            println!(
-                "Tunnel API (colab.research.google.com):   {}",
-                if tun_ok { "OK" } else { "FAILED" }
-            );
-        }
-
-        Commands::Usage => {
-            let client = ctx.client().await?;
-            let ccu = client.get_ccu_info().await?;
-            println!("{}", format_consumption_status(&ccu));
+            let report = client.get_usage_report(Some(&ctx.settings_store)).await?;
+            if want_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", format_usage_report(&report));
+            }
         }
 
         Commands::New { session, hardware } => {
@@ -1757,6 +2565,174 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
             }
             ctx.create_session(name, &hardware, None).await?;
             println!("[colab] Session READY.");
+        }
+
+        Commands::Attach {
+            endpoint,
+            session,
+            json: want_json,
+        } => {
+            if let Some(ref sname) = session {
+                state::validate_session_name(sname)?;
+            }
+            let (local_acc, assignments) = ctx.sync_sessions().await?;
+            if assignments.is_empty() {
+                anyhow::bail!(
+                    "No active remote Colab runtimes found on account '{}'.",
+                    ctx.active_account.alias
+                );
+            }
+
+            let target = match endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(q) => match client::resolve_untracked_assignment_query(&assignments, q) {
+                    Ok(Some(found)) => found.clone(),
+                    Ok(None) => anyhow::bail!(
+                        "No active remote runtime matching '{q}' found on account '{}'.",
+                        ctx.active_account.alias
+                    ),
+                    Err(ambiguous) => anyhow::bail!(
+                        "Ambiguous runtime prefix '{q}'; matches: {}",
+                        ambiguous.join(", ")
+                    ),
+                },
+                None => {
+                    let untracked = client::filter_untracked_assignments(
+                        &assignments,
+                        local_acc.values().map(|s| s.endpoint.as_str()),
+                    );
+                    match untracked.len() {
+                        1 => untracked[0].clone(),
+                        0 if assignments.len() == 1 => assignments[0].clone(),
+                        0 => anyhow::bail!(
+                            "All {} active remote runtime(s) are already tracked locally. Pass an endpoint ID or prefix to re-bind.",
+                            assignments.len()
+                        ),
+                        _ => {
+                            let eps: Vec<&str> =
+                                untracked.iter().map(|a| a.endpoint.as_str()).collect();
+                            anyhow::bail!(
+                                "Multiple untracked remote runtimes active; specify one explicitly: {}",
+                                eps.join(", ")
+                            );
+                        }
+                    }
+                }
+            };
+
+            let all_local = ctx.store.list();
+            let chosen_name = match session {
+                Some(explicit) => {
+                    if let Some(existing) = all_local.get(&explicit) {
+                        if existing.endpoint != target.endpoint {
+                            anyhow::bail!(
+                                "Local session name '{explicit}' is already bound to endpoint '{}'. Choose another name with `-s`.",
+                                existing.endpoint
+                            );
+                        }
+                    }
+                    explicit
+                }
+                None => {
+                    if let Some((existing_name, _)) = all_local
+                        .iter()
+                        .find(|(_, st)| st.endpoint == target.endpoint)
+                    {
+                        existing_name.clone()
+                    } else {
+                        let tail: String = target
+                            .endpoint
+                            .chars()
+                            .rev()
+                            .filter(|c| c.is_ascii_alphanumeric())
+                            .take(6)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect();
+                        let base = if tail.is_empty() {
+                            format!("att-{}", &Uuid::new_v4().simple().to_string()[..6])
+                        } else {
+                            format!("att-{}", tail.to_ascii_lowercase())
+                        };
+                        if !all_local.contains_key(&base) {
+                            base
+                        } else {
+                            format!("{base}-{}", &Uuid::new_v4().simple().to_string()[..4])
+                        }
+                    }
+                }
+            };
+
+            let probe_rt = ColabRuntime::new(
+                ctx.http.clone(),
+                &target.runtime_proxy_info.url,
+                &target.runtime_proxy_info.token,
+                None,
+                None,
+            );
+            let discovered_kernels = probe_rt.list_kernels().await.unwrap_or_default();
+            let bound_kernel = select_attachable_kernel(&discovered_kernels).cloned();
+
+            let account_tag = (ctx.active_account.alias != DEFAULT_USER_ID)
+                .then(|| ctx.active_account.alias.clone());
+            let prev = all_local.get(&chosen_name);
+            let s = SessionState {
+                name: chosen_name.clone(),
+                token: target.runtime_proxy_info.token.clone(),
+                url: target.runtime_proxy_info.url.clone(),
+                endpoint: target.endpoint.clone(),
+                token_expires_at: Some(target.runtime_proxy_info.expires_at()),
+                variant: target.variant_name.clone(),
+                accelerator: target.accelerator.clone(),
+                machine_shape: target.machine_shape_name.clone(),
+                kernel_id: bound_kernel
+                    .as_ref()
+                    .map(|k| k.id.clone())
+                    .or_else(|| prev.and_then(|p| p.kernel_id.clone())),
+                session_id: prev.and_then(|p| p.session_id.clone()),
+                last_execution: prev.and_then(|p| p.last_execution.clone()),
+                running: None,
+                account: account_tag,
+            };
+
+            ctx.store.add(&s)?;
+            ctx.history.log_event(
+                &chosen_name,
+                "session_attached",
+                json!({
+                    "endpoint": s.endpoint,
+                    "accelerator": s.accelerator,
+                    "variant": s.variant,
+                    "machine_shape": s.machine_shape,
+                    "kernel_id": s.kernel_id,
+                    "account": s.effective_account(),
+                }),
+            );
+
+            if want_json {
+                let doc = json!({
+                    "session": s.name,
+                    "account": s.effective_account(),
+                    "endpoint": s.endpoint,
+                    "accelerator": s.accelerator,
+                    "variant": s.variant,
+                    "machine_shape": s.machine_shape,
+                    "kernel_id": s.kernel_id,
+                    "discovered_kernels": discovered_kernels.len(),
+                });
+                println!("{}", serde_json::to_string_pretty(&doc)?);
+            } else {
+                println!(
+                    "[colab] Attached session '{}' -> {} ({}, {}) | Kernel: {}",
+                    s.name,
+                    s.endpoint,
+                    hardware_label(&s.accelerator),
+                    shape_display_label(&s.machine_shape),
+                    s.kernel_id
+                        .as_deref()
+                        .unwrap_or("none (will allocate on next exec)")
+                );
+            }
         }
 
         Commands::Pad {
@@ -2122,50 +3098,85 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
             }
         }
 
-        Commands::Sessions => {
+        Commands::Sessions { all_accounts } => {
             let (local, assignments) = ctx.sync_sessions().await?;
-            if assignments.is_empty() {
+            let all_tracked = ctx.store.list();
+            let other_tracked: Vec<&SessionState> = if all_accounts {
+                let mut v: Vec<&SessionState> = all_tracked
+                    .values()
+                    .filter(|s| {
+                        !s.effective_account()
+                            .eq_ignore_ascii_case(&ctx.active_account.alias)
+                    })
+                    .collect();
+                v.sort_by(|a, b| a.name.cmp(&b.name));
+                v
+            } else {
+                Vec::new()
+            };
+
+            if assignments.is_empty() && other_tracked.is_empty() {
                 println!("[colab] No active sessions found on server.");
                 return Ok(());
             }
+            let multi_acc = ctx.settings_store.load().accounts.len() > 1 || all_accounts;
             let name_by_ep: HashMap<&str, &str> = local
                 .values()
                 .map(|s| (s.endpoint.as_str(), s.name.as_str()))
                 .collect();
             for a in assignments {
                 let name = name_by_ep.get(a.endpoint.as_str()).copied().unwrap_or("?");
-                println!(
-                    "{}",
-                    format_session_line(
-                        name,
-                        &a.endpoint,
-                        &a.accelerator,
-                        &a.variant_name,
-                        &a.machine_shape_name,
-                        None
-                    )
+                let line = format_session_line(
+                    name,
+                    &a.endpoint,
+                    &a.accelerator,
+                    &a.variant_name,
+                    &a.machine_shape_name,
+                    None,
                 );
+                if multi_acc {
+                    println!("{line} | Account: {}", ctx.active_account.alias);
+                } else {
+                    println!("{line}");
+                }
+            }
+            for s in other_tracked {
+                let line = format_session_line(
+                    &s.name,
+                    &s.endpoint,
+                    &s.accelerator,
+                    &s.variant,
+                    &s.machine_shape,
+                    Some("CACHED"),
+                );
+                println!("{line} | Account: {}", s.effective_account());
             }
         }
 
-        Commands::Status { session } => {
+        Commands::Status {
+            session,
+            all_accounts,
+        } => {
             let (local, _) = ctx.sync_sessions().await?;
+            let multi_acc = ctx.settings_store.load().accounts.len() > 1 || all_accounts;
             let print_one = |s: &SessionState| {
                 let st = match &s.running {
                     Some(r) => format!("BUSY ({r})"),
                     None => "IDLE".to_string(),
                 };
-                println!(
-                    "{}",
-                    format_session_line(
-                        &s.name,
-                        &s.endpoint,
-                        &s.accelerator,
-                        &s.variant,
-                        &s.machine_shape,
-                        Some(&st)
-                    )
+                let line = format_session_line(
+                    &s.name,
+                    &s.endpoint,
+                    &s.accelerator,
+                    &s.variant,
+                    &s.machine_shape,
+                    Some(&st),
                 );
+                if multi_acc {
+                    println!("{line} | Account: {}", s.effective_account());
+                } else {
+                    println!("{line}");
+                }
                 if let Some((f, cell, ts)) = &s.last_execution {
                     let cell_part = cell
                         .as_deref()
@@ -2182,11 +3193,22 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
                     eprintln!("[colab] Session '{target}' not found.");
                     std::process::exit(1);
                 }
-            } else if local.is_empty() {
-                println!("[colab] No active sessions.");
             } else {
-                for s in local.values() {
-                    print_one(s);
+                let combined: Vec<SessionState> = if all_accounts {
+                    let mut v: Vec<SessionState> = ctx.store.list().into_values().collect();
+                    v.sort_by(|a, b| a.name.cmp(&b.name));
+                    v
+                } else {
+                    let mut v: Vec<SessionState> = local.into_values().collect();
+                    v.sort_by(|a, b| a.name.cmp(&b.name));
+                    v
+                };
+                if combined.is_empty() {
+                    println!("[colab] No active sessions.");
+                } else {
+                    for s in &combined {
+                        print_one(s);
+                    }
                 }
             }
         }
@@ -2506,20 +3528,33 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
         Commands::Exec {
             session,
             file,
+            code,
             output_image,
             timeout,
             env,
         } => {
             let envs = parse_env_vars(&env);
-            let env_prelude = build_env_prelude(&envs);
             let name = ctx.resolve_session_name(session.as_deref()).await?;
             let s = ctx.require_fresh_session(&name).await?;
+            let stored_secrets = load_effective_secrets_for_account(
+                &ctx.settings_store.load(),
+                s.effective_account(),
+            );
+            let injected_keys: Vec<String> = {
+                let mut set: BTreeSet<String> = stored_secrets.keys().cloned().collect();
+                for (k, _) in &envs {
+                    set.insert(k.clone());
+                }
+                set.into_iter().collect()
+            };
 
             let mut notebook_json: Option<Value> = None;
             // (cell_index_in_nb, code_str, optional_id)
             let mut blocks: Vec<(Option<usize>, String, Option<String>)> = Vec::new();
 
-            if let Some(ref fpath) = file {
+            if let Some(inline_code) = code {
+                blocks.push((None, strip_bom(&inline_code).to_owned(), None));
+            } else if let Some(ref fpath) = file {
                 let is_nb = fpath.extension().and_then(|e| e.to_str()) == Some("ipynb");
                 if is_nb {
                     println!("[colab] Parsing notebook '{}'...", fpath.display());
@@ -2550,7 +3585,9 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
                 }
             } else {
                 if io::stdin().is_terminal() {
-                    eprintln!("[colab] Error: No input provided. Pipe code or provide -f <file>.");
+                    eprintln!(
+                        "[colab] Error: No input provided. Pass -e/--code <code>, -f <file>, or pipe code."
+                    );
                     std::process::exit(1);
                 }
                 let mut stdin_buf = String::new();
@@ -2573,6 +3610,8 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
             const EXEC_PREFLIGHT_PY: &str =
                 "import os, warnings; warnings.filterwarnings('ignore', message='To exit: use'); \
                 os.makedirs('/content', exist_ok=True); os.chdir('/content')";
+            let exec_setup_py =
+                build_silent_runtime_setup_py(EXEC_PREFLIGHT_PY, &stored_secrets, &envs);
 
             let label = file
                 .as_ref()
@@ -2588,7 +3627,7 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
             let mut final_exit = 0;
 
             for (step_idx, (nb_cell_idx, raw_code, cid)) in blocks.iter().enumerate() {
-                let full_code = format!("{env_prelude}{raw_code}");
+                let full_code = raw_code.clone();
                 let mut identifier = None;
                 if notebook_json.is_some() {
                     identifier = title_re
@@ -2619,7 +3658,7 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
                 })?;
 
                 let img_ref = output_image.as_deref();
-                let setup_py = (step_idx == 0).then_some(EXEC_PREFLIGHT_PY);
+                let setup_py = (step_idx == 0).then_some(exec_setup_py.as_str());
                 let mut cell_res = {
                     let mut hook = |out: &Value| render_output_item(out, img_ref, true);
                     tokio::select! {
@@ -2674,16 +3713,16 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
                     nb["cells"][*cidx]["outputs"] = Value::Array(outputs.clone());
                 }
 
-                ctx.history.log_event(
-                    &name,
-                    "execution",
-                    json!({
-                        "code": full_code,
-                        "outputs": outputs,
-                        "cell_index": if blocks.len() > 1 { Some(step_idx) } else { None },
-                        "cell_id": cid,
-                    }),
-                );
+                let mut exec_ev = json!({
+                    "code": full_code,
+                    "outputs": outputs,
+                    "cell_index": if blocks.len() > 1 { Some(step_idx) } else { None },
+                    "cell_id": cid,
+                });
+                if !injected_keys.is_empty() {
+                    exec_ev["injected_keys"] = json!(injected_keys);
+                }
+                ctx.history.log_event(&name, "execution", exec_ev);
 
                 let ec = exit_code_from_outputs(&outputs);
                 if ec != 0 {
@@ -2732,6 +3771,12 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
 
             const REPL_PREFLIGHT_PY: &str =
                 "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')";
+            let stored_secrets = load_effective_secrets_for_account(
+                &ctx.settings_store.load(),
+                s.effective_account(),
+            );
+            let repl_setup_py =
+                build_silent_runtime_setup_py(REPL_PREFLIGHT_PY, &stored_secrets, &[]);
 
             if !io::stdin().is_terminal() {
                 let mut piped = String::new();
@@ -2743,7 +3788,7 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
                 let mut piped_res = {
                     let mut hook = |out: &Value| render_output_item(out, img_ref, false);
                     rt.execute_code_with_setup(
-                        Some(REPL_PREFLIGHT_PY),
+                        Some(repl_setup_py.as_str()),
                         None,
                         &piped,
                         false,
@@ -2766,7 +3811,7 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
                             let mut hook = |out: &Value| render_output_item(out, img_ref, false);
                             piped_res = rt
                                 .execute_code_with_setup(
-                                    Some(REPL_PREFLIGHT_PY),
+                                    Some(repl_setup_py.as_str()),
                                     None,
                                     &piped,
                                     false,
@@ -2806,7 +3851,15 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
             }
 
             if let Err(e) = rt
-                .execute_code(REPL_PREFLIGHT_PY, false, Some(30.0), None, None)
+                .execute_code_with_setup(
+                    Some(repl_setup_py.as_str()),
+                    None,
+                    "",
+                    false,
+                    Some(30.0),
+                    None,
+                    None,
+                )
                 .await
             {
                 match ctx.recover_401_or_prune_terminal(&s, &e).await {
@@ -2819,7 +3872,15 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
                             fresh.session_id.clone(),
                         );
                         if let Err(e2) = rt
-                            .execute_code(REPL_PREFLIGHT_PY, false, Some(30.0), None, None)
+                            .execute_code_with_setup(
+                                Some(repl_setup_py.as_str()),
+                                None,
+                                "",
+                                false,
+                                Some(30.0),
+                                None,
+                                None,
+                            )
                             .await
                         {
                             if is_terminal_error(&e2) {
@@ -2983,13 +4044,29 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
             argv_vec.extend(forwarded);
             let argv_json = serde_json::to_string(&argv_vec)?;
 
+            let stored_secrets = load_effective_secrets_for_account(
+                &ctx.settings_store.load(),
+                s.effective_account(),
+            );
+            let run_setup_py = build_silent_runtime_setup_py(
+                "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')",
+                &stored_secrets,
+                &envs,
+            );
+            let injected_keys: Vec<String> = {
+                let mut set: BTreeSet<String> = stored_secrets.keys().cloned().collect();
+                for (k, _) in &envs {
+                    set.insert(k.clone());
+                }
+                set.into_iter().collect()
+            };
+
             let payload = format!(
                 "import sys, warnings\n\
                sys.argv = {argv_json}\n\
                __name__ = '__main__'\n\
                warnings.filterwarnings('ignore', message=\"To exit: use\")\n\
-               {}{stripped_body}",
-                build_env_prelude(&envs)
+               {stripped_body}"
             );
 
             let mut rt = ColabRuntime::new(ctx.http.clone(), &s.url, &s.token, None, None);
@@ -3019,7 +4096,7 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
                 let mut hook = |out: &Value| render_output_item(out, None, true);
                 let outputs = rt
                     .execute_code_with_setup(
-                        Some("import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')"),
+                        Some(run_setup_py.as_str()),
                         None,
                         &payload,
                         false,
@@ -3033,11 +4110,11 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
                 if exit_code != 0 {
                     cleanup_reason = "run_failed";
                 }
-                ctx.history.log_event(
-                    &name,
-                    "execution",
-                    json!({ "code": payload, "outputs": outputs, "via": "run" }),
-                );
+                let mut run_ev = json!({ "code": payload, "outputs": outputs, "via": "run" });
+                if !injected_keys.is_empty() {
+                    run_ev["injected_keys"] = json!(injected_keys);
+                }
+                ctx.history.log_event(&name, "execution", run_ev);
                 Ok(())
             }
             .await;
@@ -3153,11 +4230,16 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
             exit_on_kernel_error(&outputs);
         }
 
-        Commands::Drivemount { session, path } => {
+        Commands::Drivemount {
+            session,
+            path,
+            force_remount,
+            timeout,
+        } => {
             let name = ctx.resolve_session_name(session.as_deref()).await?;
             let s = ctx.require_fresh_session(&name).await?;
-            let client = ctx.client().await?;
-            let code = format!("from google.colab import drive\ndrive.mount({path:?})");
+            let client = ctx.client_for_account(s.effective_account()).await?;
+            let (code, ws_timeout) = build_drivemount_plan(&path, force_remount, timeout);
 
             println!("[colab] Mounting Google Drive to '{path}' on {name}...");
             ctx.store.update_session(&name, |entry| {
@@ -3167,7 +4249,14 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
             ctx.history.log_event(
                 &name,
                 "automation",
-                json!({ "op": "drivemount", "path": path, "code": code }),
+                json!({
+                    "op": "drivemount",
+                    "path": path,
+                    "force_remount": force_remount,
+                    "timeout_secs": timeout,
+                    "outer_ws_timeout_secs": ws_timeout,
+                    "code": code,
+                }),
             );
 
             let mut rt = ColabRuntime::new(
@@ -3182,7 +4271,7 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
                 .execute_code(
                     &code,
                     true,
-                    Some(600.0),
+                    Some(ws_timeout),
                     Some(&mut hook),
                     Some((&client, &s.endpoint)),
                 )
@@ -3204,30 +4293,229 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
             exit_on_kernel_error(&outputs);
         }
 
-        Commands::Auth { session } => {
-            let name = ctx.resolve_session_name(session.as_deref()).await?;
-            let s = ctx.require_fresh_session(&name).await?;
-            let code = "import os\nos.environ['USE_AUTH_EPHEM'] = '0'\nfrom google.colab import auth\nauth.authenticate_user()";
-            println!("[colab] Starting Google Auth flow on {name}...");
-            let mut rt = ColabRuntime::new(
-                ctx.http.clone(),
-                &s.url,
-                &s.token,
-                s.kernel_id.clone(),
-                s.session_id.clone(),
-            );
-            let mut hook = |out: &Value| render_output_item(out, None, false);
-            let auth_res = rt
-                .execute_code(code, true, Some(600.0), Some(&mut hook), None)
-                .await;
-            ctx.sync_runtime_kernel_state(&name, &rt)?;
-            let outputs = auth_res?;
-            ctx.history.log_event(
-                &name,
-                "automation_result",
-                json!({ "op": "auth", "outputs": outputs }),
-            );
-            exit_on_kernel_error(&outputs);
+        Commands::Auth {
+            session,
+            json: top_json,
+            action,
+        } => {
+            if action.is_none() && session.is_some() {
+                ctx.run_vm_auth(session.as_deref()).await?;
+                return Ok(());
+            }
+
+            match action.unwrap_or(AuthAction::Status { json: false }) {
+                AuthAction::Status { json: sub_json } => {
+                    ctx.print_whoami_or_status(top_json || sub_json).await?;
+                }
+                AuthAction::Vm {
+                    session: sub_session,
+                } => {
+                    let target_s = sub_session.or(session);
+                    ctx.run_vm_auth(target_s.as_deref()).await?;
+                }
+                AuthAction::Login {
+                    alias,
+                    prefer,
+                    no_browser,
+                } => {
+                    if ctx.auth_provider == AuthProvider::Adc {
+                        anyhow::bail!(
+                            "`colab auth login` manages OAuth2 accounts. For ADC, run `gcloud auth application-default login`."
+                        );
+                    }
+                    if no_browser {
+                        std::env::set_var("COLAB_NO_BROWSER", "1");
+                    }
+                    let (chosen_alias, info) = login_oauth_account(
+                        &ctx.http,
+                        ctx.oauth_cfg_path.as_deref(),
+                        alias.as_deref(),
+                        prefer,
+                        &ctx.settings_store,
+                    )
+                    .await?;
+                    println!(
+                        "[colab] Signed in as '{}' ({}){}.",
+                        chosen_alias,
+                        info.email.as_deref().unwrap_or("OAuth2 token stored"),
+                        if prefer {
+                            " [pinned as preferred_user]"
+                        } else {
+                            " [set as last_user]"
+                        }
+                    );
+                }
+                AuthAction::List { json: sub_json } => {
+                    let want_json = top_json || sub_json;
+                    let settings = ctx.settings_store.load();
+                    let tracked = ctx.store.list();
+                    let mut aliases: BTreeSet<String> = settings.accounts.keys().cloned().collect();
+                    if aliases.is_empty()
+                        || has_keyring_token_for_account(DEFAULT_USER_ID)
+                        || tracked
+                            .values()
+                            .any(|s| s.effective_account() == DEFAULT_USER_ID)
+                    {
+                        aliases.insert(DEFAULT_USER_ID.to_string());
+                    }
+
+                    let mut rows = Vec::new();
+                    for alias in aliases {
+                        let meta = settings.accounts.get(&alias);
+                        let has_tok = has_keyring_token_for_account(&alias);
+                        let active_vms = tracked
+                            .values()
+                            .filter(|s| s.effective_account().eq_ignore_ascii_case(&alias))
+                            .count();
+                        let is_active = ctx.active_account.alias == alias;
+                        let is_pref = settings.preferred_user.as_deref() == Some(alias.as_str());
+                        let is_last = settings.last_user.as_deref() == Some(alias.as_str());
+                        rows.push(json!({
+                            "alias": alias,
+                            "email": meta.and_then(|m| m.email.clone()),
+                            "active": is_active,
+                            "preferred": is_pref,
+                            "last_used": is_last,
+                            "keyring_token": has_tok,
+                            "quota_project": meta.and_then(|m| m.quota_project.clone()),
+                            "secret_count": meta.map(|m| m.secret_keys.len()).unwrap_or(0),
+                            "tracked_sessions": active_vms,
+                        }));
+                    }
+
+                    if want_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "active_account": ctx.active_account.alias,
+                                "resolution_source": ctx.active_account.source.as_str(),
+                                "preferred_user": settings.preferred_user,
+                                "last_user": settings.last_user,
+                                "accounts": rows,
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "[colab] Configured Accounts (active: '{}' via {}):",
+                            ctx.active_account.alias,
+                            ctx.active_account.source.as_str()
+                        );
+                        for r in &rows {
+                            let mark = if r["active"].as_bool() == Some(true) {
+                                "*"
+                            } else {
+                                " "
+                            };
+                            let alias = r["alias"].as_str().unwrap_or("");
+                            let email = r["email"].as_str().unwrap_or("<not recorded>");
+                            let mut tags = Vec::new();
+                            if r["preferred"].as_bool() == Some(true) {
+                                tags.push("preferred");
+                            }
+                            if r["last_used"].as_bool() == Some(true) {
+                                tags.push("last");
+                            }
+                            if r["keyring_token"].as_bool() == Some(true) {
+                                tags.push("logged-in");
+                            } else {
+                                tags.push("logged-out");
+                            }
+                            let vms = r["tracked_sessions"].as_u64().unwrap_or(0);
+                            println!(
+                                " {mark} {alias:14} | {email:30} | VMs: {vms} | [{}]",
+                                tags.join(", ")
+                            );
+                        }
+                    }
+                }
+                AuthAction::Switch { account, prefer } => {
+                    let settings = ctx.settings_store.load();
+                    let resolved = resolve_account_identifier(&settings, &account)?;
+                    if !settings.accounts.contains_key(&resolved)
+                        && !has_keyring_token_for_account(&resolved)
+                    {
+                        anyhow::bail!(
+                            "Account '{resolved}' is not logged in yet. Run `colab auth login --alias {resolved}` first."
+                        );
+                    }
+                    let res_copy = resolved.clone();
+                    ctx.settings_store.update(|st| {
+                        st.last_user = Some(res_copy.clone());
+                        if prefer {
+                            st.preferred_user = Some(res_copy);
+                        }
+                        Ok(())
+                    })?;
+                    if !prefer
+                        && settings
+                            .preferred_user
+                            .as_deref()
+                            .is_some_and(|p| p != resolved)
+                    {
+                        println!(
+                            "[colab] Updated last_user -> '{resolved}' (note: preferred_user '{}' still takes priority; pass `--prefer` or `colab auth prefer --clear` to override).",
+                            settings.preferred_user.as_deref().unwrap_or("")
+                        );
+                    } else {
+                        println!(
+                            "[colab] Switched active account -> '{resolved}'{}.",
+                            if prefer {
+                                " (pinned as preferred_user)"
+                            } else {
+                                ""
+                            }
+                        );
+                    }
+                }
+                AuthAction::Prefer { account, clear } => {
+                    if clear {
+                        ctx.settings_store.update(|st| {
+                            st.preferred_user = None;
+                            Ok(())
+                        })?;
+                        println!(
+                            "[colab] Cleared preferred_user (will follow last_user / default)."
+                        );
+                    } else if let Some(q) = account {
+                        let settings = ctx.settings_store.load();
+                        let resolved = resolve_account_identifier(&settings, &q)?;
+                        let res_copy = resolved.clone();
+                        ctx.settings_store.update(|st| {
+                            st.preferred_user = Some(res_copy.clone());
+                            st.last_user = Some(res_copy);
+                            Ok(())
+                        })?;
+                        println!("[colab] Pinned preferred_user -> '{resolved}'.");
+                    } else {
+                        let settings = ctx.settings_store.load();
+                        println!(
+                            "[colab] preferred_user: {} | last_user: {} | effective: '{}' (via {})",
+                            settings.preferred_user.as_deref().unwrap_or("<unset>"),
+                            settings.last_user.as_deref().unwrap_or("<unset>"),
+                            ctx.active_account.alias,
+                            ctx.active_account.source.as_str()
+                        );
+                    }
+                }
+                AuthAction::Logout { account, all } => {
+                    ctx.execute_logout(account.as_deref(), all).await?;
+                }
+                AuthAction::Token => {
+                    let tok = get_access_token_for_account(
+                        &ctx.http,
+                        ctx.oauth_cfg_path.as_deref(),
+                        ctx.auth_provider,
+                        &ctx.active_account.alias,
+                        false,
+                        Some(&ctx.settings_store),
+                    )
+                    .await?;
+                    println!("{tok}");
+                }
+                AuthAction::Secret { action } => {
+                    ctx.execute_secret_action(action, top_json)?;
+                }
+            }
         }
 
         Commands::Log {
@@ -3367,7 +4655,7 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
                     "cmd",
                     ctx.auth_provider,
                     ctx.config_override.as_deref(),
-                    &ctx.proxy_forward_flags(),
+                    &ctx.proxy_forward_flags_for_session(Some(&s)),
                 )?;
                 let code = ssh::spawn_remote_cmd_ssh(&proxy_cmd, identity.as_deref(), &cmd);
                 std::process::exit(code);
@@ -3417,7 +4705,11 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
             }
 
             // 3. Interactive SSH shell (`colab ssh`)
-            let (s, created) = if session.is_none() && ctx.store.list().is_empty() {
+            let has_account_sessions = ctx.store.list().values().any(|st| {
+                st.effective_account()
+                    .eq_ignore_ascii_case(&ctx.active_account.alias)
+            });
+            let (s, created) = if session.is_none() && !has_account_sessions {
                 let name = Uuid::new_v4().simple().to_string()[..6].to_string();
                 let created_s = ctx.create_session(name, &hardware, Some("ssh")).await?;
                 (created_s, true)
@@ -3451,7 +4743,7 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
                 "interactive",
                 ctx.auth_provider,
                 ctx.config_override.as_deref(),
-                &ctx.proxy_forward_flags(),
+                &ctx.proxy_forward_flags_for_session(Some(&s)),
             )?;
             let exit_code = ssh::spawn_interactive_ssh(&proxy_cmd, identity.as_deref());
 
@@ -3495,7 +4787,7 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
                 (picked, refreshed)
             };
 
-            let pad_kernel = match chosen.as_deref() {
+            let (chosen_session_obj, pad_kernel) = match chosen.as_deref() {
                 Some(sn) => {
                     let existing = refreshed.into_iter().find(|s| s.name == sn);
                     let resolved = match existing {
@@ -3507,17 +4799,19 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
                             .flatten()
                             .or_else(|| ctx.store.get(sn)),
                     };
-                    resolved.map(|s| {
+                    let pk = resolved.as_ref().map(|s| {
                         pad::PadKernelParams::for_scratchpad(
                             ctx.http.clone(),
                             &s.name,
                             &s.url,
                             &s.token,
                         )
-                    })
+                    });
+                    (resolved, pk)
                 }
-                None => None,
+                None => (None, None),
             };
+            let chat_proxy_flags = ctx.proxy_forward_flags_for_session(chosen_session_obj.as_ref());
             async {
                 let ka_session = chosen.clone();
                 let ka_kernel = pad_kernel.clone();
@@ -3538,7 +4832,7 @@ async fn run_async(cli: Cli, command: Commands, use_public_api: Option<bool>) ->
                         think,
                         web,
                         dev,
-                        proxy_flags: ctx.proxy_forward_flags(),
+                        proxy_flags: chat_proxy_flags,
                     },
                     chosen.as_deref(),
                     ctx.auth_provider,
@@ -3986,5 +5280,126 @@ mod flag_tests {
         assert!(!is_unauthorized_error(&anyhow::anyhow!(
             "HTTP 404: Runtime session lost"
         )));
+    }
+
+    #[test]
+    fn multi_account_auth_secrets_attach_specs_and_silent_setup_parse_cleanly() {
+        let _ = state::validate_user_alias("work").unwrap();
+        assert!(Cli::try_parse_from([
+            "colab",
+            "-u",
+            "work",
+            "--proxy",
+            "socks5h://127.0.0.1:1080",
+            "new",
+            "--gpu",
+            "G4"
+        ])
+        .is_ok());
+        assert!(
+            Cli::try_parse_from(["colab", "auth", "login", "--alias", "work", "--prefer"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["colab", "auth", "list", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["colab", "auth", "switch", "work"]).is_ok());
+        assert!(Cli::try_parse_from(["colab", "auth", "prefer", "--clear"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["colab", "auth", "secret", "set", "HF_TOKEN", "--stdin"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["colab", "auth", "userdata", "list", "--json"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["colab", "auth", "secrets", "get", "HF_TOKEN", "--reveal"])
+                .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["colab", "attach", "gpu-g4-s-1234", "-s", "browser-g4"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["colab", "specs", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["colab", "usage", "--json"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "colab",
+            "drivemount",
+            "--force-remount",
+            "--timeout",
+            "120"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "colab",
+            "init-gcp-project-for-public-api",
+            "--project",
+            "my-colab-proj",
+            "--dry-run"
+        ])
+        .is_ok());
+
+        let auth_tok_cmd = Cli::try_parse_from(["colab", "auth", "token"])
+            .unwrap()
+            .command
+            .unwrap();
+        assert!(!should_run_background_update_hook(&auth_tok_cmd));
+
+        let mut stored = BTreeMap::new();
+        stored.insert("HF_TOKEN".to_string(), "hf_stored_123".to_string());
+        stored.insert("SHARED_KEY".to_string(), "from_keyring".to_string());
+        let cli_envs = vec![("SHARED_KEY".to_string(), "from_cli_override".to_string())];
+        let setup = build_silent_runtime_setup_py("import os", &stored, &cli_envs);
+        assert!(setup.contains("google.colab.userdata"));
+        assert!(setup.contains("del _colab_cli_apply_secrets"));
+        assert!(setup.contains("from_cli_override"));
+        assert!(!setup.contains("from_keyring"));
+    }
+
+    #[test]
+    fn v060_top_level_secret_whoami_api_check_inline_exec_and_drivemount_plan_work() {
+        Cli::command().debug_assert();
+        assert!(Cli::try_parse_from(["colab", "exec", "-s", "dev", "-e", "print(42)"]).is_ok());
+        assert!(Cli::try_parse_from(["colab", "exec", "-s", "dev", "--code", "print(42)"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["colab", "exec", "-f", "a.py", "--code", "print(42)"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["colab", "secret", "set", "HF_TOKEN", "--stdin"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "colab", "secrets", "get", "HF_TOKEN", "--global", "--reveal"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["colab", "userdata", "list", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["colab", "secret", "list", "--global", "--json"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["colab", "auth", "secret", "list", "--global", "--json"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["colab", "whoami", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["colab", "test-public-api", "--json"]).is_ok());
+
+        for args in [
+            &["colab", "whoami", "--json"][..],
+            &["colab", "test-public-api", "--json"][..],
+            &["colab", "secret", "list", "--json"][..],
+            &["colab", "secret", "list", "--global", "--json"][..],
+            &["colab", "auth", "secret", "list", "--global", "--json"][..],
+            &["colab", "secret", "--json", "list"][..],
+            &["colab", "secrets", "get", "HF_TOKEN", "--reveal"][..],
+            &[
+                "colab", "secrets", "get", "HF_TOKEN", "--global", "--reveal",
+            ][..],
+        ] {
+            let cmd = Cli::try_parse_from(args).unwrap().command.unwrap();
+            assert!(
+                !should_run_background_update_hook(&cmd),
+                "expected background update hook suppressed for {args:?}"
+            );
+        }
+
+        let (code_default, ws_default) = build_drivemount_plan("/content/drive", false, 120.0);
+        assert!(code_default.contains("timeout_ms=120000"));
+        assert!(!code_default.contains("force_remount=True"));
+        assert_eq!(ws_default, 600.0);
+
+        let (code_long, ws_long) = build_drivemount_plan("/content/drive", true, 350.0);
+        assert!(code_long.contains("force_remount=True, timeout_ms=350000"));
+        assert_eq!(ws_long, 760.0);
+
+        let (code_zero, ws_zero) = build_drivemount_plan("/content/drive", false, 0.0);
+        assert!(code_zero.contains("timeout_ms=3600000"));
+        assert_eq!(ws_zero, 0.0);
     }
 }

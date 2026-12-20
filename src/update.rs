@@ -1,14 +1,15 @@
-use crate::state::{Settings, SettingsStore};
+use crate::state::{Settings, SettingsStore, UpdateNotice};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use futures_util::StreamExt;
-use reqwest::{Client, StatusCode, Url};
+use reqwest::{header, Client, StatusCode, Url};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration as StdDuration;
@@ -41,6 +42,8 @@ const UPDATE_USER_AGENT: &str = concat!(
 const MIN_BINARY_BYTES: u64 = 64 * 1024;
 const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CHECKSUM_BYTES: usize = 16 * 1024;
+const MAX_NOTICES_BYTES: usize = 64 * 1024;
+const MAX_UPDATE_REDIRECTS: usize = 6;
 const BG_CHECK_TIMEOUT_MS: u64 = 3_500;
 const BG_DOWNLOAD_TIMEOUT_SECS: u64 = 25;
 
@@ -593,31 +596,280 @@ fn ambient_github_token_for_url(url: &str) -> Option<String> {
         .filter(|t| !t.is_empty())
 }
 
-async fn github_get(http: &Client, url: &str, accept_json: bool) -> Result<reqwest::Response> {
-    validate_update_endpoint_url(url)?;
-    let build_req = |token: Option<&str>| {
-        let mut req = http.get(url).header("User-Agent", UPDATE_USER_AGENT);
-        if accept_json {
-            req = req
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28");
-        }
-        if let Some(tok) = token {
-            req = req.bearer_auth(tok);
-        }
-        req
-    };
+fn has_ambient_proxy_env() -> bool {
+    [
+        "COLAB_PROXY",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .into_iter()
+    .any(|k| {
+        std::env::var_os(k)
+            .as_deref()
+            .is_some_and(|v| !v.is_empty())
+    })
+}
 
-    if let Some(tok) = ambient_github_token_for_url(url) {
-        let resp = build_req(Some(&tok)).send().await?;
-        if !matches!(
-            resp.status(),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-        ) {
-            return Ok(resp);
+async fn build_pinned_hop_client(parsed: &Url) -> Result<Client> {
+    let raw_host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("Update URL '{}' is missing a valid host", parsed))?;
+    let clean_host = raw_host.trim_matches(['[', ']']);
+    let is_loopback = matches!(clean_host, "127.0.0.1" | "::1" | "localhost");
+
+    let mut builder = Client::builder()
+        .user_agent(UPDATE_USER_AGENT)
+        .connect_timeout(StdDuration::from_secs(10))
+        .timeout(StdDuration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none());
+
+    if let Ok(explicit_proxy) = std::env::var("COLAB_PROXY") {
+        let trimmed = explicit_proxy.trim();
+        if !trimmed.is_empty() && !is_loopback {
+            builder = builder.proxy(reqwest::Proxy::all(trimmed)?);
+            return Ok(builder.build()?);
         }
     }
-    Ok(build_req(None).send().await?)
+
+    if is_loopback {
+        builder = builder.no_proxy();
+    } else if !has_ambient_proxy_env() {
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean_host, port))
+            .await
+            .with_context(|| format!("DNS lookup failed for update host '{clean_host}'"))?
+            .collect();
+        if addrs.is_empty() {
+            bail!("DNS lookup returned no addresses for update host '{clean_host}'");
+        }
+        for addr in &addrs {
+            if crate::browse::is_blocked_ip(addr.ip()) {
+                bail!(
+                    "Update host '{clean_host}' resolved to blocked private/loopback IP '{}'",
+                    addr.ip()
+                );
+            }
+        }
+        if clean_host.parse::<std::net::IpAddr>().is_err() {
+            builder = builder.resolve_to_addrs(clean_host, &addrs);
+        }
+    }
+
+    Ok(builder.build()?)
+}
+
+async fn github_get(_http: &Client, url: &str, accept_json: bool) -> Result<reqwest::Response> {
+    let mut current_url = url.to_string();
+    for hop in 0..=MAX_UPDATE_REDIRECTS {
+        validate_update_endpoint_url(&current_url)?;
+        let parsed = Url::parse(&current_url)?;
+        let is_gh_api = parsed
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case(GH_API_HOST));
+        let hop_client = build_pinned_hop_client(&parsed).await?;
+
+        let build_req = |token: Option<&str>| {
+            let mut req = hop_client
+                .get(parsed.clone())
+                .header("User-Agent", UPDATE_USER_AGENT);
+            if accept_json && (is_gh_api || hop == 0) {
+                req = req.header("Accept", "application/vnd.github+json");
+                if is_gh_api {
+                    req = req.header("X-GitHub-Api-Version", "2022-11-28");
+                }
+            }
+            if let Some(tok) = token {
+                req = req.bearer_auth(tok);
+            }
+            req
+        };
+
+        let resp = if let Some(tok) = ambient_github_token_for_url(&current_url) {
+            let first = build_req(Some(&tok)).send().await?;
+            if matches!(
+                first.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ) {
+                build_req(None).send().await?
+            } else {
+                first
+            }
+        } else {
+            build_req(None).send().await?
+        };
+
+        if resp.status().is_redirection() {
+            if hop == MAX_UPDATE_REDIRECTS {
+                bail!(
+                    "Exceeded maximum HTTP redirects ({MAX_UPDATE_REDIRECTS}) while fetching '{url}'"
+                );
+            }
+            let loc = resp
+                .headers()
+                .get(header::LOCATION)
+                .ok_or_else(|| {
+                    anyhow!("HTTP redirect from '{current_url}' missing Location header")
+                })?
+                .to_str()
+                .context("HTTP redirect Location header contained invalid ASCII")?;
+            current_url = parsed
+                .join(loc)
+                .with_context(|| format!("Invalid redirect Location '{loc}' from '{current_url}'"))?
+                .to_string();
+            continue;
+        }
+
+        return Ok(resp);
+    }
+    bail!("Exceeded maximum HTTP redirects while fetching '{url}'")
+}
+
+pub fn sanitize_notice_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(512));
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    let _ = chars.next();
+                    for c in chars.by_ref() {
+                        if ('\x40'..='\x7e').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    let _ = chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            let _ = chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    let _ = chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if ch == '\n' || ch == '\t' {
+            out.push(' ');
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+        if out.len() >= 512 {
+            break;
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn notice_affects_version(affects: &str, current_version: &str) -> bool {
+    let spec = affects.trim();
+    if spec.is_empty() {
+        return false;
+    }
+    if spec == "*" || spec.eq_ignore_ascii_case("all") {
+        return true;
+    }
+    let Ok(cur) = SemVer::parse(current_version) else {
+        return normalize_version_str(spec) == normalize_version_str(current_version);
+    };
+    spec.split(',').all(|clause| {
+        let c = clause.trim();
+        if c.is_empty() {
+            return false;
+        }
+        let (op, ver_str) = if let Some(rest) = c.strip_prefix(">=") {
+            (">=", rest)
+        } else if let Some(rest) = c.strip_prefix("<=") {
+            ("<=", rest)
+        } else if let Some(rest) = c.strip_prefix("!=") {
+            ("!=", rest)
+        } else if let Some(rest) = c.strip_prefix("==") {
+            ("==", rest)
+        } else if let Some(rest) = c.strip_prefix('>') {
+            (">", rest)
+        } else if let Some(rest) = c.strip_prefix('<') {
+            ("<", rest)
+        } else if let Some(rest) = c.strip_prefix('=') {
+            ("==", rest)
+        } else {
+            ("==", c)
+        };
+        let Ok(bound) = SemVer::parse(ver_str) else {
+            return false;
+        };
+        match op {
+            ">=" => cur >= bound,
+            "<=" => cur <= bound,
+            ">" => cur > bound,
+            "<" => cur < bound,
+            "!=" => cur != bound,
+            _ => cur == bound,
+        }
+    })
+}
+
+async fn refresh_remote_notices(http: &Client, store: &SettingsStore) -> Vec<UpdateNotice> {
+    let notices_url = store.load().notices_url;
+    let trimmed = notices_url.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let Ok(resp) = github_get(http, trimmed, false).await else {
+        return store.load().update_notices;
+    };
+    if !resp.status().is_success() {
+        return store.load().update_notices;
+    }
+    let Ok(bytes) = resp.bytes().await else {
+        return store.load().update_notices;
+    };
+    if bytes.len() > MAX_NOTICES_BYTES {
+        return store.load().update_notices;
+    }
+    let Ok(parsed_val) = serde_json::from_slice::<Value>(&bytes) else {
+        return store.load().update_notices;
+    };
+    let arr_opt = parsed_val
+        .as_array()
+        .or_else(|| parsed_val.get("notices").and_then(|v| v.as_array()));
+    let Some(arr) = arr_opt else {
+        return store.load().update_notices;
+    };
+
+    let mut clean_notices = Vec::new();
+    for item in arr.iter().take(16) {
+        let affects = item
+            .get("affects")
+            .and_then(|v| v.as_str())
+            .map(sanitize_notice_text)
+            .unwrap_or_default();
+        let message = item
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(sanitize_notice_text)
+            .unwrap_or_default();
+        if !affects.is_empty() && !message.is_empty() {
+            clean_notices.push(UpdateNotice { affects, message });
+        }
+    }
+    let saved = clean_notices.clone();
+    let _ = store.update(|s| {
+        s.update_notices = saved;
+        Ok(())
+    });
+    clean_notices
 }
 
 pub async fn fetch_release_info(
@@ -1116,6 +1368,17 @@ pub async fn maybe_run_background_update(store: &SettingsStore) {
         s.latest_version = Some(release.version.clone());
         Ok(())
     });
+
+    if check_enabled {
+        let notices = refresh_remote_notices(&check_http, store).await;
+        if io::stderr().is_terminal() {
+            for n in &notices {
+                if notice_affects_version(&n.affects, CURRENT_VERSION) {
+                    eprintln!("[colab] Notice: {}", n.message);
+                }
+            }
+        }
+    }
 
     if !is_remote_newer(CURRENT_VERSION, &release.version) {
         return;
@@ -2043,5 +2306,37 @@ mod tests {
         assert!(is_check_due(&s, now + Duration::minutes(31)));
         s.last_check = Some(now);
         assert!(!is_check_due(&s, now + Duration::hours(5)));
+    }
+
+    #[tokio::test]
+    async fn redirect_hop_to_untrusted_host_fails_closed_and_notices_strip_ansi() {
+        assert_eq!(
+            sanitize_notice_text("Urgent \x1b[31msecurity\x1b[0m\x1b]0;pwned\x07\nupdate\tnow"),
+            "Urgent security update now"
+        );
+        assert!(notice_affects_version(">=0.5.0, <0.6.0", "0.5.9"));
+        assert!(!notice_affects_version(">=0.6.0", "0.5.9"));
+        assert!(notice_affects_version("*", "0.5.9"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = "HTTP/1.1 302 Found\r\nLocation: https://evil.example.test/colab.exe\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let http = Client::new();
+        let url = format!("{HTTP_PREFIX}{addr}/repos/demo/cli/releases/latest");
+        let err = fetch_release_info(&http, &url, None).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("Untrusted update host 'evil.example.test'"),
+            "unexpected redirect error: {msg}"
+        );
+        let _ = srv.await;
     }
 }

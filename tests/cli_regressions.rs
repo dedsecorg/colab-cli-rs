@@ -172,7 +172,10 @@ fn bare_invocation_prints_help_to_stdout_and_exits_zero_while_invalid_args_exit_
     assert!(
         stdout.contains("Usage: colab")
             && stdout.contains("Commands:")
-            && stdout.contains("Options:"),
+            && stdout.contains("Options:")
+            && stdout.contains("whoami")
+            && stdout.contains("test-public-api")
+            && stdout.contains("secret"),
         "unexpected bare stdout: {stdout}"
     );
 

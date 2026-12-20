@@ -48,6 +48,45 @@ jobs:
       - name: Run unit and CLI regression tests (${{ matrix.target }})
         run: cargo test --target ${{ matrix.target }} --locked
 
+      - name: Lint and test colab-coder-lab crates (${{ matrix.target }})
+        shell: pwsh
+        run: |
+          foreach ($manifest in @(
+            'colab-coder-lab/mcp-engine/Cargo.toml',
+            'colab-coder-lab/driver-rs/Cargo.toml'
+          )) {
+            if (Test-Path $manifest) {
+              if ('${{ matrix.arch }}' -eq 'x86_64') {
+                cargo fmt --manifest-path $manifest --all -- --check
+                if ($LASTEXITCODE -ne 0) { throw "rustfmt check failed for $manifest" }
+              }
+              cargo clippy --manifest-path $manifest --all-targets --target ${{ matrix.target }} --locked -- -D warnings
+              if ($LASTEXITCODE -ne 0) { throw "clippy failed for $manifest" }
+              cargo test --manifest-path $manifest --target ${{ matrix.target }} --locked
+              if ($LASTEXITCODE -ne 0) { throw "cargo test failed for $manifest" }
+            }
+          }
+
+      - name: Install cargo-audit (x86_64)
+        if: matrix.arch == 'x86_64'
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: Security audit Rust dependencies (x86_64)
+        if: matrix.arch == 'x86_64'
+        shell: pwsh
+        run: |
+          cargo audit
+          if ($LASTEXITCODE -ne 0) { throw 'cargo audit failed on root Cargo.lock' }
+          foreach ($lockfile in @(
+            'colab-coder-lab/mcp-engine/Cargo.lock',
+            'colab-coder-lab/driver-rs/Cargo.lock'
+          )) {
+            if (Test-Path $lockfile) {
+              cargo audit --file $lockfile
+              if ($LASTEXITCODE -ne 0) { throw "cargo audit failed on $lockfile" }
+            }
+          }
+
       - name: Validate WinGet manifests and packaging generator
         if: matrix.arch == 'x86_64'
         shell: pwsh

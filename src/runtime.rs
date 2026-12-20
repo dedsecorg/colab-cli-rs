@@ -40,6 +40,34 @@ fn shared_stdin_slot() -> &'static StdinJoinSlot {
     SLOT.get_or_init(|| tokio::sync::Mutex::new(None))
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct RemoteKernelInfo {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub execution_state: Option<String>,
+    #[serde(default)]
+    pub connections: Option<u64>,
+    #[serde(default)]
+    pub last_activity: Option<String>,
+}
+
+pub fn select_attachable_kernel(kernels: &[RemoteKernelInfo]) -> Option<&RemoteKernelInfo> {
+    kernels.iter().max_by(|a, b| {
+        let a_py = a.name.is_empty() || a.name.starts_with("python");
+        let b_py = b.name.is_empty() || b.name.starts_with("python");
+        a_py.cmp(&b_py)
+            .then_with(|| a.connections.unwrap_or(0).cmp(&b.connections.unwrap_or(0)))
+            .then_with(|| {
+                a.last_activity
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(b.last_activity.as_deref().unwrap_or(""))
+            })
+    })
+}
+
 pub struct ColabRuntime {
     http: Client,
     base_url: String,
@@ -106,6 +134,36 @@ impl ColabRuntime {
             }
         }
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Failed probing kernel status")))
+    }
+
+    /// Lists live Jupyter kernels on the remote runtime (`GET /api/kernels`).
+    pub async fn list_kernels(&self) -> Result<Vec<RemoteKernelInfo>> {
+        let list_url = self.kernel_api_url("")?;
+        let resp = tokio::time::timeout(
+            Duration::from_secs(10),
+            self.http
+                .get(list_url)
+                .header("X-Colab-Client-Agent", COLAB_CLIENT_AGENT)
+                .header("X-Colab-Runtime-Proxy-Token", &self.token)
+                .send(),
+        )
+        .await
+        .context("Timed out listing remote Jupyter kernels (10s)")?
+        .map_err(|e| anyhow::Error::from(e.without_url()))?;
+
+        if matches!(
+            resp.status(),
+            StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED
+        ) {
+            bail!("HTTP {}: Runtime session lost", resp.status().as_u16());
+        }
+        let kernels: Vec<RemoteKernelInfo> = resp
+            .error_for_status()
+            .map_err(|e| anyhow::anyhow!("GET /api/kernels failed: {}", e.without_url()))?
+            .json()
+            .await
+            .context("Malformed JSON array from GET /api/kernels")?;
+        Ok(kernels)
     }
 
     /// Allocates a fresh remote Jupyter kernel (`POST /api/kernels`).
@@ -2090,6 +2148,33 @@ mod tests {
             captured[1].contains(&format!("session_id={}", rt.session_id)),
             "upgraded WS must carry rotated rt.session_id"
         );
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn list_kernels_discovers_and_prefers_active_python_kernel() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"[{"id":"kid-ir","name":"ir","connections":2,"last_activity":"2026-12-19T11:00:00Z"},{"id":"kid-py-old","name":"python3","connections":0,"last_activity":"2026-12-19T10:00:00Z"},{"id":"kid-py-live","name":"python3","execution_state":"idle","connections":1,"last_activity":"2026-12-19T11:50:00Z"}]"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let http = Client::builder().no_proxy().build().unwrap();
+        let rt = ColabRuntime::new(http, &format!("http://{addr}"), "proxy-tok", None, None);
+        let kernels = rt.list_kernels().await.unwrap();
+        assert_eq!(kernels.len(), 3);
+        let best = select_attachable_kernel(&kernels).unwrap();
+        assert_eq!(best.id, "kid-py-live");
         let _ = srv.await;
     }
 }

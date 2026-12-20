@@ -615,6 +615,7 @@ fn quote_win_cmd_arg(arg: &str) -> String {
 pub struct ProxyForwardFlags {
     pub oauth_config_path: Option<String>,
     pub use_public_api: Option<bool>,
+    pub user: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -658,6 +659,16 @@ pub fn build_proxy_command_line_ext(
     if auth_provider != AuthProvider::Oauth2 {
         argv.push("--auth".to_string());
         argv.push(auth_provider.as_str().to_string());
+    }
+    if let Some(ref user_alias) = extra.user {
+        let clean_user = user_alias.trim();
+        if !clean_user.is_empty() {
+            if clean_user.chars().any(|c| c.is_control()) {
+                anyhow::bail!("User account alias contains control characters.");
+            }
+            argv.push("--user".to_string());
+            argv.push(clean_user.to_string());
+        }
     }
     if let Some(ref oauth_cfg) = extra.oauth_config_path {
         if oauth_cfg.chars().any(|c| c.is_control()) {
@@ -1006,6 +1017,7 @@ mod tests {
             session_id: None,
             last_execution: None,
             running: None,
+            account: None,
         };
         let ws = build_ssh_ws_url(&s, "interactive").unwrap();
         assert!(ws.starts_with("wss://example.colab.test:8443/prefix/colab/ssh?"));

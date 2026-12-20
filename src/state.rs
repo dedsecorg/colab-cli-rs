@@ -1,13 +1,237 @@
 use anyhow::{bail, Context, Result};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+
+pub const DEFAULT_USER_ID: &str = "default";
+const DPAPI_TOKEN_PREFIX: &str = "dpapi:v1:";
+#[cfg(windows)]
+const DPAPI_TOKEN_ENTROPY: &[u8] = b"colab-cli:session-proxy-token:v1";
+
+pub fn validate_user_alias(raw: &str) -> Result<String> {
+    let clean = raw.trim().to_ascii_lowercase();
+    let first_ok = clean
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric());
+    if clean.is_empty()
+        || clean.len() > 64
+        || !first_ok
+        || clean.ends_with('.')
+        || clean.contains("..")
+        || matches!(clean.as_str(), "all" | "*")
+        || !clean
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        bail!(
+            "Invalid user alias {raw:?}: use 1..=64 ASCII letters, digits, '.', '-', or '_' (starting with a letter/digit, not 'all')."
+        );
+    }
+    Ok(clean)
+}
+
+pub fn validate_secret_key(raw: &str) -> Result<&str> {
+    let first_ok = raw
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    if raw.is_empty()
+        || raw.len() > 128
+        || raw != raw.trim()
+        || !first_ok
+        || !raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        bail!(
+            "Invalid secret key {raw:?}: use 1..=128 ASCII letters, digits, '_', '-', or '.' starting with a letter or '_'."
+        );
+    }
+    Ok(raw)
+}
+
+#[cfg(windows)]
+fn dpapi_protect(plaintext: &[u8]) -> Option<Vec<u8>> {
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const DataBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut core::ffi::c_void,
+            p_prompt_struct: *mut core::ffi::c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    let mut in_copy = plaintext.to_vec();
+    let mut ent_copy = DPAPI_TOKEN_ENTROPY.to_vec();
+    let in_blob = DataBlob {
+        cb_data: in_copy.len() as u32,
+        pb_data: in_copy.as_mut_ptr(),
+    };
+    let ent_blob = DataBlob {
+        cb_data: ent_copy.len() as u32,
+        pb_data: ent_copy.as_mut_ptr(),
+    };
+    let mut out_blob = DataBlob {
+        cb_data: 0,
+        pb_data: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptProtectData(
+            &in_blob,
+            std::ptr::null(),
+            &ent_blob,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pb_data.is_null() {
+        return None;
+    }
+    let out =
+        unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) }.to_vec();
+    unsafe {
+        LocalFree(out_blob.pb_data as *mut core::ffi::c_void);
+    }
+    Some(out)
+}
+
+#[cfg(windows)]
+fn dpapi_unprotect(sealed: &[u8]) -> Option<Vec<u8>> {
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptUnprotectData(
+            p_data_in: *const DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut core::ffi::c_void,
+            p_prompt_struct: *mut core::ffi::c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    let mut in_copy = sealed.to_vec();
+    let mut ent_copy = DPAPI_TOKEN_ENTROPY.to_vec();
+    let in_blob = DataBlob {
+        cb_data: in_copy.len() as u32,
+        pb_data: in_copy.as_mut_ptr(),
+    };
+    let ent_blob = DataBlob {
+        cb_data: ent_copy.len() as u32,
+        pb_data: ent_copy.as_mut_ptr(),
+    };
+    let mut out_blob = DataBlob {
+        cb_data: 0,
+        pb_data: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            std::ptr::null_mut(),
+            &ent_blob,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let out = if out_blob.pb_data.is_null() || out_blob.cb_data == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) }.to_vec()
+    };
+    if !out_blob.pb_data.is_null() {
+        unsafe {
+            LocalFree(out_blob.pb_data as *mut core::ffi::c_void);
+        }
+    }
+    Some(out)
+}
+
+pub fn seal_session_token(plain: &str) -> String {
+    if plain.is_empty() || plain.starts_with(DPAPI_TOKEN_PREFIX) {
+        return plain.to_string();
+    }
+    #[cfg(windows)]
+    if let Some(sealed) = dpapi_protect(plain.as_bytes()) {
+        return format!("{DPAPI_TOKEN_PREFIX}{}", URL_SAFE_NO_PAD.encode(sealed));
+    }
+    plain.to_string()
+}
+
+pub fn unseal_session_token(stored: &str) -> String {
+    if stored.is_empty() {
+        return String::new();
+    }
+    if let Some(b64) = stored.strip_prefix(DPAPI_TOKEN_PREFIX) {
+        #[cfg(windows)]
+        {
+            return URL_SAFE_NO_PAD
+                .decode(b64)
+                .ok()
+                .and_then(|raw| dpapi_unprotect(&raw))
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .unwrap_or_default();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = b64;
+            return String::new();
+        }
+    }
+    stored.to_string()
+}
+
+fn serialize_session_token<S: Serializer>(
+    token: &str,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_str(&seal_session_token(token))
+}
+
+fn deserialize_session_token<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<String, D::Error> {
+    let raw = String::deserialize(deserializer)?;
+    Ok(unseal_session_token(&raw))
+}
 
 pub fn validate_session_name(raw: &str) -> Result<&str> {
     if raw.is_empty()
@@ -59,6 +283,10 @@ pub fn validate_session_name(raw: &str) -> Result<&str> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionState {
     pub name: String,
+    #[serde(
+        serialize_with = "serialize_session_token",
+        deserialize_with = "deserialize_session_token"
+    )]
     pub token: String,
     pub url: String,
     pub endpoint: String,
@@ -78,6 +306,18 @@ pub struct SessionState {
     pub last_execution: Option<(String, Option<String>, String)>,
     #[serde(default)]
     pub running: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+}
+
+impl SessionState {
+    pub fn effective_account(&self) -> &str {
+        self.account
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_USER_ID)
+    }
 }
 
 fn default_variant() -> String {
@@ -99,6 +339,22 @@ pub struct UpdateNotice {
 pub const DEFAULT_GITHUB_UPDATE_URL: &str =
     "https://api.github.com/repos/dedsecorg/colab-cli-rs/releases/latest";
 const LEGACY_PYPI_UPDATE_URL: &str = "https://pypi.org/pypi/google-colab-cli/json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_api_supported: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_api_supported: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_login_at: Option<DateTime<Utc>>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
@@ -124,6 +380,16 @@ pub struct Settings {
     pub public_api_supported: Option<bool>,
     #[serde(default)]
     pub tunnel_api_supported: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_project: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub accounts: BTreeMap<String, AccountMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub global_secret_keys: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_thinking: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -163,6 +429,50 @@ impl Settings {
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(LEGACY_PYPI_UPDATE_URL) {
             self.update_url = DEFAULT_GITHUB_UPDATE_URL.to_string();
         }
+        self.preferred_user = self
+            .preferred_user
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        self.last_user = self
+            .last_user
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        self.quota_project = self
+            .quota_project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        self.global_secret_keys.retain(|k| !k.trim().is_empty());
+        self.global_secret_keys.sort();
+        self.global_secret_keys.dedup();
+
+        let mut normalized_accounts = BTreeMap::new();
+        for (k, mut meta) in std::mem::take(&mut self.accounts) {
+            let alias = k.trim().to_ascii_lowercase();
+            if alias.is_empty() {
+                continue;
+            }
+            meta.email = meta
+                .email
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            meta.quota_project = meta
+                .quota_project
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            meta.secret_keys.retain(|sk| !sk.trim().is_empty());
+            meta.secret_keys.sort();
+            meta.secret_keys.dedup();
+            normalized_accounts.insert(alias, meta);
+        }
+        self.accounts = normalized_accounts;
     }
 }
 
@@ -180,6 +490,11 @@ impl Default for Settings {
             use_public_api: false,
             public_api_supported: None,
             tunnel_api_supported: None,
+            preferred_user: None,
+            last_user: None,
+            quota_project: None,
+            accounts: BTreeMap::new(),
+            global_secret_keys: Vec::new(),
             chat_thinking: None,
             chat_web: None,
             pad_autowarm: None,
@@ -507,6 +822,23 @@ impl StateStore {
         Ok(count)
     }
 
+    pub fn clear_proxy_tokens_for_account(&self, account: &str) -> Result<usize> {
+        let target = account.trim();
+        let mut count = 0usize;
+        self.inner.update_locked(|raw| {
+            let mut map: HashMap<String, SessionState> = self.inner.parse_or_backup_corrupt(raw);
+            for entry in map.values_mut() {
+                if entry.effective_account().eq_ignore_ascii_case(target) {
+                    entry.token.clear();
+                    entry.token_expires_at = None;
+                    count += 1;
+                }
+            }
+            Ok(serde_json::to_string_pretty(&map)?)
+        })?;
+        Ok(count)
+    }
+
     pub fn remove_by_endpoint(&self, endpoint: &str) -> Result<usize> {
         let mut removed = 0usize;
         self.inner.update_locked(|raw| {
@@ -537,6 +869,7 @@ impl StateStore {
         });
     }
 
+    #[allow(dead_code)]
     pub fn reconcile_assignments(
         &self,
         remote_by_endpoint: &HashMap<&str, (String, String, DateTime<Utc>)>,
@@ -547,6 +880,45 @@ impl StateStore {
             let mut map: HashMap<String, SessionState> = self.inner.parse_or_backup_corrupt(raw);
             let names: Vec<String> = map.keys().cloned().collect();
             for name in names {
+                let keep = map
+                    .get(&name)
+                    .and_then(|s| remote_by_endpoint.get(s.endpoint.as_str()))
+                    .cloned();
+                if let Some((token, url, expires_at)) = keep {
+                    if let Some(entry) = map.get_mut(&name) {
+                        entry.token = token;
+                        entry.url = url;
+                        entry.token_expires_at = Some(expires_at);
+                    }
+                } else {
+                    map.remove(&name);
+                    pruned.push(name);
+                }
+            }
+            snapshot = map.clone();
+            Ok(serde_json::to_string_pretty(&map)?)
+        })?;
+        Ok((snapshot, pruned))
+    }
+
+    pub fn reconcile_assignments_for_account(
+        &self,
+        account: &str,
+        remote_by_endpoint: &HashMap<&str, (String, String, DateTime<Utc>)>,
+    ) -> Result<(HashMap<String, SessionState>, Vec<String>)> {
+        let target_acc = account.trim();
+        let mut snapshot = HashMap::new();
+        let mut pruned = Vec::new();
+        self.inner.update_locked(|raw| {
+            let mut map: HashMap<String, SessionState> = self.inner.parse_or_backup_corrupt(raw);
+            let names: Vec<String> = map.keys().cloned().collect();
+            for name in names {
+                let belongs = map
+                    .get(&name)
+                    .is_some_and(|s| s.effective_account().eq_ignore_ascii_case(target_acc));
+                if !belongs {
+                    continue;
+                }
                 let keep = map
                     .get(&name)
                     .and_then(|s| remote_by_endpoint.get(s.endpoint.as_str()))
@@ -873,6 +1245,7 @@ mod tests {
                 session_id: Some("sid-1".to_string()),
                 last_execution: None,
                 running: Some("exec".to_string()),
+                account: None,
             })
             .unwrap();
         state_store
@@ -889,6 +1262,7 @@ mod tests {
                 session_id: None,
                 last_execution: None,
                 running: None,
+                account: None,
             })
             .unwrap();
 
@@ -993,5 +1367,77 @@ mod tests {
             bom_store.get("bom-vm").unwrap().kernel_id.as_deref(),
             Some("kid-bom")
         );
+        #[cfg(windows)]
+        {
+            let on_disk = fs::read_to_string(&bom_sessions).unwrap();
+            assert!(
+                on_disk.contains(DPAPI_TOKEN_PREFIX),
+                "migrated plaintext sessions.json must seal proxy tokens with DPAPI on write"
+            );
+            assert!(
+                !on_disk.contains("\"token\": \"tok\""),
+                "plaintext proxy token must not remain on disk after write"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_account_reconciliation_isolates_concurrent_accounts_and_validates_identifiers() {
+        assert_eq!(validate_user_alias("Work_01").unwrap(), "work_01");
+        assert!(validate_user_alias("all").is_err());
+        assert!(validate_user_alias("../evil").is_err());
+        assert_eq!(validate_secret_key("HF_TOKEN").unwrap(), "HF_TOKEN");
+        assert_eq!(validate_secret_key("api.key-1").unwrap(), "api.key-1");
+        assert!(validate_secret_key("1BAD").is_err());
+        assert!(validate_secret_key("BAD=VAL").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("sessions.json");
+        let store = StateStore::new(Some(&state_path)).unwrap();
+        let exp = Utc::now() + chrono::Duration::hours(1);
+
+        store
+            .add(&SessionState {
+                name: "vm-default".to_string(),
+                token: "tok-def".to_string(),
+                url: "https://def.colab.dev".to_string(),
+                endpoint: "ep-def".to_string(),
+                token_expires_at: Some(exp),
+                variant: "GPU".to_string(),
+                accelerator: "L4".to_string(),
+                machine_shape: "STANDARD".to_string(),
+                kernel_id: None,
+                session_id: None,
+                last_execution: None,
+                running: None,
+                account: None,
+            })
+            .unwrap();
+        store
+            .add(&SessionState {
+                name: "vm-work".to_string(),
+                token: "tok-work".to_string(),
+                url: "https://work.colab.dev".to_string(),
+                endpoint: "ep-work".to_string(),
+                token_expires_at: Some(exp),
+                variant: "GPU".to_string(),
+                accelerator: "G4".to_string(),
+                machine_shape: "STANDARD".to_string(),
+                kernel_id: None,
+                session_id: None,
+                last_execution: None,
+                running: None,
+                account: Some("work".to_string()),
+            })
+            .unwrap();
+
+        // Reconciling 'work' with empty remote assignments prunes ONLY 'vm-work', keeping 'vm-default' alive.
+        let empty_remote = HashMap::new();
+        let (remaining, pruned) = store
+            .reconcile_assignments_for_account("work", &empty_remote)
+            .unwrap();
+        assert_eq!(pruned, vec!["vm-work".to_string()]);
+        assert!(remaining.contains_key("vm-default"));
+        assert_eq!(remaining.get("vm-default").unwrap().token, "tok-def");
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "colab-cli"
-version = "0.5.9"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Native Windows Google Colab CLI in Rust"
@@ -28,7 +28,7 @@ futures-util = "0.3"
 keyring = { version = "3.6", features = ["windows-native"] }
 open = "5.3"
 regex = "1.11"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart", "stream", "socks"] }
 rustyline = "14.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

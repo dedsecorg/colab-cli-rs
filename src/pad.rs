@@ -3376,7 +3376,7 @@ pub fn build_pad_init_shell_cmd(template: PadTemplate, name_opt: Option<&str>) -
         PadTemplate::Cuda => {
             "mkdir -p src && \
              if [ ! -f src/kernel.cu ]; then printf '#include <stdio.h>\\n#include <cuda_runtime.h>\\n\\n__global__ void hello_gpu(void) {\\n    if (threadIdx.x == 0) printf(\"GPU kernel thread 0 ready\\\\n\");\\n}\\n\\nint main(void) {\\n    hello_gpu<<<1, 32>>>();\\n    cudaDeviceSynchronize();\\n    return 0;\\n}\\n' > src/kernel.cu; fi && \
-             if [ ! -f Makefile ]; then printf 'NVCC ?= nvcc\\n\\nall: kernel\\nkernel: src/kernel.cu\\n\\t$(NVCC) -O3 -o kernel src/kernel.cu\\n' > Makefile; fi"
+             if [ ! -f Makefile ]; then printf 'NVCC ?= nvcc\\nNVCCFLAGS ?= -O3 -arch=native\\n\\nall: kernel\\nkernel: src/kernel.cu\\n\\t$(NVCC) $(NVCCFLAGS) -o kernel src/kernel.cu\\n' > Makefile; fi"
         }
         PadTemplate::Node => {
             "if [ ! -f package.json ]; then npm init -y >/dev/null; fi && \
@@ -5112,6 +5112,7 @@ mod tests {
 
         let cuda_init = build_pad_init_shell_cmd(PadTemplate::Cuda, Some("ktest")).unwrap();
         assert!(cuda_init.contains("kernel.cu"));
+        assert!(cuda_init.contains("-arch=native"));
 
         let warm = build_autowarm_shell_cmd();
         assert!(warm.contains("nohup flock -n /content/scratch/.toolchains/.lock nice -n 15"));

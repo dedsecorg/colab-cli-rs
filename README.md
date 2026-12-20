@@ -30,28 +30,33 @@ If you are running `colab.exe` directly from a download folder, use `.\colab.exe
 
 ```powershell
 colab version
-colab whoami
+colab auth status
+colab specs
 colab new --gpu T4 -s dev
 'import torch; print(torch.cuda.get_device_name(0))' | colab exec -s dev
 colab stop -s dev
 ```
 
-`whoami` opens Google sign-in on first use. GPU/TPU availability and quota depend on your account. Omit `--gpu T4` to request a CPU runtime. Use `colab sessions` to list active assignments, `colab status -s dev` to inspect hardware and kernel state, `colab usage` to check compute units, and `colab stop --all` to release all active runtimes.
+`colab auth status` (or `colab auth login`) opens Google sign-in on first use. GPU/TPU availability and quota depend on your account. Omit `--gpu T4` to request a CPU runtime. Use `colab specs` to list supported accelerators and shapes, `colab attach` to bind an already-running browser VM, `colab sessions` to list active assignments, `colab status -s dev` to inspect hardware and kernel state, `colab usage` (`--json`) to check compute units and subscription tier, and `colab stop --all` to release all active runtimes.
 
-## Hardware selection and fallback order
+## Hardware selection, runtime specs & attaching
 
 ```powershell
-colab new --gpu 'A100,L4,T4' --retries 0 -s dev
+colab specs
+colab new --gpu 'A100,G4,L4,T4' --retries 0 -s dev
 colab new --tpu 'v6e1,v5e1' --wait 120 -s tpu-dev
+colab attach -s browser-gpu
 ```
 
-`new` (alias `start`), `run`, and `ssh` accept an ordered accelerator fallback chain (`T4`, `L4`, `G4`, `A100`, `H100` for `--gpu`; `v5e1`, `v6e1` for `--tpu`), plus `--high-mem` on CPU, T4, and A100. Use `--retries 0` for a single attempt per target or `--wait <SECONDS>` to keep polling transient capacity errors within a time budget. See the [runtime allocation guide](docs/allocator.md) for retry semantics and HTTP status handling.
+`new` (alias `start`), `run`, and `ssh` accept an ordered accelerator fallback chain (`T4`, `L4`, `G4` Blackwell, `A100`, `H100` for `--gpu`; `v5e1`, `v6e1` for `--tpu`), plus `--high-mem` on CPU, T4, and A100. Run `colab specs` (`--json`) to inspect available accelerator variants and shapes (`STANDARD`, `HIGH_RAM`) via the Public API (`v1beta/runtimespecs`) or built-in catalog. Use `--retries 0` for a single attempt per target or `--wait <SECONDS>` to keep polling transient capacity errors within a time budget. See the [runtime allocation guide](docs/allocator.md) for retry semantics and HTTP status handling.
 
 ## Work with a runtime
 
-- **Single-WebSocket Python & notebook execution (`colab exec`).** Run `colab exec -s dev -f analysis.ipynb`, `colab exec -s dev -f script.py`, or pipe Python via stdin. Kernel state persists across invocations. Preflight probing and code execution share a single `TCP_NODELAY` WebSocket stream with rotated UUIDv4 `session_id` handshakes to avoid stale-connection stalls, propagate CPython `SystemExit` codes accurately, and intercept PNG/JPEG plots (`--output-image plot.png` or inline Kitty terminal graphics).
+- **Attach to live browser runtimes (`colab attach`).** Run `colab attach` (auto-selects when one untracked remote VM is active) or `colab attach <endpoint-or-prefix> -s dev` (`--json`) to adopt an already-running Colab VM. `attach` queries `GET /api/kernels` and binds directly to the active Python kernel so `colab exec` and `colab repl` share live in-memory imports and variables with your open browser notebook.
+- **Single-WebSocket Python & notebook execution (`colab exec`).** Run `colab exec -s dev -f analysis.ipynb`, `colab exec -s dev -f script.py`, `colab exec -s dev -e "import torch; print(torch.cuda.is_available())"` (`--code`), or pipe Python via stdin. Kernel state persists across invocations. Preflight probing and code execution share a single `TCP_NODELAY` WebSocket stream with rotated UUIDv4 `session_id` handshakes to avoid stale-connection stalls, propagate CPython `SystemExit` codes accurately, and intercept PNG/JPEG plots (`--output-image plot.png` or inline Kitty terminal graphics).
+- **OS-keyring secrets & `google.colab.userdata` (`colab secret` / `colab auth secret`).** Store per-account or `--global` secrets in Windows Credential Manager (`colab secret set HF_TOKEN --stdin`) and read them via `os.environ["HF_TOKEN"]` or `google.colab.userdata.get("HF_TOKEN")` inside `exec`, `run`, and `repl`. Secrets and `--env KEY=VALUE` overrides are injected in a silent non-history setup frame so secret values never leak into `history/*.jsonl` or `<notebook>_output.ipynb`.
 - **Interactive REPL & ephemeral jobs (`colab repl`, `colab run`).** Use `colab repl -s dev` for an interactive remote prompt, or `colab run --gpu T4 train.py --epochs 5` to allocate a fresh VM, forward script arguments and exit status (with CLI diagnostics isolated on `stderr` and script output on `stdout`), and tear down the VM automatically unless `--keep` is passed.
-- **Remote files, packages & Drive (`ls`, `upload`, `download`, `edit`, `rm`, `install`, `drivemount`).** `upload` streams large payloads in `4 MiB` chunks (up to `512 MiB`). `edit` opens a remote file in your local Windows editor (`%EDITOR%` or `notepad.exe`) and syncs changes back on save. `install` prefers `uv pip install --system` with automatic `pip` fallback. `colab url -s dev --open` attaches the Colab browser UI to an existing CLI session.
+- **Remote files, packages & Drive (`ls`, `upload`, `download`, `edit`, `rm`, `install`, `drivemount`).** `upload` streams large payloads in `4 MiB` chunks (up to `512 MiB`). `edit` opens a remote file in your local Windows editor (`%EDITOR%` or `notepad.exe`) and syncs changes back on save. `install` prefers `uv pip install --system` with automatic `pip` fallback, and `drivemount` forwards `--timeout <SECS>` (`120`s default) as in-kernel `timeout_ms` while scaling the outer WebSocket timeout automatically (`--force-remount` supported). `colab url -s dev --open` attaches the Colab browser UI to an existing CLI session.
 - **Structured execution history (`colab log`).** Export session transcripts as Jupyter notebooks (`colab log -s dev -o history.ipynb`), Markdown (`.md`), plain text (`.txt`), or JSON Lines (`.jsonl`). Omit `-s` with `-o` to export recorded history across all sessions.
 
 ![FP16 matrix multiplication throughput measured on a Colab Tesla T4](docs/t4_benchmark.png)
@@ -67,7 +72,7 @@ Host colab-t4
     ProxyCommand "C:/Users/<YOU>/.local/bin/colab.exe" ssh --proxy-mode -s cursor-gpu --gpu T4
 ```
 
-Connect to `colab-t4` and open `/content`. The proxy allocates a T4 runtime automatically if `cursor-gpu` is not running, refreshes expired proxy tokens transparently, and cleans up child tunnel processes on disconnect. Add `--rm` to release the Colab VM automatically when the SSH session closes.
+Connect to `colab-t4` and open `/content`. The proxy allocates a T4 runtime automatically if `cursor-gpu` is not running, refreshes expired proxy tokens transparently, forwards the owning `--user <alias>` automatically in multi-account setups (or add `-u <alias>` explicitly in `ProxyCommand`), and cleans up child tunnel processes on disconnect. Add `--rm` to release the Colab VM automatically when the SSH session closes.
 
 ## Interactive and one-shot LLM chat (`colab chat`)
 
@@ -133,7 +138,7 @@ colab pad add crate:rayon binstall:ripgrep
 colab pad run --win --pull cargo build --release
 ```
 
-- **Dual-architecture Windows cross-compilation (`--win --pull`):** Automatically targets your host Windows architecture (`x86_64-pc-windows-gnu` on `x64`, `aarch64-pc-windows-gnu` on `ARM64`) via `zig-cc-win` / `zig-cxx-win` (override anytime with `COLAB_PAD_WIN_ARCH=x64|arm64`) and pulls clean sources plus `.exe` and `.dll` (`cdylib` / `-shared`) artifacts back to `.colab/pad/`.
+- **Dual-architecture Windows cross-compilation (`--win --pull`):** Automatically targets your host Windows architecture (`x86_64-pc-windows-gnu` on `x64`, `aarch64-pc-windows-gnu` on `ARM64`) via `zig-cc-win` / `zig-cxx-win` (override anytime with `COLAB_PAD_WIN_ARCH=x64|arm64`) and pulls clean sources plus `.exe` and `.dll` (`cdylib` / `-shared`) artifacts back to `.colab/pad/`. CUDA projects (`colab pad init cuda`) default to `NVCCFLAGS ?= -O3 -arch=native` for native `G4` Blackwell (`sm_120`), `T4`, `L4`, `A100`, and `H100` compilation.
 - **Adaptive scratchpad transport (`COLAB_PAD_TRANSPORT`):** Defaults to `auto` (reusing a live loopback SSH mux bridge when available, or executing directly over the persistent Jupyter kernel transport with TTL-cached embedded controller verification). Force a transport via `COLAB_PAD_TRANSPORT=bridge|kernel|ssh`.
 - **Local Windows execution & stream controls (`/win`, `/emoji`, `/hops`):**
   - `/win [status|on|off|run|pull|push|timeout]` (`--save`, `COLAB_WIN_EXEC=0|1`): Opt-in local execution inside `.colab/pad` (default: `off` until enabled via `/win on` or `COLAB_WIN_EXEC=1`), with bidirectional sync and a 5-minute Colab runtime keepalive (`COLAB_KEEPALIVE=0` to disable).
@@ -161,7 +166,7 @@ Inside `colab chat`, use `/dev [status|on|off]` (`--save` or `$env:COLAB_DEV='1'
 # Check or install the latest verified GitHub Release in place
 colab update --check
 colab update
-colab update --target v0.5.7 --force
+colab update --target v0.6.0 --force
 
 # Inspect status or enable persistent background auto-updates (~/.config/colab-cli/settings.json)
 colab update status --json
@@ -189,16 +194,45 @@ if (!(Test-Path $prof)) { New-Item -ItemType File -Path $prof -Force | Out-Null 
 Add-Content -Encoding utf8 -Path $prof -Value "`nif (Get-Command colab -ErrorAction SilentlyContinue) { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(`$false); colab completions powershell | Out-String | Invoke-Expression }"
 ```
 
-## Authentication, environment variables & agent docs
+## Multi-account authentication, keyring secrets & environment variables
 
-- **Browser OAuth2 (default):** Uses a local PKCE loopback callback and stores tokens in Windows Credential Manager (bounded `2560`-byte payloads with cross-process refresh locking). Set `$env:COLAB_NO_BROWSER = '1'` for headless copy-paste sign-in, or pass `-c path\to\client_secret.json` for a custom desktop OAuth client.
-- **Application Default Credentials (`--auth=adc`):** Reads authorized-user credentials from `GOOGLE_APPLICATION_CREDENTIALS` or `%APPDATA%\gcloud\application_default_credentials.json`.
-- **Tunnel vs. Public API:** Uses the Colab Tunnel API by default. Pass `--public-api` (with `COLAB_QUOTA_PROJECT` if applicable) for `colaboratory.googleapis.com`, or `--no-public-api` to force the Tunnel API.
+Manage multiple Google accounts concurrently with isolated Windows Credential Manager slots and Windows DPAPI-sealed (`CryptProtectData`) session proxy tokens while keeping zero-config single-user workflows intact:
+
+```powershell
+# Sign in additional Google accounts and switch or pin a default profile
+colab auth login --alias work --prefer
+colab auth login --alias personal
+colab auth list
+colab auth status --json
+colab auth switch personal
+colab auth prefer --clear
+
+# Operate across accounts concurrently without switching defaults
+colab -u work new --gpu G4 -s work-g4
+colab -u personal new --gpu T4 -s hobby-t4
+colab sessions --all-accounts
+colab status --all-accounts
+
+# Store encrypted secrets for os.environ and google.colab.userdata.get()
+$env:HF_TOKEN | colab secret set HF_TOKEN --stdin
+colab secret set WANDB_API_KEY --global
+colab userdata list --json
+colab secret list --global --json
+colab secret get HF_TOKEN --reveal
+colab secret rm HF_TOKEN
+```
+
+- **Tiered account resolution & session ownership (`colab auth`, `colab whoami [--json]`, `-u/--user`):** Resolves the active account in deterministic order: `-u/--user` (`COLAB_USER` / `COLAB_ACCOUNT`) > `preferred_user` (`colab auth prefer`) > `last_user` (`colab auth switch`) > single configured account > legacy `default` (`oauth_token` slot). Every session records its owning account so `sessions`, `status`, `stop`, `drivemount`, token refresh, and SSH `ProxyCommand` never cross-prune or mix credentials across concurrent accounts. Use `colab whoami [--json]` (or `colab auth status [--json]`) to inspect active credentials, `colab test-public-api [--json]` to probe Public vs. Tunnel API reachability, `colab auth token` to print a bearer token cleanly to `stdout`, `colab auth logout [<account>] [--all]` (or `colab logout`) to sign out, and `colab auth vm -s <session>` to run `google.colab.auth.authenticate_user()` inside a remote VM.
+- **OS-keyring secrets & `userdata` (`colab secret` or `colab auth secret`, aliases `secrets`, `userdata`):** Secrets live exclusively in Windows Credential Manager (`secret:<alias>:<KEY>` or `secret:*:<KEY>` with `--global`); `settings.json` records only key names. During `exec`, `run`, and `repl`, effective secrets (with `--env KEY=VALUE` > account scope > global scope) are injected silently in RAM into both `os.environ` and `google.colab.userdata.get()` so standard Colab notebooks run unmodified without writing secrets to `history/*.jsonl` or `_output.ipynb`.
+- **Browser OAuth2 & Application Default Credentials (`--auth=adc`):** OAuth2 uses a local PKCE loopback callback (or `$env:COLAB_NO_BROWSER = '1'` / `--no-browser` for headless copy-paste sign-in, and `-c path\to\client_secret.json` for custom desktop OAuth clients). Pass `--auth=adc` to read credentials from `GOOGLE_APPLICATION_CREDENTIALS` or `%APPDATA%\gcloud\application_default_credentials.json`.
+- **Tunnel vs. Public API & proxies (`--public-api`, `--proxy`):** Uses the Colab Tunnel API by default. Run `colab init-gcp-project-for-public-api --project <GCP_PROJECT_ID> [--enable-api] [--global] [--dry-run]` to configure a per-account (or `--global`) quota project and verify `colaboratory.googleapis.com` access, or pass `--public-api` / `--no-public-api` per invocation. Pass `--proxy <URL>` (`COLAB_PROXY`) to route HTTP, HTTPS, `SOCKS5`, or `SOCKS5h` traffic through an explicit proxy.
 
 ### Environment variables
 
 | Variable | Purpose |
 | :--- | :--- |
+| `COLAB_USER` / `COLAB_ACCOUNT` | Select active Google account alias or email for the current invocation (same as `-u/--user`) |
+| `COLAB_PROXY` | Route CLI traffic through an `http://`, `https://`, `socks5://`, or `socks5h://` proxy (same as `--proxy`) |
 | `COLAB_AUTO_UPDATE` / `COLAB_UPDATE_CHECK` | Override persistent background auto-update (`0\|1`) or periodic 6-hour release checks (`0\|1`) |
 | `COLAB_UPDATE_URL` | Override the GitHub Releases API endpoint used by `colab update` |
 | `COLAB_PAD_WIN_ARCH` | Override `--win` cross-compile target architecture (`x64` or `arm64`; defaults to host architecture) |

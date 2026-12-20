@@ -1,4 +1,7 @@
-use crate::state::{default_colab_dir, expand_tilde};
+use crate::state::{
+    default_colab_dir, expand_tilde, validate_secret_key, validate_user_alias, AccountMeta,
+    Settings, SettingsStore, DEFAULT_USER_ID,
+};
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{DateTime, Duration, Utc};
@@ -8,7 +11,7 @@ use keyring::Entry;
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
@@ -225,8 +228,50 @@ fn encode_keyring_payload_bounded(tok: &AuthorizedUserToken, max_bytes: usize) -
     Ok(serde_json::to_vec(&compact)?)
 }
 
-fn get_keyring_token() -> Option<AuthorizedUserToken> {
-    let entry = match Entry::new(KEYRING_SERVICE_NAME, KEYRING_USERNAME) {
+fn normalize_account_key(account: &str) -> String {
+    let trimmed = account.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        DEFAULT_USER_ID.to_string()
+    } else {
+        trimmed
+    }
+}
+
+pub fn oauth_keyring_username(account: &str) -> String {
+    let norm = normalize_account_key(account);
+    if norm == DEFAULT_USER_ID {
+        KEYRING_USERNAME.to_string()
+    } else {
+        format!("{KEYRING_USERNAME}:{norm}")
+    }
+}
+
+pub fn secret_keyring_username(account_scope: Option<&str>, key: &str) -> String {
+    match account_scope.map(normalize_account_key) {
+        Some(acc) => format!("secret:{acc}:{key}"),
+        None => format!("secret:*:{key}"),
+    }
+}
+
+fn oauth_cache_slot(account: &str, client_id: &str) -> String {
+    format!("{}::{client_id}", normalize_account_key(account))
+}
+
+pub fn has_keyring_token_for_account(account: &str) -> bool {
+    let uname = oauth_keyring_username(account);
+    let Ok(entry) = Entry::new(KEYRING_SERVICE_NAME, &uname) else {
+        return false;
+    };
+    match entry.get_secret() {
+        Ok(raw) => !raw.is_empty(),
+        Err(keyring::Error::NoEntry) => false,
+        Err(_) => entry.get_password().is_ok_and(|s| !s.is_empty()),
+    }
+}
+
+fn get_keyring_token_for_account(account: &str) -> Option<AuthorizedUserToken> {
+    let uname = oauth_keyring_username(account);
+    let entry = match Entry::new(KEYRING_SERVICE_NAME, &uname) {
         Ok(e) => e,
         Err(err) => {
             eprintln!("[colab] Warning: Could not initialize OS keyring ({err}).");
@@ -238,7 +283,7 @@ fn get_keyring_token() -> Option<AuthorizedUserToken> {
             Ok(tok) => Some(tok),
             Err(err) => {
                 eprintln!(
-                    "[colab] Warning: Stored keyring OAuth token is corrupt ({err}); re-authentication may be required."
+                    "[colab] Warning: Stored keyring OAuth token for '{account}' is corrupt ({err}); re-authentication may be required."
                 );
                 None
             }
@@ -257,8 +302,9 @@ fn get_keyring_token() -> Option<AuthorizedUserToken> {
     }
 }
 
-fn save_keyring_token(tok: &AuthorizedUserToken) -> Result<()> {
-    let entry = Entry::new(KEYRING_SERVICE_NAME, KEYRING_USERNAME)?;
+fn save_keyring_token_for_account(account: &str, tok: &AuthorizedUserToken) -> Result<()> {
+    let uname = oauth_keyring_username(account);
+    let entry = Entry::new(KEYRING_SERVICE_NAME, &uname)?;
     let payload = encode_keyring_payload_bounded(tok, WINCRED_MAX_BLOB_BYTES)?;
     match entry.set_secret(&payload) {
         Ok(()) => Ok(()),
@@ -279,13 +325,20 @@ fn save_keyring_token(tok: &AuthorizedUserToken) -> Result<()> {
     }
 }
 
-pub fn clear_oauth_token() -> Result<bool> {
+pub fn clear_oauth_token_for_account(account: &str) -> Result<bool> {
+    let norm = normalize_account_key(account);
+    let prefix = format!("{norm}::");
     if let Ok(mut guard) = oauth_token_cache().lock() {
-        guard.clear();
+        guard.retain(|k, _| !k.starts_with(&prefix));
     }
-    let removed_legacy = remove_legacy_token();
+    let removed_legacy = if norm == DEFAULT_USER_ID {
+        remove_legacy_token()
+    } else {
+        false
+    };
+    let uname = oauth_keyring_username(&norm);
     let mut removed_keyring = false;
-    if let Ok(entry) = Entry::new(KEYRING_SERVICE_NAME, KEYRING_USERNAME) {
+    if let Ok(entry) = Entry::new(KEYRING_SERVICE_NAME, &uname) {
         match entry.delete_credential() {
             Ok(()) => removed_keyring = true,
             Err(keyring::Error::NoEntry) => {}
@@ -293,6 +346,428 @@ pub fn clear_oauth_token() -> Result<bool> {
         }
     }
     Ok(removed_legacy || removed_keyring)
+}
+
+#[allow(dead_code)]
+pub fn clear_oauth_token() -> Result<bool> {
+    clear_oauth_token_for_account(DEFAULT_USER_ID)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountResolutionSource {
+    CliOrEnv,
+    PreferredUser,
+    LastUser,
+    SingleAccount,
+    Default,
+}
+
+impl AccountResolutionSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CliOrEnv => "cli/env",
+            Self::PreferredUser => "preferred_user",
+            Self::LastUser => "last_user",
+            Self::SingleAccount => "single_account",
+            Self::Default => "default",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAccount {
+    pub alias: String,
+    pub source: AccountResolutionSource,
+}
+
+pub fn resolve_account_identifier(settings: &Settings, query: &str) -> Result<String> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        bail!("User account identifier cannot be empty.");
+    }
+    if q == DEFAULT_USER_ID || settings.accounts.contains_key(&q) {
+        return Ok(q);
+    }
+    for (alias, meta) in &settings.accounts {
+        if meta
+            .email
+            .as_deref()
+            .is_some_and(|e| e.eq_ignore_ascii_case(&q))
+        {
+            return Ok(alias.clone());
+        }
+    }
+    let mut prefix_hits: Vec<String> = settings
+        .accounts
+        .iter()
+        .filter_map(|(alias, meta)| {
+            let alias_hit = alias.starts_with(&q);
+            let email_hit = meta
+                .email
+                .as_deref()
+                .is_some_and(|e| e.to_ascii_lowercase().starts_with(&q));
+            (alias_hit || email_hit).then(|| alias.clone())
+        })
+        .collect();
+    prefix_hits.sort();
+    prefix_hits.dedup();
+    if prefix_hits.len() == 1 {
+        return Ok(prefix_hits.remove(0));
+    }
+    if prefix_hits.len() > 1 {
+        bail!(
+            "Ambiguous user '{query}'; matches multiple configured accounts: {}",
+            prefix_hits.join(", ")
+        );
+    }
+    validate_user_alias(&q)
+}
+
+pub fn resolve_active_account_with_env(
+    settings: &Settings,
+    cli_user: Option<&str>,
+    env_account: Option<&str>,
+) -> Result<ResolvedAccount> {
+    if let Some(u) = cli_user.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(ResolvedAccount {
+            alias: resolve_account_identifier(settings, u)?,
+            source: AccountResolutionSource::CliOrEnv,
+        });
+    }
+    if let Some(e) = env_account.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(ResolvedAccount {
+            alias: resolve_account_identifier(settings, e)?,
+            source: AccountResolutionSource::CliOrEnv,
+        });
+    }
+    if let Some(ref pref) = settings.preferred_user {
+        if !pref.trim().is_empty() {
+            return Ok(ResolvedAccount {
+                alias: resolve_account_identifier(settings, pref)?,
+                source: AccountResolutionSource::PreferredUser,
+            });
+        }
+    }
+    if let Some(ref last) = settings.last_user {
+        if !last.trim().is_empty() {
+            return Ok(ResolvedAccount {
+                alias: resolve_account_identifier(settings, last)?,
+                source: AccountResolutionSource::LastUser,
+            });
+        }
+    }
+    if settings.accounts.len() == 1 {
+        if let Some(sole) = settings.accounts.keys().next() {
+            if sole == DEFAULT_USER_ID || !has_keyring_token_for_account(DEFAULT_USER_ID) {
+                return Ok(ResolvedAccount {
+                    alias: sole.clone(),
+                    source: AccountResolutionSource::SingleAccount,
+                });
+            }
+        }
+    }
+    Ok(ResolvedAccount {
+        alias: DEFAULT_USER_ID.to_string(),
+        source: AccountResolutionSource::Default,
+    })
+}
+
+pub fn resolve_active_account(
+    settings: &Settings,
+    cli_user: Option<&str>,
+) -> Result<ResolvedAccount> {
+    let env_acc = std::env::var("COLAB_ACCOUNT").ok();
+    resolve_active_account_with_env(settings, cli_user, env_acc.as_deref())
+}
+
+pub fn derive_alias_from_email(
+    email: &str,
+    existing: &BTreeMap<String, AccountMeta>,
+    reserve_default: bool,
+) -> String {
+    let (local_raw, domain_raw) = email.trim().split_once('@').unwrap_or((email.trim(), ""));
+    let sanitize = |s: &str| -> String {
+        let mut out = String::new();
+        for ch in s.chars() {
+            let lower = ch.to_ascii_lowercase();
+            if lower.is_ascii_alphanumeric() || matches!(lower, '-' | '_') {
+                out.push(lower);
+            } else if ch == '.' && !out.is_empty() && !out.ends_with('.') {
+                out.push('.');
+            } else if !out.is_empty() && !out.ends_with('_') {
+                out.push('_');
+            }
+        }
+        while out.ends_with(['.', '_', '-']) {
+            out.pop();
+        }
+        if out
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric())
+        {
+            out.insert(0, 'u');
+        }
+        if matches!(out.as_str(), "" | "all" | "*") {
+            "user".to_string()
+        } else {
+            out.chars().take(48).collect()
+        }
+    };
+    let is_taken = |cand: &str| -> bool {
+        if reserve_default && cand == DEFAULT_USER_ID {
+            return true;
+        }
+        existing.get(cand).is_some_and(|m| {
+            m.email
+                .as_deref()
+                .is_none_or(|e| !e.eq_ignore_ascii_case(email.trim()))
+        })
+    };
+
+    let base = validate_user_alias(&sanitize(local_raw)).unwrap_or_else(|_| "user".to_string());
+    if !is_taken(&base) {
+        return base;
+    }
+    let dom_stem = domain_raw.split('.').next().unwrap_or("");
+    if !dom_stem.is_empty() {
+        let with_dom = format!("{base}_{}", sanitize(dom_stem));
+        if let Ok(valid) = validate_user_alias(&with_dom) {
+            if !is_taken(&valid) {
+                return valid;
+            }
+        }
+    }
+    for idx in 2..=99 {
+        let cand = format!("{base}_{idx}");
+        if let Ok(valid) = validate_user_alias(&cand) {
+            if !is_taken(&valid) {
+                return valid;
+            }
+        }
+    }
+    format!("user_{}", &Uuid::new_v4().simple().to_string()[..6])
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TokenIdentityInfo {
+    pub email: Option<String>,
+    pub audience: Option<String>,
+    pub expires_in_secs: Option<i64>,
+    pub scopes: Vec<String>,
+}
+
+pub async fn fetch_tokeninfo(http: &Client, access_token: &str) -> Result<TokenIdentityInfo> {
+    let info: serde_json::Value = http
+        .post("https://oauth2.googleapis.com/tokeninfo")
+        .timeout(std::time::Duration::from_secs(TOKEN_HTTP_TIMEOUT_SECS))
+        .form(&[("access_token", access_token)])
+        .send()
+        .await
+        .map_err(|e| e.without_url())?
+        .error_for_status()
+        .map_err(|e| e.without_url())
+        .context("tokeninfo lookup failed")?
+        .json()
+        .await
+        .map_err(|e| e.without_url())?;
+
+    let email = info["email"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let audience = info["audience"]
+        .as_str()
+        .or_else(|| info["aud"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let expires_in_secs = info["expires_in"]
+        .as_str()
+        .and_then(|s| s.parse::<i64>().ok())
+        .or_else(|| info["expires_in"].as_i64());
+    let mut scopes: Vec<String> = info["scope"]
+        .as_str()
+        .unwrap_or("")
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    scopes.sort_unstable();
+
+    Ok(TokenIdentityInfo {
+        email,
+        audience,
+        expires_in_secs,
+        scopes,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SecretListEntry {
+    pub key: String,
+    pub scope: String,
+    pub overrides_global: bool,
+    pub stored_in_keyring: bool,
+}
+
+pub fn set_secret_value(
+    settings_store: &SettingsStore,
+    account_scope: Option<&str>,
+    key: &str,
+    value: &str,
+) -> Result<()> {
+    let clean_key = validate_secret_key(key)?.to_string();
+    let norm_acc = match account_scope {
+        Some(raw) => Some(validate_user_alias(raw)?),
+        None => None,
+    };
+    let uname = secret_keyring_username(norm_acc.as_deref(), &clean_key);
+    let entry = Entry::new(KEYRING_SERVICE_NAME, &uname)?;
+    entry.set_secret(value.as_bytes())?;
+
+    settings_store.update(|s| {
+        match &norm_acc {
+            Some(acc) => {
+                let meta = s.accounts.entry(acc.clone()).or_default();
+                if !meta.secret_keys.contains(&clean_key) {
+                    meta.secret_keys.push(clean_key.clone());
+                }
+            }
+            None => {
+                if !s.global_secret_keys.contains(&clean_key) {
+                    s.global_secret_keys.push(clean_key.clone());
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+pub fn remove_secret_value(
+    settings_store: &SettingsStore,
+    account_scope: Option<&str>,
+    key: &str,
+) -> Result<bool> {
+    let clean_key = validate_secret_key(key)?.to_string();
+    let norm_acc = match account_scope {
+        Some(raw) => Some(validate_user_alias(raw)?),
+        None => None,
+    };
+    let uname = secret_keyring_username(norm_acc.as_deref(), &clean_key);
+    let mut removed_kr = false;
+    if let Ok(entry) = Entry::new(KEYRING_SERVICE_NAME, &uname) {
+        match entry.delete_credential() {
+            Ok(()) => removed_kr = true,
+            Err(keyring::Error::NoEntry) => {}
+            Err(e) => bail!("Keyring delete error: {e}"),
+        }
+    }
+    let mut removed_idx = false;
+    settings_store.update(|s| {
+        match &norm_acc {
+            Some(acc) => {
+                if let Some(meta) = s.accounts.get_mut(acc) {
+                    let before = meta.secret_keys.len();
+                    meta.secret_keys.retain(|k| k != &clean_key);
+                    removed_idx = meta.secret_keys.len() < before;
+                }
+            }
+            None => {
+                let before = s.global_secret_keys.len();
+                s.global_secret_keys.retain(|k| k != &clean_key);
+                removed_idx = s.global_secret_keys.len() < before;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(removed_kr || removed_idx)
+}
+
+pub fn get_secret_from_keyring(account_scope: Option<&str>, key: &str) -> Option<String> {
+    let uname = secret_keyring_username(account_scope, key);
+    let entry = Entry::new(KEYRING_SERVICE_NAME, &uname).ok()?;
+    match entry.get_secret() {
+        Ok(bytes) => String::from_utf8(bytes).ok(),
+        Err(keyring::Error::NoEntry) => None,
+        Err(_) => entry.get_password().ok(),
+    }
+}
+
+pub fn load_effective_secrets_for_account(
+    settings: &Settings,
+    account: &str,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for key in &settings.global_secret_keys {
+        if let Some(val) = get_secret_from_keyring(None, key) {
+            out.insert(key.clone(), val);
+        }
+    }
+    let norm = normalize_account_key(account);
+    if let Some(meta) = settings.accounts.get(&norm) {
+        for key in &meta.secret_keys {
+            if let Some(val) = get_secret_from_keyring(Some(&norm), key) {
+                out.insert(key.clone(), val);
+            }
+        }
+    }
+    out
+}
+
+pub fn list_secrets_for_account(settings: &Settings, account: &str) -> Vec<SecretListEntry> {
+    let norm = normalize_account_key(account);
+    let global_set: BTreeSet<&str> = settings
+        .global_secret_keys
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let user_set: BTreeSet<&str> = settings
+        .accounts
+        .get(&norm)
+        .map(|m| m.secret_keys.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+
+    let mut all_keys: BTreeSet<&str> = global_set.union(&user_set).copied().collect();
+    let mut entries = Vec::with_capacity(all_keys.len());
+    for key in std::mem::take(&mut all_keys) {
+        if user_set.contains(key) {
+            entries.push(SecretListEntry {
+                key: key.to_string(),
+                scope: format!("user:{norm}"),
+                overrides_global: global_set.contains(key),
+                stored_in_keyring: get_secret_from_keyring(Some(&norm), key).is_some(),
+            });
+        } else {
+            entries.push(SecretListEntry {
+                key: key.to_string(),
+                scope: "global".to_string(),
+                overrides_global: false,
+                stored_in_keyring: get_secret_from_keyring(None, key).is_some(),
+            });
+        }
+    }
+    entries
+}
+
+pub fn list_global_secrets(settings: &Settings) -> Vec<SecretListEntry> {
+    let global_set: BTreeSet<&str> = settings
+        .global_secret_keys
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let mut entries = Vec::with_capacity(global_set.len());
+    for key in global_set {
+        entries.push(SecretListEntry {
+            key: key.to_string(),
+            scope: "global".to_string(),
+            overrides_global: false,
+            stored_in_keyring: get_secret_from_keyring(None, key).is_some(),
+        });
+    }
+    entries
 }
 
 fn load_client_config(config_path: Option<&str>) -> Result<InstalledClientConfig> {
@@ -645,16 +1120,99 @@ fn is_oauth_token_fresh(c: &AuthorizedUserToken) -> bool {
     }
 }
 
-async fn get_oauth2_access_token(
+pub async fn login_oauth_account(
     http: &Client,
     config_path: Option<&str>,
-    force_refresh: bool,
-) -> Result<String> {
+    requested_alias: Option<&str>,
+    set_preferred: bool,
+    settings_store: &SettingsStore,
+) -> Result<(String, TokenIdentityInfo)> {
+    let explicit_alias = match requested_alias.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(validate_user_alias(raw)?),
+        None => None,
+    };
     let cfg = load_client_config(config_path)?;
+    let _inproc_guard = oauth_refresh_mutex().lock().await;
+    let _xproc_guard = acquire_cross_process_oauth_lock().await;
+
+    let final_creds = run_oauth_flow(http, &cfg).await?;
+    let access_tok = final_creds
+        .token
+        .clone()
+        .context("OAuth flow completed without an access token")?;
+    let info = fetch_tokeninfo(http, &access_tok)
+        .await
+        .unwrap_or(TokenIdentityInfo {
+            email: None,
+            audience: None,
+            expires_in_secs: Some(DEFAULT_TOKEN_TTL_SECS),
+            scopes: final_creds.scopes.clone().unwrap_or_default(),
+        });
+
+    let cur_settings = settings_store.load();
+    let default_occupied = has_keyring_token_for_account(DEFAULT_USER_ID)
+        || cur_settings.accounts.contains_key(DEFAULT_USER_ID);
+
+    let chosen_alias = if let Some(alias) = explicit_alias {
+        alias
+    } else if let Some(ref email) = info.email {
+        if let Some((existing_alias, _)) = cur_settings.accounts.iter().find(|(_, m)| {
+            m.email
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case(email))
+        }) {
+            existing_alias.clone()
+        } else if !default_occupied {
+            DEFAULT_USER_ID.to_string()
+        } else {
+            derive_alias_from_email(email, &cur_settings.accounts, default_occupied)
+        }
+    } else if !default_occupied {
+        DEFAULT_USER_ID.to_string()
+    } else {
+        derive_alias_from_email("user", &cur_settings.accounts, true)
+    };
+
+    save_keyring_token_for_account(&chosen_alias, &final_creds)?;
+    if chosen_alias == DEFAULT_USER_ID && config_path.is_none() {
+        remove_legacy_token();
+    }
+    if let Ok(mut guard) = oauth_token_cache().lock() {
+        guard.insert(oauth_cache_slot(&chosen_alias, &cfg.client_id), final_creds);
+    }
+
+    let email_copy = info.email.clone();
+    let alias_copy = chosen_alias.clone();
+    settings_store.update(|s| {
+        let meta = s.accounts.entry(alias_copy.clone()).or_default();
+        if email_copy.is_some() {
+            meta.email = email_copy;
+        }
+        meta.last_login_at = Some(Utc::now());
+        s.last_user = Some(alias_copy.clone());
+        if set_preferred {
+            s.preferred_user = Some(alias_copy);
+        }
+        Ok(())
+    })?;
+
+    Ok((chosen_alias, info))
+}
+
+async fn get_oauth2_access_token_for_account(
+    http: &Client,
+    config_path: Option<&str>,
+    account: &str,
+    force_refresh: bool,
+    settings_store: Option<&SettingsStore>,
+) -> Result<String> {
+    let norm_acc = normalize_account_key(account);
+    let cfg = load_client_config(config_path)?;
+    let slot = oauth_cache_slot(&norm_acc, &cfg.client_id);
 
     if !force_refresh {
         if let Ok(guard) = oauth_token_cache().lock() {
-            if let Some(cached) = guard.get(&cfg.client_id) {
+            if let Some(cached) = guard.get(&slot) {
                 if is_oauth_token_fresh(cached) {
                     if let Some(tok) = &cached.token {
                         return Ok(tok.clone());
@@ -669,7 +1227,7 @@ async fn get_oauth2_access_token(
 
     if !force_refresh {
         if let Ok(guard) = oauth_token_cache().lock() {
-            if let Some(cached) = guard.get(&cfg.client_id) {
+            if let Some(cached) = guard.get(&slot) {
                 if is_oauth_token_fresh(cached) {
                     if let Some(tok) = &cached.token {
                         return Ok(tok.clone());
@@ -681,20 +1239,24 @@ async fn get_oauth2_access_token(
 
     let mut needs_save = false;
     let mut migrated_from_legacy = false;
+    let mut did_fresh_interactive_login = false;
 
-    let mut creds = get_keyring_token().filter(|c| matches_client_config(config_path, &cfg, c));
+    let mut creds = get_keyring_token_for_account(&norm_acc)
+        .filter(|c| matches_client_config(config_path, &cfg, c));
     if creds.is_some() {
-        if config_path.is_none() {
+        if norm_acc == DEFAULT_USER_ID && config_path.is_none() {
             remove_legacy_token();
         }
-    } else if let Some(legacy) = legacy_token_path() {
-        if legacy.exists() {
-            if let Ok(raw) = fs::read_to_string(&legacy) {
-                if let Ok(parsed) = serde_json::from_str::<AuthorizedUserToken>(&raw) {
-                    if matches_client_config(config_path, &cfg, &parsed) {
-                        creds = Some(parsed);
-                        needs_save = true;
-                        migrated_from_legacy = true;
+    } else if norm_acc == DEFAULT_USER_ID {
+        if let Some(legacy) = legacy_token_path() {
+            if legacy.exists() {
+                if let Ok(raw) = fs::read_to_string(&legacy) {
+                    if let Ok(parsed) = serde_json::from_str::<AuthorizedUserToken>(&raw) {
+                        if matches_client_config(config_path, &cfg, &parsed) {
+                            creds = Some(parsed);
+                            needs_save = true;
+                            migrated_from_legacy = true;
+                        }
                     }
                 }
             }
@@ -710,6 +1272,7 @@ async fn get_oauth2_access_token(
             }
             Err(TokenRefreshError::PermanentRejection(_)) => {
                 needs_save = true;
+                did_fresh_interactive_login = true;
                 run_oauth_flow(http, &cfg).await?
             }
             Err(TokenRefreshError::Transient(err)) => {
@@ -720,22 +1283,46 @@ async fn get_oauth2_access_token(
         },
         None => {
             needs_save = true;
+            did_fresh_interactive_login = true;
             run_oauth_flow(http, &cfg).await?
         }
     };
 
     if let Ok(mut guard) = oauth_token_cache().lock() {
-        guard.insert(cfg.client_id.clone(), final_creds.clone());
+        guard.insert(slot, final_creds.clone());
     }
 
     if needs_save {
-        if let Err(e) = save_keyring_token(&final_creds) {
+        if let Err(e) = save_keyring_token_for_account(&norm_acc, &final_creds) {
             eprintln!(
                 "Warning: Could not save OAuth token to Windows Credential Manager ({e}). \
                Use --auth=adc if keyring is unavailable."
             );
-        } else if config_path.is_none() || migrated_from_legacy {
+        } else if norm_acc == DEFAULT_USER_ID && (config_path.is_none() || migrated_from_legacy) {
             remove_legacy_token();
+        }
+    }
+
+    if did_fresh_interactive_login {
+        if let (Some(store), Some(ref tok)) = (settings_store, &final_creds.token) {
+            let discovered_email = fetch_tokeninfo(http, tok).await.ok().and_then(|i| i.email);
+            let acc_copy = norm_acc.clone();
+            let _ = store.update(|s| {
+                if !s.accounts.is_empty()
+                    || acc_copy != DEFAULT_USER_ID
+                    || discovered_email.is_some()
+                {
+                    let meta = s.accounts.entry(acc_copy.clone()).or_default();
+                    if discovered_email.is_some() {
+                        meta.email = discovered_email;
+                    }
+                    meta.last_login_at = Some(Utc::now());
+                }
+                if acc_copy != DEFAULT_USER_ID || s.last_user.is_some() {
+                    s.last_user = Some(acc_copy);
+                }
+                Ok(())
+            });
         }
     }
 
@@ -782,11 +1369,30 @@ fn resolve_adc_file() -> Result<Option<PathBuf>> {
     resolve_adc_file_with_env(env_val.as_deref())
 }
 
-pub fn quota_project(provider: AuthProvider) -> Option<String> {
+pub fn quota_project_for_account(
+    provider: AuthProvider,
+    settings: Option<&Settings>,
+    account: Option<&str>,
+) -> Option<String> {
     ["COLAB_QUOTA_PROJECT", "GOOGLE_CLOUD_QUOTA_PROJECT"]
         .into_iter()
         .filter_map(|key| std::env::var(key).ok())
         .find_map(nonempty_project)
+        .or_else(|| {
+            let st = settings?;
+            if let Some(acc) = account {
+                let norm = normalize_account_key(acc);
+                if let Some(proj) = st
+                    .accounts
+                    .get(&norm)
+                    .and_then(|m| m.quota_project.clone())
+                    .and_then(nonempty_project)
+                {
+                    return Some(proj);
+                }
+            }
+            st.quota_project.clone().and_then(nonempty_project)
+        })
         .or_else(|| {
             if provider != AuthProvider::Adc {
                 return None;
@@ -803,6 +1409,11 @@ pub fn quota_project(provider: AuthProvider) -> Option<String> {
                     .quota_project_id?,
             )
         })
+}
+
+#[allow(dead_code)]
+pub fn quota_project(provider: AuthProvider) -> Option<String> {
+    quota_project_for_account(provider, None, None)
 }
 
 fn nonempty_project(value: String) -> Option<String> {
@@ -867,16 +1478,45 @@ async fn get_adc_access_token(http: &Client, force_refresh: bool) -> Result<Stri
     Ok(tok)
 }
 
+pub async fn get_access_token_for_account(
+    http: &Client,
+    config_path: Option<&str>,
+    provider: AuthProvider,
+    account: &str,
+    force_refresh: bool,
+    settings_store: Option<&SettingsStore>,
+) -> Result<String> {
+    match provider {
+        AuthProvider::Oauth2 => {
+            get_oauth2_access_token_for_account(
+                http,
+                config_path,
+                account,
+                force_refresh,
+                settings_store,
+            )
+            .await
+        }
+        AuthProvider::Adc => get_adc_access_token(http, force_refresh).await,
+    }
+}
+
+#[allow(dead_code)]
 pub async fn get_access_token(
     http: &Client,
     config_path: Option<&str>,
     provider: AuthProvider,
     force_refresh: bool,
 ) -> Result<String> {
-    match provider {
-        AuthProvider::Oauth2 => get_oauth2_access_token(http, config_path, force_refresh).await,
-        AuthProvider::Adc => get_adc_access_token(http, force_refresh).await,
-    }
+    get_access_token_for_account(
+        http,
+        config_path,
+        provider,
+        DEFAULT_USER_ID,
+        force_refresh,
+        None,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1044,5 +1684,113 @@ mod client_config_tests {
         let err = run_oauth_flow(&http, &cfg).await.unwrap_err();
         set_noninteractive_mode(false);
         assert!(err.to_string().contains("non-interactive"));
+    }
+
+    #[test]
+    fn account_resolution_honors_preferred_then_last_user_and_preserves_single_user_default() {
+        assert_eq!(oauth_keyring_username("default"), "oauth_token");
+        assert_eq!(oauth_keyring_username(""), "oauth_token");
+        assert_eq!(oauth_keyring_username("Work"), "oauth_token:work");
+        assert_eq!(
+            secret_keyring_username(None, "HF_TOKEN"),
+            "secret:*:HF_TOKEN"
+        );
+        assert_eq!(
+            secret_keyring_username(Some("Work"), "HF_TOKEN"),
+            "secret:work:HF_TOKEN"
+        );
+
+        let mut settings = Settings::default();
+        let single = resolve_active_account_with_env(&settings, None, None).unwrap();
+        assert_eq!(single.alias, "default");
+        assert_eq!(single.source, AccountResolutionSource::Default);
+
+        settings.accounts.insert(
+            "default".to_string(),
+            AccountMeta {
+                email: Some("personal@gmail.com".to_string()),
+                quota_project: Some("proj-personal".to_string()),
+                ..Default::default()
+            },
+        );
+        settings.accounts.insert(
+            "work".to_string(),
+            AccountMeta {
+                email: Some("dev@company.no".to_string()),
+                quota_project: Some("proj-work".to_string()),
+                ..Default::default()
+            },
+        );
+
+        // last_user applies when preferred_user is unset
+        settings.last_user = Some("work".to_string());
+        let via_last = resolve_active_account_with_env(&settings, None, None).unwrap();
+        assert_eq!(via_last.alias, "work");
+        assert_eq!(via_last.source, AccountResolutionSource::LastUser);
+
+        // preferred_user overrides last_user
+        settings.preferred_user = Some("default".to_string());
+        let via_pref = resolve_active_account_with_env(&settings, None, None).unwrap();
+        assert_eq!(via_pref.alias, "default");
+        assert_eq!(via_pref.source, AccountResolutionSource::PreferredUser);
+
+        // Explicit CLI/env overrides both, and matches by email or unique email prefix
+        let via_email =
+            resolve_active_account_with_env(&settings, Some("dev@company.no"), None).unwrap();
+        assert_eq!(via_email.alias, "work");
+        assert_eq!(via_email.source, AccountResolutionSource::CliOrEnv);
+
+        let via_prefix = resolve_active_account_with_env(&settings, None, Some("dev@")).unwrap();
+        assert_eq!(via_prefix.alias, "work");
+
+        // Derive non-colliding alias when adding another account
+        let derived = derive_alias_from_email("dev@other.org", &settings.accounts, true);
+        assert_eq!(derived, "dev");
+        let derived_collision = derive_alias_from_email("work@agency.io", &settings.accounts, true);
+        assert_eq!(derived_collision, "work_agency");
+
+        // OAuth2 quota project resolves per-account first, then global settings
+        settings.quota_project = Some("proj-global".to_string());
+        if std::env::var_os("COLAB_QUOTA_PROJECT").is_none()
+            && std::env::var_os("GOOGLE_CLOUD_QUOTA_PROJECT").is_none()
+        {
+            assert_eq!(
+                quota_project_for_account(AuthProvider::Oauth2, Some(&settings), Some("work"))
+                    .as_deref(),
+                Some("proj-work")
+            );
+            assert_eq!(
+                quota_project_for_account(AuthProvider::Oauth2, Some(&settings), Some("other"))
+                    .as_deref(),
+                Some("proj-global")
+            );
+        }
+
+        // Global-only secret listing includes global keys even when overridden by an account
+        settings.global_secret_keys = vec![
+            "__COLAB_TEST_GLOBAL_ONLY__".to_string(),
+            "__COLAB_TEST_SHARED_KEY__".to_string(),
+        ];
+        settings
+            .accounts
+            .get_mut("work")
+            .unwrap()
+            .secret_keys
+            .push("__COLAB_TEST_SHARED_KEY__".to_string());
+
+        let merged = list_secrets_for_account(&settings, "work");
+        assert_eq!(merged.len(), 2);
+        let shared_merged = merged
+            .iter()
+            .find(|e| e.key == "__COLAB_TEST_SHARED_KEY__")
+            .unwrap();
+        assert_eq!(shared_merged.scope, "user:work");
+        assert!(shared_merged.overrides_global);
+
+        let globals = list_global_secrets(&settings);
+        assert_eq!(globals.len(), 2);
+        assert!(globals
+            .iter()
+            .all(|e| e.scope == "global" && !e.overrides_global));
     }
 }

@@ -339,11 +339,228 @@ pub struct CcuInfo {
     pub assignments_count: i64,
 }
 
+#[allow(dead_code)]
 pub fn format_consumption_status(ccu: &CcuInfo) -> String {
     format!(
         "Current balance: {:.2} compute units\nUsage rate: {:.2}/hr\nActive assignments: {}",
         ccu.current_balance, ccu.consumption_rate_hourly, ccu.assignments_count
     )
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UsageReport {
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_balance: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consumption_rate_hourly: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignments_count: Option<i64>,
+}
+
+pub fn format_usage_report(report: &UsageReport) -> String {
+    let mut lines = Vec::new();
+    if let Some(ref tier) = report.tier {
+        lines.push(format!("Subscription tier: {tier}"));
+    }
+    if let Some(bal) = report.current_balance {
+        lines.push(format!("Current balance: {bal:.2} compute units"));
+    }
+    if let Some(rate) = report.consumption_rate_hourly {
+        lines.push(format!("Usage rate: {rate:.2}/hr"));
+    }
+    if let Some(cnt) = report.assignments_count {
+        lines.push(format!("Active assignments: {cnt}"));
+    }
+    if lines.is_empty() {
+        format!(
+            "Usage source: {} (no balance fields reported)",
+            report.source
+        )
+    } else {
+        lines.join("\n")
+    }
+}
+
+pub fn parse_public_subscription_usage(
+    val: &Value,
+    fallback_assignments: Option<usize>,
+) -> UsageReport {
+    let tier = val
+        .get("tier")
+        .or_else(|| val.get("subscriptionTier"))
+        .or_else(|| val.get("plan"))
+        .and_then(|v| v.as_str())
+        .map(|s| {
+            s.trim_start_matches("TIER_")
+                .trim_start_matches("SUBSCRIPTION_TIER_")
+                .to_string()
+        })
+        .filter(|s| !s.is_empty());
+
+    let num_field = |keys: &[&str]| -> Option<f64> {
+        for k in keys {
+            if let Some(v) = val.get(*k) {
+                if let Some(f) = v.as_f64() {
+                    return Some(f);
+                }
+                if let Some(s) = v.as_str().and_then(|s| s.parse::<f64>().ok()) {
+                    return Some(s);
+                }
+            }
+        }
+        None
+    };
+
+    let current_balance = num_field(&[
+        "computeUnitsBalance",
+        "currentBalance",
+        "current_balance",
+        "paidComputeUnitsBalance",
+        "balance",
+    ]);
+    let consumption_rate_hourly = num_field(&[
+        "consumptionRateHourly",
+        "consumption_rate_hourly",
+        "burnRateHourly",
+    ]);
+    let assignments_count = val
+        .get("assignmentsCount")
+        .or_else(|| val.get("assignments_count"))
+        .or_else(|| val.get("activeRuntimesCount"))
+        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse::<i64>().ok()))
+        .or_else(|| fallback_assignments.map(|n| n as i64));
+
+    UsageReport {
+        source: "public_api".to_string(),
+        tier,
+        current_balance,
+        consumption_rate_hourly,
+        assignments_count,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RuntimeSpecEntry {
+    pub variant: String,
+    pub accelerator: String,
+    pub shapes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RuntimeSpecsReport {
+    pub source: String,
+    pub specs: Vec<RuntimeSpecEntry>,
+}
+
+pub fn builtin_runtime_specs() -> Vec<RuntimeSpecEntry> {
+    let mut out = Vec::new();
+    for (variant, acc) in [
+        (Variant::Default, Accelerator::NONE),
+        (Variant::Gpu, Accelerator::T4),
+        (Variant::Gpu, Accelerator::L4),
+        (Variant::Gpu, Accelerator::G4),
+        (Variant::Gpu, Accelerator::A100),
+        (Variant::Gpu, Accelerator::H100),
+        (Variant::Tpu, Accelerator::V5E1),
+        (Variant::Tpu, Accelerator::V6E1),
+    ] {
+        let mut shapes = vec!["STANDARD".to_string()];
+        if acc.supports_high_mem() {
+            shapes.push("HIGH_RAM".to_string());
+        }
+        out.push(RuntimeSpecEntry {
+            variant: variant.as_str().to_string(),
+            accelerator: acc.as_str().to_string(),
+            shapes,
+        });
+    }
+    out
+}
+
+pub fn parse_public_runtime_specs_json(val: &Value) -> Vec<RuntimeSpecEntry> {
+    let arr_opt = val
+        .get("runtimeSpecs")
+        .or_else(|| val.get("specs"))
+        .and_then(|v| v.as_array())
+        .or_else(|| val.as_array());
+    let Some(arr) = arr_opt else {
+        return Vec::new();
+    };
+    let mut grouped: Vec<RuntimeSpecEntry> = Vec::new();
+    for item in arr {
+        let raw_var = item
+            .get("variant")
+            .and_then(|v| v.as_str())
+            .unwrap_or("VARIANT_DEFAULT");
+        let variant = match raw_var {
+            "VARIANT_GPU" | "GPU" => "GPU",
+            "VARIANT_TPU" | "TPU" => "TPU",
+            _ => "DEFAULT",
+        }
+        .to_string();
+        let accelerator = item
+            .get("accelerator")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim_start_matches("ACCELERATOR_"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or("NONE")
+            .to_ascii_uppercase();
+
+        let mut item_shapes = Vec::new();
+        if let Some(sh_arr) = item
+            .get("shapes")
+            .or_else(|| item.get("supportedShapes"))
+            .and_then(|v| v.as_array())
+        {
+            for sh in sh_arr {
+                if let Some(s) = sh.as_str() {
+                    let norm = if s.contains("HIGH") || s.eq_ignore_ascii_case("hm") {
+                        "HIGH_RAM"
+                    } else {
+                        "STANDARD"
+                    };
+                    if !item_shapes.contains(&norm.to_string()) {
+                        item_shapes.push(norm.to_string());
+                    }
+                }
+            }
+        } else if let Some(sh) = item
+            .get("shape")
+            .or_else(|| item.get("machineShape"))
+            .and_then(|v| v.as_str())
+        {
+            let norm = if sh.contains("HIGH") || sh.eq_ignore_ascii_case("hm") {
+                "HIGH_RAM"
+            } else {
+                "STANDARD"
+            };
+            item_shapes.push(norm.to_string());
+        }
+        if item_shapes.is_empty() {
+            item_shapes.push("STANDARD".to_string());
+        }
+
+        if let Some(existing) = grouped
+            .iter_mut()
+            .find(|e| e.variant == variant && e.accelerator == accelerator)
+        {
+            for sh in item_shapes {
+                if !existing.shapes.contains(&sh) {
+                    existing.shapes.push(sh);
+                }
+            }
+        } else {
+            grouped.push(RuntimeSpecEntry {
+                variant,
+                accelerator,
+                shapes: item_shapes,
+            });
+        }
+    }
+    grouped
 }
 
 #[derive(Debug)]
@@ -550,15 +767,129 @@ impl ColabClient {
         Ok(self.issue_json(Method::GET, url, None, None).await?)
     }
 
-    pub async fn check_api_access(&self, settings_store: &SettingsStore) -> (bool, bool) {
+    pub async fn get_subscription_public(
+        &self,
+        settings_store: Option<&SettingsStore>,
+    ) -> Result<Value> {
+        let url = Url::parse(&format!("{COLAB_PUBLIC_API}/v1beta/subscription"))?;
+        Ok(self
+            .issue_json(Method::GET, url, None, settings_store)
+            .await?)
+    }
+
+    pub async fn get_usage_report(
+        &self,
+        settings_store: Option<&SettingsStore>,
+    ) -> Result<UsageReport> {
+        if self.use_public_api {
+            if let Ok(sub_val) = self.get_subscription_public(settings_store).await {
+                let active_cnt = self
+                    .list_assignments_public(None)
+                    .await
+                    .ok()
+                    .map(|v| v.len());
+                let mut report = parse_public_subscription_usage(&sub_val, active_cnt);
+                if report.current_balance.is_none() || report.consumption_rate_hourly.is_none() {
+                    if let Ok(ccu) = self.get_ccu_info().await {
+                        report.current_balance.get_or_insert(ccu.current_balance);
+                        report
+                            .consumption_rate_hourly
+                            .get_or_insert(ccu.consumption_rate_hourly);
+                        report
+                            .assignments_count
+                            .get_or_insert(ccu.assignments_count);
+                    }
+                }
+                return Ok(report);
+            }
+            let ccu = self.get_ccu_info().await?;
+            return Ok(UsageReport {
+                source: "tunnel_api".to_string(),
+                tier: None,
+                current_balance: Some(ccu.current_balance),
+                consumption_rate_hourly: Some(ccu.consumption_rate_hourly),
+                assignments_count: Some(ccu.assignments_count),
+            });
+        }
+
+        match self.get_ccu_info().await {
+            Ok(ccu) => Ok(UsageReport {
+                source: "tunnel_api".to_string(),
+                tier: None,
+                current_balance: Some(ccu.current_balance),
+                consumption_rate_hourly: Some(ccu.consumption_rate_hourly),
+                assignments_count: Some(ccu.assignments_count),
+            }),
+            Err(tun_err) => {
+                if let Ok(sub_val) = self.get_subscription_public(settings_store).await {
+                    let active_cnt = self
+                        .list_assignments_public(None)
+                        .await
+                        .ok()
+                        .map(|v| v.len());
+                    Ok(parse_public_subscription_usage(&sub_val, active_cnt))
+                } else {
+                    Err(tun_err)
+                }
+            }
+        }
+    }
+
+    pub async fn get_runtime_specs(
+        &self,
+        settings_store: Option<&SettingsStore>,
+    ) -> RuntimeSpecsReport {
+        let should_probe_public = self.use_public_api
+            || self.quota_project.is_some()
+            || settings_store
+                .and_then(|s| s.load().public_api_supported)
+                .unwrap_or(false);
+        if should_probe_public {
+            if let Ok(url) = Url::parse(&format!("{COLAB_PUBLIC_API}/v1beta/runtimespecs")) {
+                if let Ok(val) = self.issue_json::<Value>(Method::GET, url, None, None).await {
+                    let parsed = parse_public_runtime_specs_json(&val);
+                    if !parsed.is_empty() {
+                        return RuntimeSpecsReport {
+                            source: "public_api".to_string(),
+                            specs: parsed,
+                        };
+                    }
+                }
+            }
+        }
+        RuntimeSpecsReport {
+            source: "builtin_catalog".to_string(),
+            specs: builtin_runtime_specs(),
+        }
+    }
+
+    pub async fn check_api_access_for_account(
+        &self,
+        settings_store: &SettingsStore,
+        account: Option<&str>,
+    ) -> (bool, bool) {
         let pub_ok = self.list_assignments_public(None).await.is_ok();
         let tun_ok = self.list_assignments_tunnel(None).await.is_ok();
+        let acc_opt = account.map(|a| a.trim().to_ascii_lowercase());
         let _ = settings_store.update(|s| {
             s.public_api_supported = Some(pub_ok);
             s.tunnel_api_supported = Some(tun_ok);
+            if let Some(ref acc) = acc_opt {
+                if s.accounts.contains_key(acc) || acc != crate::state::DEFAULT_USER_ID {
+                    let meta = s.accounts.entry(acc.clone()).or_default();
+                    meta.public_api_supported = Some(pub_ok);
+                    meta.tunnel_api_supported = Some(tun_ok);
+                }
+            }
             Ok(())
         });
         (pub_ok, tun_ok)
+    }
+
+    #[allow(dead_code)]
+    pub async fn check_api_access(&self, settings_store: &SettingsStore) -> (bool, bool) {
+        self.check_api_access_for_account(settings_store, None)
+            .await
     }
 
     pub async fn list_assignments(
@@ -1505,5 +1836,44 @@ mod untracked_stop_tests {
             .unwrap()
             .is_none());
         assert!(resolve_untracked_assignment_query(&list, "gpu-").is_err());
+    }
+
+    #[test]
+    fn parses_public_runtime_specs_and_subscription_usage_and_includes_g4_blackwell() {
+        let catalog = builtin_runtime_specs();
+        assert!(catalog
+            .iter()
+            .any(|s| s.variant == "GPU" && s.accelerator == "G4" && s.shapes == ["STANDARD"]));
+        assert!(catalog
+            .iter()
+            .any(|s| s.accelerator == "A100" && s.shapes == ["STANDARD", "HIGH_RAM"]));
+
+        let raw_specs = serde_json::json!({
+            "runtimeSpecs": [
+                { "variant": "VARIANT_GPU", "accelerator": "G4", "shape": "SHAPE_STANDARD" },
+                { "variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_STANDARD" },
+                { "variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_HIGHMEM" }
+            ]
+        });
+        let parsed_specs = parse_public_runtime_specs_json(&raw_specs);
+        assert_eq!(parsed_specs.len(), 2);
+        assert_eq!(parsed_specs[0].accelerator, "G4");
+        assert_eq!(parsed_specs[0].shapes, vec!["STANDARD"]);
+        assert_eq!(parsed_specs[1].accelerator, "A100");
+        assert_eq!(parsed_specs[1].shapes, vec!["STANDARD", "HIGH_RAM"]);
+
+        let sub = serde_json::json!({
+            "subscriptionTier": "SUBSCRIPTION_TIER_PRO_PLUS",
+            "computeUnitsBalance": 412.5,
+            "consumptionRateHourly": 5.32
+        });
+        let report = parse_public_subscription_usage(&sub, Some(2));
+        assert_eq!(report.tier.as_deref(), Some("PRO_PLUS"));
+        assert_eq!(report.current_balance, Some(412.5));
+        assert_eq!(report.assignments_count, Some(2));
+        let formatted = format_usage_report(&report);
+        assert!(formatted.contains("Subscription tier: PRO_PLUS"));
+        assert!(formatted.contains("412.50 compute units"));
+        assert!(formatted.contains("Active assignments: 2"));
     }
 }
