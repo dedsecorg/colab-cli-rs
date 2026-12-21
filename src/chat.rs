@@ -1958,6 +1958,8 @@ struct TurnMetrics {
     elapsed_secs: f64,
     emitted_chunks: u64,
     tool_hops_used: usize,
+    prior_hops_gen_tokens: u64,
+    prior_hops_gen_secs: f64,
 }
 
 impl TurnMetrics {
@@ -2000,11 +2002,46 @@ impl TurnMetrics {
                 .pointer("/prompt_tokens_details/cached_tokens")
                 .and_then(Value::as_u64)
             {
-                if self.cache_tokens.is_none() {
+                if val.get("timings").is_none() || self.cache_tokens.is_none() {
                     self.cache_tokens = Some(cached);
                 }
             }
         }
+    }
+
+    fn commit_tool_hop(&mut self, hop_gen_secs: f64) {
+        let hop_gen = self.last_hop_gen_tokens();
+        self.prior_hops_gen_tokens = self.prior_hops_gen_tokens.saturating_add(hop_gen);
+        if hop_gen_secs.is_finite() && hop_gen_secs > 0.0 {
+            self.prior_hops_gen_secs += hop_gen_secs;
+        }
+        self.tool_hops_used += 1;
+        self.gen_tokens = None;
+        self.gen_tok_per_sec = None;
+        self.emitted_chunks = 0;
+    }
+
+    fn finalize_elapsed(&mut self, last_hop_gen_secs: f64, fallback_turn_secs: f64) {
+        let last_active = if last_hop_gen_secs.is_finite() && last_hop_gen_secs > 0.0 {
+            last_hop_gen_secs
+        } else {
+            0.0
+        };
+        let active_total = self.prior_hops_gen_secs + last_active;
+        self.elapsed_secs = if active_total > 0.0 {
+            active_total
+        } else {
+            fallback_turn_secs
+        };
+    }
+
+    fn last_hop_gen_tokens(&self) -> u64 {
+        self.gen_tokens.unwrap_or(self.emitted_chunks)
+    }
+
+    fn total_gen_tokens(&self) -> u64 {
+        self.prior_hops_gen_tokens
+            .saturating_add(self.last_hop_gen_tokens())
     }
 
     fn prompt_tokens_only(&self) -> Option<u64> {
@@ -2015,7 +2052,7 @@ impl TurnMetrics {
     }
 
     fn current_context_tokens(&self, history_chars_fallback: usize) -> u64 {
-        let gen = self.gen_tokens.unwrap_or(self.emitted_chunks);
+        let gen = self.last_hop_gen_tokens();
         if let (Some(c), Some(p)) = (self.cache_tokens, self.prompt_eval_tokens) {
             return c + p + gen;
         }
@@ -2086,17 +2123,37 @@ impl TurnMetrics {
             _ => String::new(),
         };
 
-        let gen_count = self.gen_tokens.unwrap_or(self.emitted_chunks);
-        let gen_speed = self.gen_tok_per_sec.or_else(|| {
+        let gen_count = self.total_gen_tokens();
+        let gen_speed = if self.tool_hops_used > 0 {
             if self.elapsed_secs > 0.05 && gen_count > 0 {
                 Some(gen_count as f64 / self.elapsed_secs)
             } else {
-                None
+                self.gen_tok_per_sec
             }
-        });
+        } else {
+            self.gen_tok_per_sec.or_else(|| {
+                if self.elapsed_secs > 0.05 && gen_count > 0 {
+                    Some(gen_count as f64 / self.elapsed_secs)
+                } else {
+                    None
+                }
+            })
+        };
+        let hops_note = if self.tool_hops_used == 0 {
+            String::new()
+        } else if self.tool_hops_used == 1 {
+            " (1 tool hop)".to_string()
+        } else {
+            format!(" ({} tool hops)", self.tool_hops_used)
+        };
         let gen_part = match gen_speed {
-            Some(s) => format!("gen: {} tok @ {:.1} tok/s", format_u64_commas(gen_count), s),
-            None => format!("gen: {} tok", format_u64_commas(gen_count)),
+            Some(s) => format!(
+                "gen: {} tok{} @ {:.1} tok/s",
+                format_u64_commas(gen_count),
+                hops_note,
+                s
+            ),
+            None => format!("gen: {} tok{}", format_u64_commas(gen_count), hops_note),
         };
 
         let mut parts = vec![ctx_part];
@@ -2460,8 +2517,53 @@ fn render_ctx_report(
 }
 enum StreamOutcome {
     Completed(String, TurnMetrics),
+    EmptyCompletion(String, TurnMetrics),
     Aborted(String, TurnMetrics),
     Disconnected(String, String),
+}
+
+fn diagnose_empty_hop_completion(
+    hop_reply: &str,
+    hop_reasoning_chunks: u64,
+    hop_finish_reason: Option<&str>,
+    interactive_repl: bool,
+) -> Option<String> {
+    if !hop_reply.trim().is_empty() {
+        return None;
+    }
+    let hit_length = hop_finish_reason == Some("length");
+    if hop_reasoning_chunks > 0 {
+        let cause = if hit_length {
+            format!(
+                "Token or context limit expired inside model reasoning ({hop_reasoning_chunks} reasoning chunk(s), 0 answer tokens, finish_reason=length)"
+            )
+        } else {
+            format!(
+                "Model emitted reasoning without final answer content ({hop_reasoning_chunks} reasoning chunk(s), 0 answer tokens, finish_reason={})",
+                hop_finish_reason.unwrap_or("none")
+            )
+        };
+        let hint = if interactive_repl {
+            "Run `/think off` and `/retry`, or restart with a higher `--max-tokens` (or `--max-tokens -1`)."
+        } else {
+            "Re-run with `--think off` for direct output, or increase/omit `--max-tokens`."
+        };
+        return Some(format!("{cause}. {hint}"));
+    }
+    if hit_length {
+        let hint = if interactive_repl {
+            "Increase `--max-tokens` (or use `--max-tokens -1`) or run `/clear` to free context."
+        } else {
+            "Increase or omit `--max-tokens`."
+        };
+        return Some(format!(
+            "Token or context limit reached before any answer tokens were generated (finish_reason=length). {hint}"
+        ));
+    }
+    Some(format!(
+        "Model returned an empty response (0 answer tokens, finish_reason={}).",
+        hop_finish_reason.unwrap_or("none")
+    ))
 }
 
 pub fn pick_or_bootstrap_session(
@@ -3233,6 +3335,11 @@ pub async fn run_chat_with_pad_kernel(
                     history.iter().map(|m| m.content.len()).sum::<usize>() + reply.len();
                 eprintln!("{}", metrics.format_footer(server_max_ctx, total_chars));
                 return Ok(());
+            }
+            StreamOutcome::EmptyCompletion(reason, ref metrics) => {
+                let total_chars: usize = history.iter().map(|m| m.content.len()).sum();
+                eprintln!("{}", metrics.format_footer(server_max_ctx, total_chars));
+                bail!("{reason}");
             }
             StreamOutcome::Disconnected(_partial, reason) => {
                 println!();
@@ -4567,6 +4674,27 @@ pub async fn run_chat_with_pad_kernel(
                             });
                         }
                     }
+                    Ok(StreamOutcome::EmptyCompletion(reason, metrics)) => {
+                        backend_offline = false;
+                        history.pop();
+                        last_failed_user_msg = Some(full_user_msg.clone());
+                        if server_max_ctx.is_none() {
+                            server_max_ctx =
+                                fetch_server_max_context(&http, &active_base_url).await;
+                        }
+                        let total_chars: usize = history.iter().map(|m| m.content.len()).sum();
+                        eprintln!(
+                            "\x1b[33m[colab] {reason} Active context rolled back cleanly.\x1b[0m"
+                        );
+                        eprintln!("{}\n", metrics.format_footer(server_max_ctx, total_chars));
+                        if let Ok(mut st) = shared_clip.lock() {
+                            st.transcript.push(TranscriptTurn {
+                                role: "user".to_string(),
+                                content: full_user_msg,
+                                removed_from_context: true,
+                            });
+                        }
+                    }
                     Ok(StreamOutcome::Aborted(partial, _metrics)) => {
                         history.pop();
                         if !pending_pasted_lines.is_empty() {
@@ -4744,6 +4872,7 @@ fn append_budget_skipped_tool_results<I>(
     }
 }
 
+#[allow(dead_code)]
 fn build_strict_openai_wire_body(
     wire_messages: &[Value],
     model_id: Option<&str>,
@@ -4751,12 +4880,26 @@ fn build_strict_openai_wire_body(
     temperature: f64,
     tools: Option<Value>,
 ) -> Value {
+    build_strict_openai_wire_body_ext(wire_messages, model_id, max_tokens, temperature, tools, true)
+}
+
+fn build_strict_openai_wire_body_ext(
+    wire_messages: &[Value],
+    model_id: Option<&str>,
+    max_tokens: i64,
+    temperature: f64,
+    tools: Option<Value>,
+    include_usage: bool,
+) -> Value {
     let mut body = json!({
         "model": model_id.unwrap_or("default"),
         "messages": wire_messages,
         "stream": true,
         "temperature": temperature,
     });
+    if include_usage {
+        body["stream_options"] = json!({ "include_usage": true });
+    }
     if max_tokens > 0 {
         body["max_tokens"] = json!(max_tokens);
     }
@@ -4895,6 +5038,7 @@ async fn stream_completion(
     let mut printed_answer_prefix = false;
     let mut tools_supported_on_backend = web_enabled || pad_tools_enabled || win_tools_enabled;
     let mut strict_openai_mode = false;
+    let mut strict_include_usage = true;
     let mut cached_model_id: Option<String> = None;
     let mut accumulated_tool_wire_bytes: usize = 0;
     let mut wire_budget_exhausted = false;
@@ -4939,12 +5083,13 @@ async fn stream_completion(
             dev_root_enabled,
         );
         let body = if strict_openai_mode {
-            build_strict_openai_wire_body(
+            build_strict_openai_wire_body_ext(
                 &wire_messages,
                 cached_model_id.as_deref(),
                 max_tokens,
                 temperature,
-                active_tools,
+                active_tools.clone(),
+                strict_include_usage,
             )
         } else {
             build_completion_wire_body_with_tools_ext(
@@ -4964,7 +5109,7 @@ async fn stream_completion(
                 res.context("Failed sending request to local inference tunnel")?
             }
             _ = tokio::signal::ctrl_c() => {
-                metrics.elapsed_secs = started.elapsed().as_secs_f64();
+                metrics.finalize_elapsed(0.0, started.elapsed().as_secs_f64());
                 return Ok(StreamOutcome::Aborted(String::new(), metrics));
             }
         };
@@ -4977,10 +5122,16 @@ async fn stream_completion(
                     || err_text.contains("n_predict")
                     || err_text.contains("cache_prompt")
                     || err_text.contains("timings_per_token")
+                    || err_text.contains("chat_template_kwargs")
+                    || err_text.contains("stream_options")
+                    || err_text.contains("include_usage")
                     || err_text.contains("extra_forbidden")
                     || err_text.contains("Unrecognized request argument"))
             {
                 strict_openai_mode = true;
+                if err_text.contains("stream_options") || err_text.contains("include_usage") {
+                    strict_include_usage = false;
+                }
                 cached_model_id = probe_endpoint_model_id(http, base_url).await;
                 let strict_tools = build_combined_tool_definitions_ext(
                     allow_tools && web_enabled,
@@ -4988,19 +5139,20 @@ async fn stream_completion(
                     allow_tools && win_tools_enabled,
                     dev_root_enabled,
                 );
-                let strict_body = build_strict_openai_wire_body(
+                let strict_body = build_strict_openai_wire_body_ext(
                     &wire_messages,
                     cached_model_id.as_deref(),
                     max_tokens,
                     temperature,
                     strict_tools,
+                    strict_include_usage,
                 );
                 resp = tokio::select! {
                     res = http.post(&url).json(&strict_body).send() => {
                         res.context("Failed sending OpenAI-compatible request to endpoint")?
                     }
                     _ = tokio::signal::ctrl_c() => {
-                        metrics.elapsed_secs = started.elapsed().as_secs_f64();
+                        metrics.finalize_elapsed(0.0, started.elapsed().as_secs_f64());
                         return Ok(StreamOutcome::Aborted(String::new(), metrics));
                     }
                 };
@@ -5021,7 +5173,7 @@ async fn stream_completion(
                         res.context("Failed sending fallback request to local inference tunnel")?
                     }
                     _ = tokio::signal::ctrl_c() => {
-                        metrics.elapsed_secs = started.elapsed().as_secs_f64();
+                        metrics.finalize_elapsed(0.0, started.elapsed().as_secs_f64());
                         return Ok(StreamOutcome::Aborted(String::new(), metrics));
                     }
                 };
@@ -5031,47 +5183,87 @@ async fn stream_completion(
         }
 
         if !resp.status().is_success() {
-            let status = resp.status();
-            let err_text = resp.text().await.unwrap_or_default();
-            if allow_tools && hop == 0 && matches!(status.as_u16(), 400 | 422 | 500 | 501) {
-                eprintln!(
-                    "\x1b[33m[colab] Backend rejected tool definitions (HTTP {status}) — retrying without tools.\x1b[0m"
+            let mut status = resp.status();
+            let mut err_text = resp.text().await.unwrap_or_default();
+
+            let recovered_resp = if strict_openai_mode
+                && strict_include_usage
+                && hop == 0
+                && matches!(status.as_u16(), 400 | 422)
+                && (err_text.contains("stream_options") || err_text.contains("include_usage"))
+            {
+                strict_include_usage = false;
+                let retry_body = build_strict_openai_wire_body_ext(
+                    &wire_messages,
+                    cached_model_id.as_deref(),
+                    max_tokens,
+                    temperature,
+                    active_tools,
+                    false,
                 );
-                tools_supported_on_backend = false;
-                let fallback_body = if strict_openai_mode {
-                    build_strict_openai_wire_body(
-                        &wire_messages,
-                        cached_model_id.as_deref(),
-                        max_tokens,
-                        temperature,
-                        None,
-                    )
-                } else {
-                    build_completion_wire_body(
-                        &wire_messages,
-                        max_tokens,
-                        temperature,
-                        thinking_mode,
-                        false,
-                    )
-                };
-                resp = tokio::select! {
-                    res = http.post(&url).json(&fallback_body).send() => {
-                        res.context("Failed sending fallback request to local inference tunnel")?
+                let retry_resp = tokio::select! {
+                    res = http.post(&url).json(&retry_body).send() => {
+                        res.context("Failed sending OpenAI-compatible request without stream_options")?
                     }
                     _ = tokio::signal::ctrl_c() => {
-                        metrics.elapsed_secs = started.elapsed().as_secs_f64();
+                        metrics.finalize_elapsed(0.0, started.elapsed().as_secs_f64());
                         return Ok(StreamOutcome::Aborted(String::new(), metrics));
                     }
                 };
-                if !resp.status().is_success() {
-                    let st2 = resp.status();
-                    let err2 = resp.text().await.unwrap_or_default();
-                    bail!("Inference server HTTP {st2}: {err2}");
+                if retry_resp.status().is_success() {
+                    Some(retry_resp)
+                } else {
+                    status = retry_resp.status();
+                    err_text = retry_resp.text().await.unwrap_or_default();
+                    None
                 }
             } else {
-                bail!("Inference server HTTP {status}: {err_text}");
-            }
+                None
+            };
+
+            resp = match recovered_resp {
+                Some(ok_resp) => ok_resp,
+                None if allow_tools && hop == 0 && matches!(status.as_u16(), 400 | 422 | 500 | 501) => {
+                    eprintln!(
+                        "\x1b[33m[colab] Backend rejected tool definitions (HTTP {status}) — retrying without tools.\x1b[0m"
+                    );
+                    tools_supported_on_backend = false;
+                    let fallback_body = if strict_openai_mode {
+                        build_strict_openai_wire_body_ext(
+                            &wire_messages,
+                            cached_model_id.as_deref(),
+                            max_tokens,
+                            temperature,
+                            None,
+                            strict_include_usage,
+                        )
+                    } else {
+                        build_completion_wire_body(
+                            &wire_messages,
+                            max_tokens,
+                            temperature,
+                            thinking_mode,
+                            false,
+                        )
+                    };
+                    let fallback_resp = tokio::select! {
+                        res = http.post(&url).json(&fallback_body).send() => {
+                            res.context("Failed sending fallback request to local inference tunnel")?
+                        }
+                        _ = tokio::signal::ctrl_c() => {
+                            metrics.finalize_elapsed(0.0, started.elapsed().as_secs_f64());
+                            return Ok(StreamOutcome::Aborted(String::new(), metrics));
+                        }
+                    };
+                    if !fallback_resp.status().is_success() {
+                        let st2 = fallback_resp.status();
+                        let err2 = fallback_resp.text().await.unwrap_or_default();
+                        bail!("Inference server HTTP {st2}: {err2}");
+                    }
+                    fallback_resp
+                }
+                None => bail!("Inference server HTTP {status}: {err_text}"),
+            };
         }
 
         let mut stream = resp.bytes_stream();
@@ -5080,18 +5272,22 @@ async fn stream_completion(
         let mut hop_first_token_at: Option<Instant> = None;
         let mut in_reasoning = false;
         let mut hidden_reasoning_chunks: u64 = 0;
+        let mut hop_reasoning_chunks: u64 = 0;
+        let mut hop_finish_reason: Option<String> = None;
         let mut pending_calls: std::collections::BTreeMap<usize, PendingToolCall> =
             std::collections::BTreeMap::new();
         metrics.emitted_chunks = 0;
+        last_hop_gen_secs = 0.0;
 
         loop {
             let maybe_chunk = tokio::select! {
                 biased;
                 _ = tokio::signal::ctrl_c() => {
                     close_reasoning_ui(&mut in_reasoning, thinking_mode, false);
-                    metrics.elapsed_secs = hop_first_token_at
+                    let partial_hop_secs = hop_first_token_at
                         .map(|t| t.elapsed().as_secs_f64())
-                        .unwrap_or_else(|| started.elapsed().as_secs_f64());
+                        .unwrap_or(0.0);
+                    metrics.finalize_elapsed(partial_hop_secs, started.elapsed().as_secs_f64());
                     return Ok(StreamOutcome::Aborted(hop_reply, metrics));
                 }
                 chunk = stream.next() => chunk,
@@ -5124,6 +5320,13 @@ async fn stream_completion(
                         &mut emoji_content_filter,
                     ) {
                         metrics.ingest_sse_json(&val);
+                        if let Some(fr) = val
+                            .pointer("/choices/0/finish_reason")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            hop_finish_reason = Some(fr.to_string());
+                        }
                         if let Some(rtok) = val
                             .pointer("/choices/0/delta/reasoning_content")
                             .and_then(|v| v.as_str())
@@ -5131,11 +5334,16 @@ async fn stream_completion(
                                 val.pointer("/choices/0/delta/reasoning")
                                     .and_then(|v| v.as_str())
                             })
+                            .or_else(|| {
+                                val.pointer("/choices/0/message/reasoning_content")
+                                    .and_then(|v| v.as_str())
+                            })
                         {
                             if !rtok.is_empty() {
                                 if hop_first_token_at.is_none() {
                                     hop_first_token_at = Some(Instant::now());
                                 }
+                                hop_reasoning_chunks += 1;
                                 metrics.emitted_chunks += 1;
                                 match thinking_mode {
                                     ThinkingMode::On => {
@@ -5237,15 +5445,23 @@ async fn stream_completion(
         close_reasoning_ui(&mut in_reasoning, thinking_mode, true);
 
         if pending_calls.is_empty() || !tools_supported_on_backend {
+            metrics.finalize_elapsed(last_hop_gen_secs, started.elapsed().as_secs_f64());
+            if let Some(reason) = diagnose_empty_hop_completion(
+                &hop_reply,
+                hop_reasoning_chunks,
+                hop_finish_reason.as_deref(),
+                print_model_prefix,
+            ) {
+                if printed_answer_prefix {
+                    println!();
+                    let _ = io::stdout().flush();
+                }
+                return Ok(StreamOutcome::EmptyCompletion(reason, metrics));
+            }
             if print_model_prefix && !printed_answer_prefix {
                 print!("model> ");
                 io::stdout().flush()?;
             }
-            metrics.elapsed_secs = if last_hop_gen_secs > 0.0 {
-                last_hop_gen_secs
-            } else {
-                started.elapsed().as_secs_f64()
-            };
             return Ok(StreamOutcome::Completed(hop_reply, metrics));
         }
 
@@ -5271,11 +5487,7 @@ async fn stream_completion(
                 print!("{fallback}");
             }
             io::stdout().flush()?;
-            metrics.elapsed_secs = if last_hop_gen_secs > 0.0 {
-                last_hop_gen_secs
-            } else {
-                started.elapsed().as_secs_f64()
-            };
+            metrics.finalize_elapsed(last_hop_gen_secs, started.elapsed().as_secs_f64());
             return Ok(StreamOutcome::Completed(fallback, metrics));
         }
 
@@ -5287,7 +5499,7 @@ async fn stream_completion(
             }
         }
 
-        metrics.tool_hops_used += 1;
+        metrics.commit_tool_hop(last_hop_gen_secs);
 
         let mut tc_wire = Vec::new();
         let mut resolved_calls = Vec::new();
@@ -5357,11 +5569,7 @@ async fn stream_completion(
                     let res = tokio::select! {
                         r = crate::pad::execute_win_tool_with_options(pad_runner.as_ref(), &local_ws_root, &call.arguments, win_timeout_secs, dev_root_enabled) => r,
                         _ = tokio::signal::ctrl_c() => {
-                            metrics.elapsed_secs = if last_hop_gen_secs > 0.0 {
-                                last_hop_gen_secs
-                            } else {
-                                started.elapsed().as_secs_f64()
-                            };
+                            metrics.finalize_elapsed(0.0, started.elapsed().as_secs_f64());
                             return Ok(StreamOutcome::Aborted(String::new(), metrics));
                         }
                     };
@@ -5382,11 +5590,7 @@ async fn stream_completion(
                     let res = tokio::select! {
                         r = crate::pad::execute_pad_tool(runner, &call.name, &call.arguments) => r,
                         _ = tokio::signal::ctrl_c() => {
-                            metrics.elapsed_secs = if last_hop_gen_secs > 0.0 {
-                                last_hop_gen_secs
-                            } else {
-                                started.elapsed().as_secs_f64()
-                            };
+                            metrics.finalize_elapsed(0.0, started.elapsed().as_secs_f64());
                             return Ok(StreamOutcome::Aborted(String::new(), metrics));
                         }
                     };
@@ -5411,11 +5615,7 @@ async fn stream_completion(
                     let res = tokio::select! {
                         r = crate::browse::execute_web_tool(http, &call.name, &call.arguments, &mut ledger_snap) => r,
                         _ = tokio::signal::ctrl_c() => {
-                            metrics.elapsed_secs = if last_hop_gen_secs > 0.0 {
-                                last_hop_gen_secs
-                            } else {
-                                started.elapsed().as_secs_f64()
-                            };
+                            metrics.finalize_elapsed(0.0, started.elapsed().as_secs_f64());
                             return Ok(StreamOutcome::Aborted(String::new(), metrics));
                         }
                     };
@@ -5476,16 +5676,11 @@ async fn stream_completion(
         }
     }
 
-    if print_model_prefix && !printed_answer_prefix {
-        print!("model> ");
-        io::stdout().flush()?;
-    }
-    metrics.elapsed_secs = if last_hop_gen_secs > 0.0 {
-        last_hop_gen_secs
-    } else {
-        started.elapsed().as_secs_f64()
-    };
-    Ok(StreamOutcome::Completed(String::new(), metrics))
+    metrics.finalize_elapsed(last_hop_gen_secs, started.elapsed().as_secs_f64());
+    Ok(StreamOutcome::EmptyCompletion(
+        "Tool hop loop terminated without final answer.".to_string(),
+        metrics,
+    ))
 }
 
 #[cfg(test)]
@@ -6369,5 +6564,268 @@ mod tests {
             "pad+win schema overhead must be subtracted during calibration, got {}",
             stats.tokens_per_byte
         );
+    }
+
+    #[test]
+    fn strict_openai_wire_body_includes_stream_usage_and_supports_fallback() {
+        let msgs = vec![json!({ "role": "user", "content": "ping" })];
+        let body = build_strict_openai_wire_body(&msgs, Some("qwen4-coder"), -1, 0.2, None);
+        assert_eq!(body["model"], "qwen4-coder");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        assert!(body.get("max_tokens").is_none());
+
+        let fallback =
+            build_strict_openai_wire_body_ext(&msgs, Some("qwen4-coder"), 512, 0.2, None, false);
+        assert!(fallback.get("stream_options").is_none());
+        assert_eq!(fallback["max_tokens"], 512);
+    }
+
+    #[test]
+    fn multi_hop_metrics_accumulates_generation_without_skewing_context_window() {
+        let mut m = TurnMetrics::default();
+        // Hop 0: tool call generation (45 tok in 1.0s)
+        m.ingest_sse_json(&json!({
+            "timings": { "cache_n": 3000, "prompt_n": 400, "predicted_n": 45, "predicted_per_second": 45.0 }
+        }));
+        m.commit_tool_hop(1.0);
+
+        // Hop 1: second tool call generation (55 tok in 1.2s)
+        m.ingest_sse_json(&json!({
+            "timings": { "cache_n": 3445, "prompt_n": 280, "predicted_n": 55, "predicted_per_second": 45.8 }
+        }));
+        m.commit_tool_hop(1.2);
+
+        // Hop 2: final answer synthesis (200 tok in 4.0s; total wall turn was 9.5s due to tool waits)
+        m.ingest_sse_json(&json!({
+            "timings": {
+                "cache_n": 3780,
+                "prompt_n": 320,
+                "prompt_per_second": 1600.0,
+                "predicted_n": 200,
+                "predicted_per_second": 50.0
+            }
+        }));
+        m.finalize_elapsed(4.0, 9.5);
+
+        assert_eq!(m.tool_hops_used, 2);
+        // Context window occupancy reflects final hop (3780 + 320 + 200 = 4300), not double-counting 45 + 55
+        assert_eq!(m.current_context_tokens(0), 4300);
+        // Total generated tokens across the turn sums all 3 hops (45 + 55 + 200 = 300)
+        assert_eq!(m.total_gen_tokens(), 300);
+        assert!((m.elapsed_secs - 6.2).abs() < 1e-6);
+
+        let footer = m.format_footer(Some(24576), 0);
+        assert!(footer.contains("ctx: 4,300 / 24,576 (17.5%)"), "got {footer}");
+        assert!(
+            footer.contains("gen: 300 tok (2 tool hops) @ 48.4 tok/s"),
+            "got {footer}"
+        );
+
+        // Strict OpenAI `prompt_tokens_details.cached_tokens` refreshes on later hops instead of sticking
+        let mut oa = TurnMetrics::default();
+        oa.ingest_sse_json(&json!({
+            "usage": {
+                "prompt_tokens": 600,
+                "completion_tokens": 30,
+                "total_tokens": 630,
+                "prompt_tokens_details": { "cached_tokens": 256 }
+            }
+        }));
+        assert_eq!(oa.cache_tokens, Some(256));
+        oa.commit_tool_hop(0.6);
+        oa.ingest_sse_json(&json!({
+            "usage": {
+                "prompt_tokens": 980,
+                "completion_tokens": 140,
+                "total_tokens": 1120,
+                "prompt_tokens_details": { "cached_tokens": 640 }
+            }
+        }));
+        assert_eq!(oa.cache_tokens, Some(640));
+        assert_eq!(oa.current_context_tokens(0), 1120);
+        assert_eq!(oa.total_gen_tokens(), 170);
+    }
+
+    #[test]
+    fn diagnose_empty_hop_completion_distinguishes_reasoning_exhaustion_modes() {
+        assert_eq!(
+            diagnose_empty_hop_completion("hello", 12, Some("length"), false),
+            None
+        );
+        let one_shot_err =
+            diagnose_empty_hop_completion("   ", 64, Some("length"), false).unwrap();
+        assert!(one_shot_err.contains("Token or context limit expired inside model reasoning"));
+        assert!(one_shot_err.contains("64 reasoning chunk(s)"));
+        assert!(one_shot_err.contains("--think off"));
+
+        let repl_err = diagnose_empty_hop_completion("", 18, Some("stop"), true).unwrap();
+        assert!(repl_err.contains("Model emitted reasoning without final answer content"));
+        assert!(repl_err.contains("`/think off` and `/retry`"));
+    }
+
+    #[tokio::test]
+    async fn stream_completion_detects_reasoning_exhaustion_and_strict_openai_stream_options_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // Turn 1 (1 request): reasoning-only SSE stream hitting `finish_reason: "length"`
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await.unwrap();
+                let sse = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"analyzing step 1... \"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"still thinking...\"},\"finish_reason\":\"length\"}],\"timings\":{\"cache_n\":512,\"prompt_n\":64,\"predicted_n\":128}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+
+            // Turn 2: strict OpenAI server that rejects llama.cpp fields, probes /v1/models,
+            // then rejects `stream_options`, then succeeds on clean strict OpenAI retry.
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_bytes = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut expected_len = 0usize;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    req_bytes.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr_str = String::from_utf8_lossy(&req_bytes[..pos]);
+                            for line in hdr_str.lines() {
+                                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                                    expected_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                            header_end = Some(pos + 4);
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if req_bytes.len() >= he + expected_len {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&req_bytes);
+                if req.starts_with("GET /v1/models") {
+                    let body = "{\"data\":[{\"id\":\"strict-mock-model\"}]}";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                    continue;
+                }
+                if req.contains("\"n_predict\"") {
+                    let body = "{\"error\":\"extra_forbidden: n_predict\"}";
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                    continue;
+                }
+                if req.contains("\"stream_options\"") {
+                    assert!(
+                        req.contains("\"strict-mock-model\""),
+                        "first strict OpenAI attempt should probe model and include stream_options"
+                    );
+                    let body = "{\"error\":\"Unrecognized request argument: stream_options\"}";
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                    continue;
+                }
+                let sse = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Strict OpenAI OK\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                break;
+            }
+        });
+
+        let http = Client::builder().no_proxy().build().unwrap();
+        let base_url = format!("http://{addr}");
+        let history = vec![ChatMessage {
+            role: "user".to_string(),
+            content: "Solve task".to_string(),
+        }];
+        let shared = Arc::new(Mutex::new(SharedClipboardState {
+            emoji_enabled: true,
+            ..Default::default()
+        }));
+
+        // Verify Turn 1 returns EmptyCompletion instead of silent blank Completed("")
+        let out1 = stream_completion(
+            &http,
+            &base_url,
+            &history,
+            128,
+            0.2,
+            ThinkingMode::Hide,
+            false,
+            &shared,
+            false,
+        )
+        .await
+        .unwrap();
+        match out1 {
+            StreamOutcome::EmptyCompletion(reason, metrics) => {
+                assert!(reason.contains("2 reasoning chunk(s)"), "got {reason}");
+                assert!(reason.contains("finish_reason=length"), "got {reason}");
+                assert_eq!(metrics.total_gen_tokens(), 128);
+            }
+            _ => panic!("expected StreamOutcome::EmptyCompletion on reasoning budget exhaustion"),
+        }
+
+        // Verify Turn 2 negotiates strict OpenAI + stream_options fallback cleanly
+        let out2 = stream_completion(
+            &http,
+            &base_url,
+            &history,
+            128,
+            0.2,
+            ThinkingMode::Off,
+            false,
+            &shared,
+            false,
+        )
+        .await
+        .unwrap();
+        match out2 {
+            StreamOutcome::Completed(reply, _) => {
+                assert_eq!(reply, "Strict OpenAI OK");
+            }
+            _ => panic!("expected StreamOutcome::Completed after strict OpenAI stream_options fallback"),
+        }
+
+        server.await.unwrap();
     }
 }
