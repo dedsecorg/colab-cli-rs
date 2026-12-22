@@ -4880,7 +4880,14 @@ fn build_strict_openai_wire_body(
     temperature: f64,
     tools: Option<Value>,
 ) -> Value {
-    build_strict_openai_wire_body_ext(wire_messages, model_id, max_tokens, temperature, tools, true)
+    build_strict_openai_wire_body_ext(
+        wire_messages,
+        model_id,
+        max_tokens,
+        temperature,
+        tools,
+        true,
+    )
 }
 
 fn build_strict_openai_wire_body_ext(
@@ -5223,7 +5230,10 @@ async fn stream_completion(
 
             resp = match recovered_resp {
                 Some(ok_resp) => ok_resp,
-                None if allow_tools && hop == 0 && matches!(status.as_u16(), 400 | 422 | 500 | 501) => {
+                None if allow_tools
+                    && hop == 0
+                    && matches!(status.as_u16(), 400 | 422 | 500 | 501) =>
+                {
                     eprintln!(
                         "\x1b[33m[colab] Backend rejected tool definitions (HTTP {status}) — retrying without tools.\x1b[0m"
                     );
@@ -6616,7 +6626,10 @@ mod tests {
         assert!((m.elapsed_secs - 6.2).abs() < 1e-6);
 
         let footer = m.format_footer(Some(24576), 0);
-        assert!(footer.contains("ctx: 4,300 / 24,576 (17.5%)"), "got {footer}");
+        assert!(
+            footer.contains("ctx: 4,300 / 24,576 (17.5%)"),
+            "got {footer}"
+        );
         assert!(
             footer.contains("gen: 300 tok (2 tool hops) @ 48.4 tok/s"),
             "got {footer}"
@@ -6653,8 +6666,7 @@ mod tests {
             diagnose_empty_hop_completion("hello", 12, Some("length"), false),
             None
         );
-        let one_shot_err =
-            diagnose_empty_hop_completion("   ", 64, Some("length"), false).unwrap();
+        let one_shot_err = diagnose_empty_hop_completion("   ", 64, Some("length"), false).unwrap();
         assert!(one_shot_err.contains("Token or context limit expired inside model reasoning"));
         assert!(one_shot_err.contains("64 reasoning chunk(s)"));
         assert!(one_shot_err.contains("--think off"));
@@ -6665,7 +6677,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_completion_detects_reasoning_exhaustion_and_strict_openai_stream_options_fallback() {
+    async fn stream_completion_detects_reasoning_exhaustion_and_strict_openai_stream_options_fallback(
+    ) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -6709,7 +6722,9 @@ mod tests {
                         if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
                             let hdr_str = String::from_utf8_lossy(&req_bytes[..pos]);
                             for line in hdr_str.lines() {
-                                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                                if let Some(v) =
+                                    line.to_ascii_lowercase().strip_prefix("content-length:")
+                                {
                                     expected_len = v.trim().parse().unwrap_or(0);
                                 }
                             }
@@ -6823,7 +6838,9 @@ mod tests {
             StreamOutcome::Completed(reply, _) => {
                 assert_eq!(reply, "Strict OpenAI OK");
             }
-            _ => panic!("expected StreamOutcome::Completed after strict OpenAI stream_options fallback"),
+            _ => panic!(
+                "expected StreamOutcome::Completed after strict OpenAI stream_options fallback"
+            ),
         }
 
         server.await.unwrap();
