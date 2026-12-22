@@ -3,7 +3,7 @@ members = [".", "xtask"]
 default-members = ["."]
 
 [package]
-name = "colab-cli"
+name = "colab-cli-rs"
 version = "0.6.3"
 edition = "2021"
 rust-version = "1.89"

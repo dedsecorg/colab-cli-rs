@@ -251,7 +251,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "colab-cli"
+name = "colab-cli-rs"
 version = "0.6.3"
 dependencies = [
  "anyhow",
