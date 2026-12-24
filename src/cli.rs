@@ -667,16 +667,16 @@ pub(crate) enum Commands {
     /// Configure and verify a Google Cloud quota project for the Colab Public API
     #[command(name = "init-gcp-project-for-public-api")]
     InitGcpProjectForPublicApi {
-        /// Google Cloud project ID (falls back to COLAB_QUOTA_PROJECT or `gcloud config get-value project`)
+        /// Google Cloud project ID (falls back to COLAB_QUOTA_PROJECT, `gcloud`, or Cloud Resource Manager REST API)
         #[arg(long)]
         project: Option<String>,
         /// Save project ID globally instead of scoping it to the active account
         #[arg(long)]
         global: bool,
-        /// Run `gcloud services enable colaboratory.googleapis.com --project <PROJECT>`
+        /// Enable `colaboratory.googleapis.com` via `gcloud` (or Service Usage REST API if `gcloud` is absent)
         #[arg(long)]
         enable_api: bool,
-        /// Print planned actions without writing settings or running gcloud
+        /// Print planned actions without writing settings or enabling services
         #[arg(long)]
         dry_run: bool,
     },

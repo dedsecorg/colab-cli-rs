@@ -4,7 +4,7 @@ default-members = ["."]
 
 [package]
 name = "colab-cli-rs"
-version = "0.6.3"
+version = "0.6.4"
 edition = "2021"
 rust-version = "1.89"
 description = "Native Windows Google Colab CLI in Rust"

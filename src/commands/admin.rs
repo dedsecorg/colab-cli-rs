@@ -266,6 +266,7 @@ pub(crate) async fn run(ctx: &AppContext, command: Commands) -> Result<()> {
             enable_api,
             dry_run,
         } => {
+            let acc = ctx.active_account.alias.clone();
             let resolved_proj = match project
                 .map(|p| p.trim().to_string())
                 .filter(|p| !p.is_empty())
@@ -278,29 +279,18 @@ pub(crate) async fn run(ctx: &AppContext, command: Commands) -> Result<()> {
                 }) {
                 Some(p) => p,
                 None => {
-                    let out = Command::new("gcloud")
-                        .args(["config", "get-value", "project", "--quiet"])
-                        .output()
-                        .context(
-                            "Pass `--project <GCP_PROJECT_ID>` (or install `gcloud` with an active default project)",
-                        )?;
-                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    anyhow::ensure!(
-                        out.status.success() && !stdout.is_empty() && stdout != "(unset)",
-                        "No active GCP project found in gcloud config; pass `--project <GCP_PROJECT_ID>` explicitly."
-                    );
-                    stdout
+                    if let Some(gcloud_proj) = try_read_gcloud_default_project() {
+                        gcloud_proj
+                    } else {
+                        discover_gcp_project_via_rest(ctx, &acc).await?
+                    }
                 }
             };
             anyhow::ensure!(
-                resolved_proj.len() <= 64
-                    && resolved_proj
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | ':' | '.')),
+                is_valid_gcp_project_id(&resolved_proj),
                 "Invalid GCP project ID '{resolved_proj}'"
             );
 
-            let acc = ctx.active_account.alias.clone();
             if dry_run {
                 println!(
                     "[colab] Dry run: would configure quota_project='{resolved_proj}' ({}) and enable use_public_api.",
@@ -317,23 +307,7 @@ pub(crate) async fn run(ctx: &AppContext, command: Commands) -> Result<()> {
             }
 
             if enable_api {
-                println!(
-                    "[colab] Enabling colaboratory.googleapis.com on project '{resolved_proj}' via gcloud..."
-                );
-                let status = Command::new("gcloud")
-                    .args([
-                        "services",
-                        "enable",
-                        "colaboratory.googleapis.com",
-                        "--project",
-                        &resolved_proj,
-                    ])
-                    .status()
-                    .context("Failed executing `gcloud services enable`")?;
-                anyhow::ensure!(
-                    status.success(),
-                    "`gcloud services enable colaboratory.googleapis.com` exited with {status}"
-                );
+                enable_colaboratory_api_on_project(ctx, &acc, &resolved_proj).await?;
             }
 
             ctx.settings_store.update(|st| {
@@ -413,4 +387,269 @@ pub(crate) async fn run(ctx: &AppContext, command: Commands) -> Result<()> {
         _ => unreachable!("routed by run_async"),
     }
     Ok(())
+}
+
+const CRM_API_BASE: &str = concat!("https", "://", "cloudresourcemanager", ".googleapis.com");
+const SERVICE_USAGE_API_BASE: &str = concat!("https", "://", "serviceusage", ".googleapis.com");
+
+pub(crate) fn is_valid_gcp_project_id(proj: &str) -> bool {
+    !proj.is_empty()
+        && proj.len() <= 64
+        && proj
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | ':' | '.'))
+}
+
+fn try_read_gcloud_default_project() -> Option<String> {
+    let out = Command::new("gcloud")
+        .args(["config", "get-value", "project", "--quiet"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if stdout.is_empty() || stdout == "(unset)" {
+        None
+    } else {
+        Some(stdout)
+    }
+}
+
+fn extract_google_api_error_detail(body: &str) -> String {
+    if let Ok(doc) = serde_json::from_str::<Value>(body) {
+        if let Some(msg) = doc
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let clipped: String = msg.chars().take(240).collect();
+            return format!(": {clipped}");
+        }
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        let clipped: String = trimmed.chars().take(180).collect();
+        format!(": {clipped}")
+    }
+}
+
+pub(crate) fn parse_active_gcp_projects_from_crm(doc: &Value) -> Vec<String> {
+    let mut all_active = BTreeSet::new();
+    if let Some(items) = doc.get("projects").and_then(Value::as_array) {
+        for item in items {
+            let state_ok = item
+                .get("lifecycleState")
+                .and_then(Value::as_str)
+                .map(|s| s.eq_ignore_ascii_case("ACTIVE"))
+                .unwrap_or(true);
+            if !state_ok {
+                continue;
+            }
+            if let Some(pid) = item
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| is_valid_gcp_project_id(s))
+            {
+                all_active.insert(pid.to_string());
+            }
+        }
+    }
+    let non_sys: Vec<String> = all_active
+        .iter()
+        .filter(|p| !p.starts_with("sys-"))
+        .cloned()
+        .collect();
+    if non_sys.is_empty() {
+        all_active.into_iter().collect()
+    } else {
+        non_sys
+    }
+}
+
+pub(crate) fn select_single_gcp_project_id(projects: &[String], account: &str) -> Result<String> {
+    match projects {
+        [] => anyhow::bail!(
+            "No active GCP project found for account '{account}' via Cloud Resource Manager (and `gcloud` has no default project); pass `--project <GCP_PROJECT_ID>` explicitly."
+        ),
+        [only] => Ok(only.clone()),
+        many => {
+            let preview: Vec<&str> = many.iter().take(8).map(String::as_str).collect();
+            let suffix = if many.len() > 8 { ", ..." } else { "" };
+            anyhow::bail!(
+                "Multiple active GCP projects found for account '{account}' ({}{suffix}); pass `--project <GCP_PROJECT_ID>` explicitly.",
+                preview.join(", ")
+            )
+        }
+    }
+}
+
+pub(crate) fn parse_service_usage_operation_done(doc: &Value) -> Result<bool> {
+    if let Some(err) = doc.get("error").filter(|v| !v.is_null()) {
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| err.to_string());
+        anyhow::bail!("Service Usage operation failed: {msg}");
+    }
+    Ok(doc.get("done").and_then(Value::as_bool).unwrap_or(false))
+}
+
+async fn discover_gcp_project_via_rest(ctx: &AppContext, account: &str) -> Result<String> {
+    let token = get_access_token_for_account(
+        &ctx.http,
+        ctx.oauth_cfg_path.as_deref(),
+        ctx.auth_provider,
+        account,
+        false,
+        Some(&ctx.settings_store),
+    )
+    .await
+    .context(
+        "Pass `--project <GCP_PROJECT_ID>` (failed to obtain access token for Cloud Resource Manager project discovery)",
+    )?;
+
+    let list_url = format!("{CRM_API_BASE}/v1/projects?filter=lifecycleState%3AACTIVE&pageSize=50");
+    let resp = ctx
+        .http
+        .get(&list_url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .context(
+            "Pass `--project <GCP_PROJECT_ID>` (Cloud Resource Manager project discovery request failed)",
+        )?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let detail = extract_google_api_error_detail(&body);
+        anyhow::bail!(
+            "Pass `--project <GCP_PROJECT_ID>` explicitly (`gcloud` default project unavailable and Cloud Resource Manager returned HTTP {}{detail}).",
+            status.as_u16()
+        );
+    }
+    let doc: Value = serde_json::from_str(&body)
+        .context("Failed to parse Cloud Resource Manager projects response")?;
+    let projects = parse_active_gcp_projects_from_crm(&doc);
+    let chosen = select_single_gcp_project_id(&projects, account)?;
+    println!("[colab] Discovered active GCP project '{chosen}' via Cloud Resource Manager API.");
+    Ok(chosen)
+}
+
+async fn enable_colaboratory_api_on_project(
+    ctx: &AppContext,
+    account: &str,
+    resolved_proj: &str,
+) -> Result<()> {
+    match Command::new("gcloud")
+        .args([
+            "services",
+            "enable",
+            "colaboratory.googleapis.com",
+            "--project",
+            resolved_proj,
+        ])
+        .status()
+    {
+        Ok(status) => {
+            println!(
+                "[colab] Enabled colaboratory.googleapis.com on project '{resolved_proj}' via gcloud."
+            );
+            anyhow::ensure!(
+                status.success(),
+                "`gcloud services enable colaboratory.googleapis.com` exited with {status}"
+            );
+            return Ok(());
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            println!(
+                "[colab] `gcloud` not on PATH; enabling colaboratory.googleapis.com on project '{resolved_proj}' via Service Usage REST API..."
+            );
+        }
+        Err(e) => {
+            return Err(e).context("Failed executing `gcloud services enable`");
+        }
+    }
+
+    let token = get_access_token_for_account(
+        &ctx.http,
+        ctx.oauth_cfg_path.as_deref(),
+        ctx.auth_provider,
+        account,
+        false,
+        Some(&ctx.settings_store),
+    )
+    .await?;
+
+    let enable_url = format!(
+        "{SERVICE_USAGE_API_BASE}/v1/projects/{resolved_proj}/services/colaboratory.googleapis.com:enable"
+    );
+    let resp = ctx
+        .http
+        .post(&enable_url)
+        .bearer_auth(&token)
+        .header("X-Goog-User-Project", resolved_proj)
+        .json(&json!({}))
+        .send()
+        .await
+        .context("Service Usage enable request failed")?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let detail = extract_google_api_error_detail(&body);
+        anyhow::bail!(
+            "Service Usage API returned HTTP {} while enabling colaboratory.googleapis.com on '{resolved_proj}'{detail}",
+            status.as_u16()
+        );
+    }
+    let op_doc: Value =
+        serde_json::from_str(&body).context("Failed parsing Service Usage operation JSON")?;
+    if parse_service_usage_operation_done(&op_doc)? {
+        return Ok(());
+    }
+    let op_name = op_doc
+        .get("name")
+        .and_then(Value::as_str)
+        .map(|s| s.trim_start_matches('/'))
+        .filter(|s| s.starts_with("operations/"))
+        .ok_or_else(|| {
+            anyhow::anyhow!("Service Usage returned an incomplete operation without a valid name")
+        })?;
+    let poll_url = format!("{SERVICE_USAGE_API_BASE}/v1/{op_name}");
+    for _ in 0..20 {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let poll_resp = ctx
+            .http
+            .get(&poll_url)
+            .bearer_auth(&token)
+            .header("X-Goog-User-Project", resolved_proj)
+            .send()
+            .await
+            .context("Failed polling Service Usage operation")?;
+        let poll_status = poll_resp.status();
+        let poll_body = poll_resp.text().await.unwrap_or_default();
+        if !poll_status.is_success() {
+            let detail = extract_google_api_error_detail(&poll_body);
+            anyhow::bail!(
+                "Service Usage operation poll returned HTTP {}{detail}",
+                poll_status.as_u16()
+            );
+        }
+        let poll_doc: Value = serde_json::from_str(&poll_body)
+            .context("Failed parsing Service Usage operation poll JSON")?;
+        if parse_service_usage_operation_done(&poll_doc)? {
+            return Ok(());
+        }
+    }
+    anyhow::bail!(
+        "Timed out waiting for Service Usage operation '{op_name}' to complete on project '{resolved_proj}'"
+    )
 }

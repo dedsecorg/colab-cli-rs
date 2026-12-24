@@ -491,6 +491,75 @@ fn v060_top_level_secret_whoami_api_check_inline_exec_and_drivemount_plan_work()
     let (code_zero, ws_zero) = build_drivemount_plan("/content/drive", false, 0.0);
     assert!(code_zero.contains("timeout_ms=3600000"));
     assert_eq!(ws_zero, 0.0);
+
+    let (code_tricky, _) = build_drivemount_plan(
+        "/content/drive's_\"mount\"\x07\u{2028}p\u{2029}",
+        false,
+        120.0,
+    );
+    assert!(!code_tricky.contains("\\u{"));
+    assert!(!code_tricky.contains('\u{2028}'));
+    assert!(!code_tricky.contains('\u{2029}'));
+    assert!(code_tricky.contains(r#""/content/drive's_\"mount\"\u0007\u2028p\u2029""#));
+}
+
+#[test]
+fn v064_crm_project_discovery_and_service_usage_parsers_handle_edge_cases() {
+    use crate::commands::admin::{
+        is_valid_gcp_project_id, parse_active_gcp_projects_from_crm,
+        parse_service_usage_operation_done, select_single_gcp_project_id,
+    };
+    use serde_json::json;
+
+    assert!(is_valid_gcp_project_id("my-colab-proj-123"));
+    assert!(is_valid_gcp_project_id("domain.com:proj-1"));
+    assert!(!is_valid_gcp_project_id(""));
+    assert!(!is_valid_gcp_project_id("bad/slash"));
+
+    let crm_doc = json!({
+        "projects": [
+            { "projectId": "sys-99887766", "lifecycleState": "ACTIVE" },
+            { "projectId": "colab-quota-prod", "lifecycleState": "ACTIVE" },
+            { "projectId": "old-deleted-proj", "lifecycleState": "DELETE_REQUESTED" }
+        ]
+    });
+    let active = parse_active_gcp_projects_from_crm(&crm_doc);
+    assert_eq!(active, vec!["colab-quota-prod".to_string()]);
+    assert_eq!(
+        select_single_gcp_project_id(&active, "default").unwrap(),
+        "colab-quota-prod"
+    );
+
+    let multi = vec!["proj-alpha".to_string(), "proj-beta".to_string()];
+    let multi_err = select_single_gcp_project_id(&multi, "default")
+        .unwrap_err()
+        .to_string();
+    assert!(multi_err.contains("proj-alpha, proj-beta"));
+    assert!(multi_err.contains("--project <GCP_PROJECT_ID>"));
+
+    let empty_err = select_single_gcp_project_id(&[], "default")
+        .unwrap_err()
+        .to_string();
+    assert!(empty_err.contains("No active GCP project found"));
+
+    assert!(parse_service_usage_operation_done(&json!({
+        "name": "operations/noop.DONE_OPERATION",
+        "done": true
+    }))
+    .unwrap());
+    assert!(!parse_service_usage_operation_done(&json!({
+        "name": "operations/acf.12345",
+        "done": false
+    }))
+    .unwrap());
+    let op_err = parse_service_usage_operation_done(&json!({
+        "name": "operations/acf.99999",
+        "done": true,
+        "error": { "code": 7, "message": "Billing must be enabled" }
+    }))
+    .unwrap_err()
+    .to_string();
+    assert!(op_err.contains("Billing must be enabled"));
 }
 
 fn assert_python_block_indentation(label: &str, code: &str) {

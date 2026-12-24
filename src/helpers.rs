@@ -102,12 +102,13 @@ pub(crate) fn build_drivemount_plan(
         };
         (ms, ws)
     };
+    let py_path = escape_py_json_string_literal(path);
     let code = if force_remount {
         format!(
-            "from google.colab import drive\ndrive.mount({path:?}, force_remount=True, timeout_ms={timeout_ms})"
+            "from google.colab import drive\ndrive.mount({py_path}, force_remount=True, timeout_ms={timeout_ms})"
         )
     } else {
-        format!("from google.colab import drive\ndrive.mount({path:?}, timeout_ms={timeout_ms})")
+        format!("from google.colab import drive\ndrive.mount({py_path}, timeout_ms={timeout_ms})")
     };
     (code, outer_ws_timeout_secs)
 }
