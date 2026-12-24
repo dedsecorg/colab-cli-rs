@@ -29,6 +29,7 @@ const WS_HANDSHAKE_ATTEMPT_TIMEOUTS: [Duration; 3] = [
     Duration::from_secs(10),
 ];
 const WS_HANDSHAKE_RETRY_BACKOFF: Duration = Duration::from_millis(250);
+const WS_KEEPALIVE_PING_INTERVAL: Duration = Duration::from_secs(15);
 
 type KernelWsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -74,6 +75,7 @@ pub struct ColabRuntime {
     token: String,
     pub kernel_id: Option<String>,
     pub session_id: String,
+    ws_ping_interval: Duration,
 }
 
 impl ColabRuntime {
@@ -90,6 +92,7 @@ impl ColabRuntime {
             token: token.to_string(),
             kernel_id,
             session_id: session_id.unwrap_or_else(|| Uuid::new_v4().simple().to_string()),
+            ws_ping_interval: WS_KEEPALIVE_PING_INTERVAL,
         }
     }
 
@@ -543,15 +546,22 @@ impl ColabRuntime {
 
                 let mut setup_saw_idle = false;
                 let mut setup_replied = false;
+                let setup_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                let mut setup_ping = tokio::time::interval(self.ws_ping_interval);
+                setup_ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let _ = setup_ping.tick().await;
                 while !(setup_saw_idle && setup_replied) {
-                    let next_frame =
-                        match tokio::time::timeout(Duration::from_secs(30), ws.next()).await {
-                            Ok(frame) => frame,
-                            Err(_) => {
-                                let _ = ws.close(None).await;
-                                bail!("Timeout waiting for kernel preflight setup (30s).");
-                            }
-                        };
+                    let next_frame = tokio::select! {
+                        frame = ws.next() => frame,
+                        _ = tokio::time::sleep_until(setup_deadline) => {
+                            let _ = ws.close(None).await;
+                            bail!("Timeout waiting for kernel preflight setup (30s).");
+                        }
+                        _ = setup_ping.tick() => {
+                            let _ = ws.send(Message::Ping(Vec::new())).await;
+                            continue;
+                        }
+                    };
 
                     let Some(frame_res) = next_frame else {
                         if !received_any_jupyter_frame {
@@ -720,25 +730,35 @@ impl ColabRuntime {
             let mut outputs: Vec<Value> = Vec::new();
             let mut saw_idle = false;
             let mut reply_content: Option<Value> = None;
+            let mut idle_deadline = timeout_dur.map(|d| tokio::time::Instant::now() + d);
+            let mut ping_tick = tokio::time::interval(self.ws_ping_interval);
+            ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let _ = ping_tick.tick().await;
 
             loop {
                 if saw_idle && reply_content.is_some() {
                     break;
                 }
 
-                let next_frame = if let Some(dur) = timeout_dur {
-                    match tokio::time::timeout(dur, ws.next()).await {
-                        Ok(frame) => frame,
-                        Err(_) => {
-                            let _ = ws.close(None).await;
-                            bail!(
-                               "Timeout waiting for kernel output: no message for {:.0}s. Use --timeout 0 to disable.",
-                               dur.as_secs_f64()
-                           );
+                let next_frame = tokio::select! {
+                    frame = ws.next() => frame,
+                    _ = async {
+                        match idle_deadline {
+                            Some(dl) => tokio::time::sleep_until(dl).await,
+                            None => std::future::pending::<()>().await,
                         }
+                    } => {
+                        let dur = timeout_dur.unwrap_or_default();
+                        let _ = ws.close(None).await;
+                        bail!(
+                            "Timeout waiting for kernel output: no message for {:.0}s. Use --timeout 0 to disable.",
+                            dur.as_secs_f64()
+                        );
                     }
-                } else {
-                    ws.next().await
+                    _ = ping_tick.tick() => {
+                        let _ = ws.send(Message::Ping(Vec::new())).await;
+                        continue;
+                    }
                 };
 
                 let Some(frame_res) = next_frame else {
@@ -822,6 +842,9 @@ impl ColabRuntime {
 
                 if !received_any_jupyter_frame {
                     received_any_jupyter_frame = true;
+                }
+                if let Some(dur) = timeout_dur {
+                    idle_deadline = Some(tokio::time::Instant::now() + dur);
                 }
 
                 let msg_type = msg["header"]["msg_type"].as_str().unwrap_or("");
@@ -945,6 +968,9 @@ impl ColabRuntime {
                                         _ => {}
                                     }
                                 }
+                                _ = ping_tick.tick() => {
+                                    let _ = ws.send(Message::Ping(Vec::new())).await;
+                                }
                             }
                         };
                         drop(stdin_guard);
@@ -960,6 +986,9 @@ impl ColabRuntime {
                             msg["header"].clone(),
                         );
                         ws.send(Message::Text(reply.to_string())).await?;
+                        if let Some(dur) = timeout_dur {
+                            idle_deadline = Some(tokio::time::Instant::now() + dur);
+                        }
                     }
                     "input_request" => {
                         let _ = ws.close(None).await;
@@ -2176,5 +2205,125 @@ mod tests {
         let best = select_attachable_kernel(&kernels).unwrap();
         assert_eq!(best.id, "kid-py-live");
         let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn ws_keepalive_pings_sustain_quiet_execution_without_resetting_idle_timeout() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        // 1. Quiet execution emits periodic Ping frames and completes cleanly when budget allows.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pings_seen = Arc::new(AtomicUsize::new(0));
+        let pings_srv = Arc::clone(&pings_seen);
+
+        let srv = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            let Some(Ok(Message::Text(raw_req))) = ws.next().await else {
+                panic!("expected execute_request");
+            };
+            let req: Value = serde_json::from_str(&raw_req).unwrap();
+            let parent = req["header"].clone();
+
+            while pings_srv.load(Ordering::SeqCst) < 2 {
+                if let Some(Ok(Message::Ping(payload))) = ws.next().await {
+                    pings_srv.fetch_add(1, Ordering::SeqCst);
+                    ws.send(Message::Pong(payload)).await.unwrap();
+                }
+            }
+
+            ws.send(Message::Text(
+                json!({
+                    "channel": "iopub",
+                    "header": { "msg_id": "m1", "msg_type": "stream" },
+                    "parent_header": parent,
+                    "content": { "name": "stdout", "text": "pong-sustained\n" }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "channel": "iopub",
+                    "header": { "msg_id": "m2", "msg_type": "status" },
+                    "parent_header": parent,
+                    "content": { "execution_state": "idle" }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "channel": "shell",
+                    "header": { "msg_id": "m3", "msg_type": "execute_reply" },
+                    "parent_header": parent,
+                    "content": { "status": "ok" }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        });
+
+        let http = Client::builder().no_proxy().build().unwrap();
+        let mut rt = ColabRuntime::new(
+            http.clone(),
+            &format!("http://{addr}"),
+            "tok",
+            Some("kid-ping".to_string()),
+            Some("sid-ping".to_string()),
+        );
+        rt.ws_ping_interval = Duration::from_millis(30);
+        let outs = rt
+            .execute_code("print('hi')", false, Some(2.0), None, None)
+            .await
+            .unwrap();
+        assert_eq!(outs.len(), 1);
+        assert_eq!(outs[0]["text"], "pong-sustained\n");
+        assert!(pings_seen.load(Ordering::SeqCst) >= 2);
+        let _ = srv.await;
+
+        // 2. Pong control frames must NOT reset Jupyter kernel output idle_timeout_secs.
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2 = tokio::spawn(async move {
+            let (sock, _) = listener2.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            let _ = ws.next().await;
+            while let Some(Ok(frame)) = ws.next().await {
+                match frame {
+                    Message::Ping(p) => {
+                        let _ = ws.send(Message::Pong(p)).await;
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+        });
+
+        let mut rt2 = ColabRuntime::new(
+            http,
+            &format!("http://{addr2}"),
+            "tok",
+            Some("kid-timeout".to_string()),
+            Some("sid-timeout".to_string()),
+        );
+        rt2.ws_ping_interval = Duration::from_millis(25);
+        let err = rt2
+            .execute_code("while True: pass", false, Some(0.11), None, None)
+            .await
+            .expect_err("idle_timeout_secs must still fire despite Pong heartbeats");
+        assert!(
+            err.to_string()
+                .contains("Timeout waiting for kernel output"),
+            "unexpected error: {err:#}"
+        );
+        let _ = srv2.await;
     }
 }
